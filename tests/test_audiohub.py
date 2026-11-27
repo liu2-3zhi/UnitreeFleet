@@ -11,12 +11,13 @@ from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 with patch.object(logging.handlers, "RotatingFileHandler", return_value=logging.NullHandler()):
     import backend
 
 from backend import AUDIO_API, ROBOT_TYPE_GO2, RTC_TOPIC, STATUS_CONNECTED, RobotInfo, RobotManager
+from choreography import ChoreoEditorDialog, ChoreoPlayerDialog, ChoreoScript, ChoreoStep, ChoreoTrack
 from main_window import Go2ControlTab
 from unitree_webrtc_connect.msgs.pub_sub import WebRTCDataChannelPubSub
 
@@ -131,6 +132,90 @@ class AudioHubTests(unittest.TestCase):
         self.assertFalse(results[0][1])
         self.assertIn("23", results[0][2])
         self.pub_sub.publish_request_new.assert_awaited_once()
+
+    def test_confirmed_delete_sends_the_selected_id_and_refreshes(self):
+        first = {"CUSTOM_NAME": "Same title", "UNIQUE_ID": "one"}
+        second = {"CUSTOM_NAME": "Same title", "UNIQUE_ID": "two"}
+        self.pub_sub.publish_request_new.side_effect = [
+            robot_reply({"audio_list": [first, second]}),
+            robot_reply({}, api_id=1009),
+            robot_reply({"audio_list": [first]}),
+        ]
+        tab = self.refresh()
+        tab._audio_list_widget.setCurrentRow(1)
+        requests = []
+        with patch.object(self.manager, "_submit", side_effect=requests.append), patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes
+        ):
+            tab._music_delete_btn.click()
+            while requests:
+                asyncio.run(requests.pop(0))
+
+        calls = self.pub_sub.publish_request_new.await_args_list
+        self.assertEqual([call.args[1]["api_id"] for call in calls], [1001, 1009, 1001])
+        self.assertEqual(json.loads(calls[1].args[1]["parameter"]), {"unique_id": "two"})
+        self.assertEqual(tab._audio_items, [{"name": "Same title", "uuid": "one"}])
+
+    def test_rejected_delete_preserves_the_list(self):
+        listing = robot_reply({"audio_list": [{"CUSTOM_NAME": "Keep", "UNIQUE_ID": "one"}]})
+        self.pub_sub.publish_request_new.side_effect = [listing, robot_reply({}, code=23, api_id=1009)]
+        tab = self.refresh()
+        tab._audio_list_widget.setCurrentRow(0)
+        with patch.object(self.manager, "_submit", side_effect=asyncio.run), patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes
+        ), patch.object(QMessageBox, "warning") as warning:
+            tab._music_delete_btn.click()
+
+        self.assertEqual(self.pub_sub.publish_request_new.await_count, 2)
+        self.assertIn("23", warning.call_args.args[2])
+        self.assertEqual(tab._audio_list_widget.item(0).text(), "Keep")
+        self.assertTrue(tab._music_delete_btn.isEnabled())
+
+    def test_editor_audio_step_survives_save_and_load(self):
+        editor = ChoreoEditorDialog(self.manager, ordered_robots=[self.robot])
+        self.pub_sub.publish_request_new.return_value = robot_reply({
+            "audio_list": [{"CUSTOM_NAME": "Intro", "UNIQUE_ID": "intro-1"}]
+        })
+        with patch.object(self.manager, "_submit", side_effect=asyncio.run):
+            editor._action_tabs.setCurrentWidget(editor._audio_tab)
+        editor._dur_spin.setValue(0.5)
+        editor._audio_add_btn.click()
+
+        with TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "audio.json"
+            editor._script.save(path)
+            restored = ChoreoScript.load(path)
+        step = restored.tracks[0].steps[0]
+        self.assertEqual((step.action_type, step.duration_ms), ("audio", 500))
+        self.assertEqual(step.parameters, {"audio_uuid": "intro-1", "audio_name": "Intro"})
+
+    def test_player_resolves_audio_on_the_assigned_robot_and_pauses_at_stop(self):
+        script = ChoreoScript("With audio")
+        script.tracks.append(ChoreoTrack("#1 Go2", ROBOT_TYPE_GO2, [
+            ChoreoStep("wait", 0, "Wait", 500),
+            ChoreoStep("audio", 0, "Intro", 400, {"audio_uuid": "from-other-go2", "audio_name": "Intro"}),
+            ChoreoStep("wait", 0, "Wait", 1000),
+        ]))
+        self.pub_sub.publish_request_new.side_effect = [
+            robot_reply({"audio_list": [{"CUSTOM_NAME": "Intro", "UNIQUE_ID": "this-go2"}]}),
+            robot_reply({}, api_id=1002),
+            robot_reply({}, api_id=1003),
+        ]
+        player = ChoreoPlayerDialog(script, self.manager, [self.robot])
+        with patch.object(self.manager, "_submit", side_effect=asyncio.run), patch.object(
+            self.manager, "send_sport_cmd_fire_and_forget"
+        ) as sport, patch.object(self.manager, "stop_choreography") as stop_motion:
+            player._play_btn.click()
+            self.assertEqual(self.pub_sub.publish_request_new.await_count, 1)
+            player._start_t -= 1.0
+            player._tick()
+            player._stop_btn.click()
+
+        calls = self.pub_sub.publish_request_new.await_args_list
+        self.assertEqual([call.args[1]["api_id"] for call in calls], [1001, 1002, 1003])
+        self.assertEqual(json.loads(calls[1].args[1]["parameter"]), {"unique_id": "this-go2"})
+        sport.assert_not_called()
+        stop_motion.assert_not_called()
 
     def test_list_timeout_reports_an_error_and_ignores_late_reply(self):
         sent = []

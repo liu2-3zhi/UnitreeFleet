@@ -1285,13 +1285,14 @@ class Go2ControlTab(QWidget):
         super().__init__(parent)
         self._mgr       = manager
         self._robot_ids : List[str] = []
-        self._audio_list_request_id = 0
+        self._audio_list_request_id: Optional[int] = None
         self._upload_robot_id: Optional[str] = None
+        self._audio_delete_target: Optional[tuple[str, str]] = None
         self._build_ui()
 
     def set_robots(self, ids: List[str]):
         if ids[:1] != self._robot_ids[:1]:
-            self._audio_list_request_id += 1
+            self._audio_list_request_id = None
             self._audio_items.clear()
             self._audio_list_widget.clear()
             self._upload_bar.setVisible(bool(ids and ids[0] == self._upload_robot_id))
@@ -1421,11 +1422,16 @@ class Go2ControlTab(QWidget):
         self._music_upload_btn = QPushButton(tr("上传"))
         self._music_upload_btn.setStyleSheet(_PRIMARY_BTN)
         self._music_upload_btn.clicked.connect(self._upload_audio)
+        self._music_delete_btn = QPushButton(tr("删除音频"))
+        self._music_delete_btn.setStyleSheet(_DANGER_BTN)
+        self._music_delete_btn.setEnabled(False)
+        self._music_delete_btn.clicked.connect(self._delete_selected_audio)
         ctrl_row.addWidget(self._music_refresh_btn)
         ctrl_row.addWidget(self._music_play_btn)
         ctrl_row.addWidget(self._music_pause_btn)
         ctrl_row.addWidget(self._music_resume_btn)
         ctrl_row.addWidget(self._music_upload_btn)
+        ctrl_row.addWidget(self._music_delete_btn)
         ctrl_row.addStretch()
         music_v.addLayout(ctrl_row)
 
@@ -1437,6 +1443,7 @@ class Go2ControlTab(QWidget):
             "border:1px solid #313244; border-radius:4px; font-size:12px; }"
             "QListWidget::item:selected { background:#45475a; }")
         self._audio_list_widget.doubleClicked.connect(self._play_selected_audio)
+        self._audio_list_widget.currentRowChanged.connect(self._update_delete_audio_button)
         music_v.addWidget(self._audio_list_widget)
 
         self._audio_items: list = []  # [{name, uuid}, ...]
@@ -1446,6 +1453,7 @@ class Go2ControlTab(QWidget):
         self._mgr.audio_list_result.connect(self._on_audio_list_result)
         self._mgr.audio_upload_progress.connect(self._on_upload_progress)
         self._mgr.audio_upload_done.connect(self._on_upload_done)
+        self._mgr.audio_delete_done.connect(self._on_audio_delete_done)
 
     def _set_color(self):
         color = self._color_combo.currentData()
@@ -1460,7 +1468,7 @@ class Go2ControlTab(QWidget):
     def _refresh_audio_list(self):
         if not self._robot_ids:
             return
-        self._audio_list_request_id += 1
+        self._audio_list_request_id = self._mgr.next_audio_list_request_id()
         self._audio_list_widget.clear()
         self._audio_items.clear()
         self._audio_list_widget.addItem(tr("正在加载…"))
@@ -1481,6 +1489,43 @@ class Go2ControlTab(QWidget):
             return
         for item in items:
             self._audio_list_widget.addItem(item["name"])
+
+    def _update_delete_audio_button(self):
+        row = self._audio_list_widget.currentRow()
+        self._music_delete_btn.setEnabled(
+            self._audio_delete_target is None and 0 <= row < len(self._audio_items))
+
+    def _delete_selected_audio(self):
+        row = self._audio_list_widget.currentRow()
+        if (not self._robot_ids or self._audio_delete_target is not None
+                or not 0 <= row < len(self._audio_items)):
+            return
+        robot_id = self._robot_ids[0]
+        item = self._audio_items[row]
+        robot = self._mgr.get_robot(robot_id)
+        answer = QMessageBox.question(
+            self, tr("删除音频"),
+            tr("确定从 {robot} 删除音频「{name}」吗？",
+               robot=robot.name if robot else robot_id, name=item["name"]),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes or self._robot_ids[:1] != [robot_id]:
+            return
+        self._audio_delete_target = (robot_id, item["uuid"])
+        self._update_delete_audio_button()
+        self._mgr.delete_audio(robot_id, item["uuid"], item["name"])
+
+    def _on_audio_delete_done(self, robot_id: str, audio_uuid: str, ok: bool, error: str):
+        if self._audio_delete_target != (robot_id, audio_uuid):
+            return
+        self._audio_delete_target = None
+        self._update_delete_audio_button()
+        if self._robot_ids[:1] != [robot_id]:
+            return
+        if ok:
+            self._refresh_audio_list()
+        else:
+            QMessageBox.warning(self, tr("音频删除失败"), error)
 
     def _play_selected_audio(self):
         if not self._robot_ids or not self._audio_items:

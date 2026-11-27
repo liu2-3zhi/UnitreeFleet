@@ -20,6 +20,7 @@ import re
 import sys
 import time as _time
 from dataclasses import dataclass, field
+from html import escape
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -145,8 +146,8 @@ _ACTION_BTN = """
 @dataclass
 class ChoreoStep:
     """单个动作步骤。"""
-    action_type: str   # "sport" | "arm" | "g1_mode" | "move" | "wait"
-    api_id: int        # sport api_id / arm data / g1_mode code / 0 for move|wait
+    action_type: str   # "sport" | "arm" | "g1_mode" | "move" | "wait" | "audio"
+    api_id: int        # sport api_id / arm data / g1_mode code / 0 for other types
     label: str         # 显示名称
     duration_ms: int   # 发送动作后等待多少毫秒再执行下一步
     parameters: dict = field(default_factory=dict)
@@ -507,6 +508,7 @@ _STEP_BG: Dict[str, QColor] = {
     "g1_mode": QColor("#3d2d5a"),
     "move":    QColor("#3d3a2d"),
     "wait":    QColor("#252535"),
+    "audio":   QColor("#492d3c"),
 }
 _STEP_FG: Dict[str, QColor] = {
     "sport":   QColor("#a6e3a1"),
@@ -514,6 +516,7 @@ _STEP_FG: Dict[str, QColor] = {
     "g1_mode": QColor("#cba6f7"),
     "move":    QColor("#f9e2af"),
     "wait":    QColor("#6c7086"),
+    "audio":   QColor("#f5b7cd"),
 }
 
 
@@ -684,6 +687,8 @@ class ChoreoEditorDialog(QDialog):
         super().__init__(parent)
         self._mgr                = manager
         self._get_ordered_robots = get_ordered_robots
+        self._ordered_robots     = list(ordered_robots or [])
+        self._audio_request_id: Optional[int] = None
         # 新建编排：按当前设备列表（从上到下顺序）自动 seed 空轨道
         if initial_script is None:
             self._script = ChoreoScript()
@@ -705,6 +710,7 @@ class ChoreoEditorDialog(QDialog):
         self.setMinimumSize(920, 620)
         self.setStyleSheet(_DIALOG_STYLE)
         self._build_ui()
+        self._mgr.audio_list_result.connect(self._on_audio_list_result)
         self._refresh_track_list()
         if initial_script:
             self._name_edit.setText(initial_script.name)
@@ -909,12 +915,86 @@ class ChoreoEditorDialog(QDialog):
         self._move_tab = self._build_move_picker()
         self._go2_tab  = self._build_go2_picker()
         self._g1_tab   = self._build_g1_picker()
+        self._audio_tab = self._build_audio_picker()
         self._action_tabs.addTab(self._move_tab, tr("移动"))
         self._action_tabs.addTab(self._go2_tab,  tr("Go2 动作"))
         self._action_tabs.addTab(self._g1_tab,   tr("G1 动作"))
+        self._action_tabs.currentChanged.connect(self._on_action_tab_changed)
         v.addWidget(self._action_tabs, 1)
 
         return grp
+
+    def _build_audio_picker(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        row = QHBoxLayout()
+        self._audio_picker = QComboBox()
+        self._audio_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._audio_picker.setMinimumContentsLength(12)
+        self._audio_picker.setPlaceholderText(tr("选择音频"))
+        self._audio_picker.currentIndexChanged.connect(self._update_audio_add_button)
+        refresh = QPushButton(tr("刷新列表"))
+        refresh.setStyleSheet(_BTN)
+        refresh.clicked.connect(self._refresh_audio_picker)
+        row.addWidget(self._audio_picker, 1)
+        row.addWidget(refresh)
+        layout.addLayout(row)
+
+        self._audio_add_btn = QPushButton(tr("添加音频播放"))
+        self._audio_add_btn.setStyleSheet(_PRIMARY)
+        self._audio_add_btn.setEnabled(False)
+        self._audio_add_btn.setToolTip(tr("音频在本步开始时播放，步骤时长决定何时开始下一步。"))
+        self._audio_add_btn.clicked.connect(self._add_audio_step)
+        layout.addWidget(self._audio_add_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addStretch()
+        return page
+
+    def _on_action_tab_changed(self):
+        if self._action_tabs.currentWidget() is self._audio_tab:
+            self._refresh_audio_picker()
+
+    def _reset_audio_picker(self, text: str):
+        self._audio_picker.clear()
+        self._audio_picker.setPlaceholderText(text)
+        self._audio_picker.setToolTip(text)
+
+    def _refresh_audio_picker(self):
+        self._audio_request_id = None
+        robots = self._get_ordered_robots() if self._get_ordered_robots else self._ordered_robots
+        idx = self._sel_track_idx
+        if not 0 <= idx < len(robots) or not robots[idx].is_go2 or robots[idx].status != STATUS_CONNECTED:
+            self._reset_audio_picker(tr("该轨道对应的 Go2 未连接"))
+            return
+        self._reset_audio_picker(tr("正在加载…"))
+        self._audio_request_id = self._mgr.next_audio_list_request_id()
+        self._mgr.fetch_audio_list(robots[idx].id, self._audio_request_id)
+
+    def _on_audio_list_result(self, _robot_id: str, items: list, error: str, request_id: int):
+        if request_id != self._audio_request_id:
+            return
+        self._audio_request_id = None
+        if error:
+            self._reset_audio_picker(tr("获取音频列表失败：{err}", err=error))
+        elif not items:
+            self._reset_audio_picker(tr("（无音频文件）"))
+        else:
+            self._reset_audio_picker(tr("选择音频"))
+            for item in items:
+                self._audio_picker.addItem(item["name"], item)
+                self._audio_picker.setItemData(self._audio_picker.count() - 1, item["uuid"],
+                                               Qt.ItemDataRole.ToolTipRole)
+            self._audio_picker.setCurrentIndex(0)
+
+    def _update_audio_add_button(self):
+        self._audio_add_btn.setEnabled(self._audio_picker.currentData() is not None)
+
+    def _add_audio_step(self):
+        audio = self._audio_picker.currentData()
+        if audio is None:
+            return
+        name = audio["name"]
+        self._add_step(ChoreoStep("audio", 0, name, int(self._dur_spin.value() * 1000),
+                                  {"audio_uuid": audio["uuid"], "audio_name": name}))
 
     def _build_go2_picker(self) -> QWidget:
         page   = QWidget()
@@ -1206,6 +1286,8 @@ class ChoreoEditorDialog(QDialog):
     def _on_track_select(self, idx: int):
         self._sel_track_idx = idx
         self._sel_step_idx  = -1
+        self._audio_request_id = None
+        self._reset_audio_picker(tr("选择音频"))
         self._refresh_step_list()
         self._timeline.set_selection(idx, -1)
         self._update_action_tabs()
@@ -1227,6 +1309,7 @@ class ChoreoEditorDialog(QDialog):
             rtype = self._script.tracks[self._sel_track_idx].robot_type
             if rtype == ROBOT_TYPE_GO2:
                 tabs.addTab(self._go2_tab, tr("Go2 动作"))
+                tabs.addTab(self._audio_tab, tr("音频"))
             else:
                 tabs.addTab(self._g1_tab, tr("G1 动作"))
         else:
@@ -1264,8 +1347,9 @@ class ChoreoEditorDialog(QDialog):
             return
         track = self._script.tracks[self._sel_track_idx]
         for i, step in enumerate(track.steps):
+            action = tr("音频") if step.action_type == "audio" else step.action_type
             self._step_list.addItem(
-                f"{i + 1}. [{step.action_type}] {step.label}"
+                f"{i + 1}. [{action}] {step.label}"
                 f"  ({step.duration_ms / 1000:.1f}s)")
         if 0 <= prev < self._step_list.count():
             self._step_list.setCurrentRow(prev)
@@ -1565,6 +1649,9 @@ class ChoreoPlayerDialog(QDialog):
         self._last_joy_sent:  Dict[int, float] = {}
         # 每个轨道上一步的类型，用于检测 move→sport 过渡
         self._prev_step_type: Dict[int, str] = {}
+        self._audio_requests: Dict[str, int] = {}
+        self._audio_catalogs: Dict[str, list] = {}
+        self._audio_started: set[str] = set()
 
         self._timer = QTimer(self)
         self._timer.setInterval(20)   # 20ms tick，提高播放时间精度
@@ -1575,6 +1662,7 @@ class ChoreoPlayerDialog(QDialog):
         self.setMinimumSize(600, 420)
         self.setStyleSheet(_DIALOG_STYLE)
         self._build_ui()
+        self._mgr.audio_list_result.connect(self._on_audio_list_result)
         if not ok:
             self._log(tr("⚠ 布局不匹配：{msg}", msg=msg), "#f38ba8")
 
@@ -1717,7 +1805,7 @@ class ChoreoPlayerDialog(QDialog):
         return True
 
     def _on_play(self):
-        if self._playing:
+        if self._playing or self._audio_requests:
             return
         if not self._compat_ok:
             QMessageBox.warning(self, tr("无法播放"), self._compat_msg)
@@ -1726,15 +1814,40 @@ class ChoreoPlayerDialog(QDialog):
             QMessageBox.warning(self, tr("提示"), tr("编排中所有轨道都没有步骤。"))
             return
 
+        self._play_btn.setEnabled(False)
+        self._stop_btn.setEnabled(True)
+        self._audio_catalogs.clear()
+        for track, robot_id in zip(self._script.tracks, self._role_robot_ids):
+            if (robot_id and track.robot_type == ROBOT_TYPE_GO2
+                    and any(step.action_type == "audio" for step in track.steps)):
+                self._audio_requests[robot_id] = self._mgr.next_audio_list_request_id()
+        if self._audio_requests:
+            self._log(tr("正在读取编排所需的音频列表…"))
+            for robot_id, request_id in tuple(self._audio_requests.items()):
+                self._mgr.fetch_audio_list(robot_id, request_id)
+        else:
+            self._start_playback()
+
+    def _on_audio_list_result(self, robot_id: str, items: list, error: str, request_id: int):
+        if self._audio_requests.get(robot_id) != request_id:
+            return
+        del self._audio_requests[robot_id]
+        if error:
+            robot = self._mgr.get_robot(robot_id)
+            self._log(tr("{robot} 的音频列表读取失败：{err}",
+                         robot=robot.name if robot else robot_id, err=error), "#f9e2af")
+        else:
+            self._audio_catalogs[robot_id] = items
+        if not self._audio_requests:
+            self._start_playback()
+
+    def _start_playback(self):
         self._playing  = True
         self._next_evt = 0
         self._start_t  = _time.monotonic()
         self._finish_called = False
         self._prev_step_type.clear()
         self._last_joy_sent.clear()
-
-        self._play_btn.setEnabled(False)
-        self._stop_btn.setEnabled(True)
 
         self._progress.setValue(0)
         self._progress.setFormat(f"0.0s / {self._total_ms / 1000:.1f}s")
@@ -1752,12 +1865,15 @@ class ChoreoPlayerDialog(QDialog):
         self._timer.start()
 
     def _on_stop(self):
-        if not self._playing:
+        if not self._playing and not self._audio_requests:
             return
-        self._playing = False
-        self._timer.stop()
-        self._stop_all_moves()
-        self._stop_sport_commands()
+        self._audio_requests.clear()
+        if self._playing:
+            self._playing = False
+            self._timer.stop()
+            self._stop_all_moves()
+            self._pause_choreo_audio()
+            self._stop_sport_commands()
 
         self._play_btn.setEnabled(self._compat_ok)
         self._stop_btn.setEnabled(False)
@@ -1769,17 +1885,24 @@ class ChoreoPlayerDialog(QDialog):
         self._log(tr("⏹ 播放停止"), "#f9e2af")
         self._mgr.log_user_action("编排停止播放", self._script.name)
 
-    def _stop_sport_commands(self):
+    def _motion_robot_ids(self) -> List[str]:
+        return [robot_id for track, robot_id in zip(self._script.tracks, self._role_robot_ids)
+                if robot_id is not None and any(
+                    step.action_type in ("move", "sport", "arm", "g1_mode") for step in track.steps)]
+
+    def _stop_sport_commands(self) -> bool:
         """编排结束/停止时的收尾指令：StopMove + 切 normal + RecoveryStand，
         强制中断舞蹈动画、恢复摇杆控制。StopMove 单独发不够，因为 Go2
         固件下它只能停移动而无法中断已经开始的舞蹈；必须配合模式切换。"""
-        valid_ids = [rid for rid in self._role_robot_ids if rid is not None]
+        valid_ids = self._motion_robot_ids()
         if not valid_ids:
-            return
+            return False
         try:
             self._mgr.stop_choreography(valid_ids)
         except Exception as e:
             logger.warning("[choreo] 收尾停止失败: %s", e)
+            return False
+        return True
 
     def _on_emergency_stop(self):
         """停止播放并向所有机器人发送紧急停止。
@@ -1788,10 +1911,12 @@ class ChoreoPlayerDialog(QDialog):
         Go2 不是一个量级，弹二次确认，用户确认后才对 G1 发（不能像以前那样一个
         emergency_stop_all 把两种机器人混在一起无脑发出去）。
         """
-        if self._playing:
+        if self._playing or self._audio_requests:
+            self._audio_requests.clear()
             self._playing = False
             self._timer.stop()
             self._stop_all_moves()
+            self._pause_choreo_audio()
             self._play_btn.setEnabled(self._compat_ok)
             self._stop_btn.setEnabled(False)
 
@@ -1903,6 +2028,8 @@ class ChoreoPlayerDialog(QDialog):
             self._mgr.send_g1_arm_action([robot_id], step.api_id)
         elif step.action_type == "g1_mode":
             self._mgr.send_g1_switch_mode([robot_id], step.api_id)
+        elif step.action_type == "audio":
+            self._play_audio_step(robot, step)
         elif step.action_type == "move":
             p   = step.parameters or {}
             lx  = p.get("lx", 0.0)
@@ -1922,6 +2049,33 @@ class ChoreoPlayerDialog(QDialog):
             # 注：ContinuousGait 模式已在 _fire_step 开头设置，这里直接发摇杆
             self._mgr.send_joystick([robot_id], lx, ly, rx)
             self._last_joy_sent[track_idx] = _time.monotonic()
+
+    def _play_audio_step(self, robot: RobotInfo, step: ChoreoStep):
+        if not robot.is_go2:
+            self._log(tr("{robot} 不支持 Go2 音频播放", robot=robot.name), "#f9e2af")
+            return
+        items = self._audio_catalogs.get(robot.id)
+        if items is None:
+            return
+        params = step.parameters if isinstance(step.parameters, dict) else {}
+        audio_uuid = params.get("audio_uuid")
+        name = params.get("audio_name") or step.label
+        audio = next((item for item in items if item["uuid"] == audio_uuid), None)
+        if audio is None:
+            matches = [item for item in items if item["name"] == name]
+            if len(matches) != 1:
+                message = ("{robot} 上找不到音频「{name}」" if not matches
+                           else "{robot} 上有多个同名音频「{name}」")
+                self._log(tr(message, robot=robot.name, name=name), "#f9e2af")
+                return
+            audio = matches[0]
+        self._mgr.play_audio([robot.id], audio["uuid"], audio["name"])
+        self._audio_started.add(robot.id)
+
+    def _pause_choreo_audio(self):
+        if self._audio_started:
+            self._mgr.pause_audio(sorted(self._audio_started))
+            self._audio_started.clear()
 
     def _schedule_sport_cmd(self, robot_id: str, step: ChoreoStep, delay_ms: int):
         """发送 sport 指令，可选延迟。使用 fire-and-forget 不等待回复。
@@ -1953,7 +2107,7 @@ class ChoreoPlayerDialog(QDialog):
 
     def _setup_continuous_gait(self):
         """编排播放前，设置所有 Go2 为连续行走模式。需要恢复的先 RecoveryStand。"""
-        valid_ids = [rid for rid in self._role_robot_ids if rid is not None]
+        valid_ids = self._motion_robot_ids()
         if not valid_ids:
             return
         # 需要恢复行走的 Go2 先发 RecoveryStand
@@ -1983,11 +2137,12 @@ class ChoreoPlayerDialog(QDialog):
         self._playing = False
         self._timer.stop()
         self._stop_all_moves()
+        self._pause_choreo_audio()
         # 编排时间线走完后必须主动发收尾指令：
         # 1) Go2 没有可靠的"停动作"API，舞蹈会一直循环（见 logs/app.log 的
         #    "跳个不停"问题），只有切 MOTION_SWITCHER 才能强制中断；
         # 2) 收尾后 RecoveryStand 让狗回到可控状态，避免下次摇杆无响应。
-        self._stop_sport_commands()
+        motion_stopped = self._stop_sport_commands()
         self._progress.setValue(1000)
         self._play_btn.setEnabled(self._compat_ok)
         self._stop_btn.setEnabled(False)
@@ -1995,20 +2150,24 @@ class ChoreoPlayerDialog(QDialog):
             set_playback_verbose_logging(False)
         except Exception:
             pass
-        self._log(tr("✅ 编排播放完成，已发送收尾停止+恢复站立"), "#a6e3a1")
+        message = "✅ 编排播放完成，已发送收尾停止+恢复站立" if motion_stopped else "编排播放完成"
+        self._log(tr(message), "#a6e3a1")
         self._mgr.log_user_action("编排播放完成", self._script.name)
 
     def _log(self, msg: str, color: str = "#a6adc8"):
         ts = _time.strftime("%H:%M:%S")
         self._log_edit.append(
-            f'<span style="color:{color};">[{ts}]  {msg}</span>')
+            f'<span style="color:{color};">[{ts}]  {escape(msg)}</span>')
         sb = self._log_edit.verticalScrollBar()
         sb.setValue(sb.maximum())
 
+    def reject(self):
+        self._on_stop()
+        super().reject()
+
     def closeEvent(self, event):
         try:
-            if self._playing:
-                self._on_stop()
+            self._on_stop()
         finally:
             # 任何异常路径都必须关闭 verbose 日志，避免把 app.log 刷爆
             try:

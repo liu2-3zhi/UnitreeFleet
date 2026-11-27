@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from io import BytesIO
+from itertools import count
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -148,6 +149,7 @@ STATUS_RECONNECTING  = "reconnecting"
 STATUS_ERROR         = "error"
 
 _AUDIO_REQUEST_TIMEOUT = 10.0
+_audio_list_request_ids = count(1)
 
 GO2_SN_PREFIXES = ("B42D",)
 G1_SN_PREFIXES  = ("B42F", "G100", "G1")
@@ -543,6 +545,7 @@ class RobotManager(QObject):
     audio_list_result     = pyqtSignal(str, list, str, int)  # robot_id, items, error, request_id
     audio_upload_progress = pyqtSignal(str, int, int)  # robot_id, current, total
     audio_upload_done     = pyqtSignal(str, bool, str) # robot_id, ok, msg
+    audio_delete_done     = pyqtSignal(str, str, bool, str)  # robot_id, audio_uuid, ok, error
 
     # 执行后会脱离行走模式的 sport 指令 api_id 集合。
     # 发送这些指令后，需要在下次摇杆移动前先发 RecoveryStand 恢复行走。
@@ -818,6 +821,10 @@ class RobotManager(QObject):
 
     # ── 音频控制（AudioHub）──
 
+    @staticmethod
+    def next_audio_list_request_id() -> int:
+        return next(_audio_list_request_ids)
+
     def fetch_audio_list(self, robot_id: str, request_id: int = 0):
         """获取指定机器人上的音频列表（结果通过 audio_list_result 信号返回）。"""
         self._submit(self._fetch_audio_list_async(robot_id, request_id))
@@ -837,6 +844,9 @@ class RobotManager(QObject):
     def upload_audio(self, robot_id: str, file_path: str):
         """上传音频文件到机器人（MP3 自动转 WAV）。"""
         self._submit(self._upload_audio_async(robot_id, file_path))
+
+    def delete_audio(self, robot_id: str, audio_uuid: str, audio_name: str):
+        self._submit(self._delete_audio_async(robot_id, audio_uuid, audio_name))
 
     def scan_network(self, timeout: float = 3.0):
         self._submit(self._scan_network_async(timeout))
@@ -1596,16 +1606,19 @@ class RobotManager(QObject):
             raise RuntimeError(_t("机器人返回错误码 {code}", code=code))
         return envelope.get("data", envelope) if isinstance(envelope, dict) else envelope
 
+    @staticmethod
+    def _audio_pub_sub(robot: Optional[RobotInfo]):
+        if not robot or not robot.is_go2:
+            raise ValueError(_t("非 Go2 机器人"))
+        if robot.status != STATUS_CONNECTED or not robot.conn:
+            raise RuntimeError(_t("未连接"))
+        return robot.conn.datachannel.pub_sub
+
     async def _fetch_audio_list_async(self, robot_id: str, request_id: int = 0):
         robot = self._robots.get(robot_id)
         try:
-            if not robot or not robot.is_go2:
-                raise ValueError(_t("非 Go2 机器人"))
-            if robot.status != STATUS_CONNECTED or not robot.conn:
-                raise RuntimeError(_t("未连接"))
-
             items = await self._request_audio_hub(
-                robot.conn.datachannel.pub_sub, AUDIO_API["GET_AUDIO_LIST"], {})
+                self._audio_pub_sub(robot), AUDIO_API["GET_AUDIO_LIST"], {})
             if isinstance(items, (str, bytes, bytearray)):
                 items = json.loads(items)
             if isinstance(items, dict):
@@ -1680,6 +1693,20 @@ class RobotManager(QObject):
     async def _resume_audio_async(self, robot_ids: List[str]):
         await self._audio_hub_cmd_async(
             robot_ids, AUDIO_API["UNSUSPEND"], {}, "恢复音频")
+
+    async def _delete_audio_async(self, robot_id: str, audio_uuid: str, audio_name: str):
+        robot = self._robots.get(robot_id)
+        name = robot.name if robot else robot_id
+        try:
+            await self._request_audio_hub(
+                self._audio_pub_sub(robot), AUDIO_API["SELECT_DELETE"], {"unique_id": audio_uuid})
+        except Exception as e:
+            error = str(e) or type(e).__name__
+            self._log(f"❌ [{name}] 删除音频 [{audio_name}] 失败：{error}", "error")
+            self.audio_delete_done.emit(robot_id, audio_uuid, False, error)
+        else:
+            self._log(f"✅ [{name}] 已删除音频 [{audio_name}]")
+            self.audio_delete_done.emit(robot_id, audio_uuid, True, "")
 
     @staticmethod
     def _read_audio_for_upload(file_path: str) -> bytes:

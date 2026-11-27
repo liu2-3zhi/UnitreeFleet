@@ -436,6 +436,9 @@ _EN: dict[str, str] = {
     "⏸ 暂停": "⏸ Pause",
     "⏵ 继续": "⏵ Resume",
     "上传": "Upload",
+    "删除音频": "Delete Audio",
+    "确定从 {robot} 删除音频「{name}」吗？": "Delete audio ‘{name}’ from {robot}?",
+    "音频删除失败": "Audio deletion failed",
     "正在加载…": "Loading…",
     "（无音频文件）": "(no audio files)",
     "获取音频列表失败：{err}": "Could not fetch audio files: {err}",
@@ -453,6 +456,18 @@ _EN: dict[str, str] = {
     "选择音频文件": "Choose audio file",
     "音频文件 (*.mp3 *.wav);;MP3 (*.mp3);;WAV (*.wav)":
         "Audio files (*.mp3 *.wav);;MP3 (*.mp3);;WAV (*.wav)",
+    "音频": "Audio",
+    "选择音频": "Select audio",
+    "添加音频播放": "Add Audio Playback",
+    "音频在本步开始时播放，步骤时长决定何时开始下一步。":
+        "Audio starts at this step. The step duration sets when the next step begins.",
+    "该轨道对应的 Go2 未连接": "The Go2 assigned to this track is disconnected",
+    "正在读取编排所需的音频列表…": "Loading audio lists for this choreography…",
+    "{robot} 的音频列表读取失败：{err}": "Could not load audio from {robot}: {err}",
+    "{robot} 不支持 Go2 音频播放": "{robot} does not support Go2 audio playback",
+    "{robot} 上找不到音频「{name}」": "Audio ‘{name}’ was not found on {robot}",
+    "{robot} 上有多个同名音频「{name}」": "More than one file is named ‘{name}’ on {robot}",
+    "编排播放完成": "Choreography complete",
 
     # ── Choreography extras ──
     "确认删除": "Confirm delete",
