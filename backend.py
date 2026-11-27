@@ -558,8 +558,8 @@ class RobotManager(QObject):
     audio_upload_cancelled = pyqtSignal(str)          # robot_id
     audio_upload_done     = pyqtSignal(str, bool, str) # robot_id, ok, msg
     audio_delete_done     = pyqtSignal(str, str, bool, str)  # robot_id, audio_uuid, ok, error
-    lidar_capture_status  = pyqtSignal(str, bool, str)  # robot_id, running, message
-    lidar_capture_frame   = pyqtSignal(str, int, int)  # robot_id, frame points, accumulated points
+    lidar_capture_status  = pyqtSignal(str, object, bool, str)  # robot_id, map, running, message
+    lidar_capture_frame   = pyqtSignal(str, object, int, int)  # robot_id, map, frame points, accumulated points
 
     # 执行后会脱离行走模式的 sport 指令 api_id 集合。
     # 发送这些指令后，需要在下次摇杆移动前先发 RecoveryStand 恢复行走。
@@ -840,7 +840,7 @@ class RobotManager(QObject):
                     session["discarded_frames"] += 1
                     if session["discarded_frames"] == 1:
                         self.lidar_capture_status.emit(
-                            robot_id, True,
+                            robot_id, session["map"], True,
                             _t("已跳过不支持的雷达坐标帧：{frame}", frame=frame_id or "未标注"))
                     return
                 if session["frame_id"] is None:
@@ -850,7 +850,7 @@ class RobotManager(QObject):
                     if not session["frame_change_reported"]:
                         session["frame_change_reported"] = True
                         self.lidar_capture_status.emit(
-                            robot_id, True,
+                            robot_id, session["map"], True,
                             _t("坐标帧发生变化，已跳过：{frame}", frame=frame_id))
                     return
                 session["map"].add_frame(points)
@@ -858,12 +858,12 @@ class RobotManager(QObject):
                 session["points"] += len(points)
                 if session["frames"] == 1 and session["discarded_frames"]:
                     self.lidar_capture_status.emit(
-                        robot_id, True, _t("已收到注册坐标帧，正在累计"))
+                        robot_id, session["map"], True, _t("已收到注册坐标帧，正在累计"))
                 now = time.monotonic()
                 if now - session["last_emit"] >= 0.25:
                     session["last_emit"] = now
                     self.lidar_capture_frame.emit(
-                        robot_id, len(points), session["map"].point_count)
+                        robot_id, session["map"], len(points), session["map"].point_count)
             except Exception as exc:
                 logger.debug("[%s] LiDAR 帧解析失败：%s", robot.name, exc)
 
@@ -891,7 +891,7 @@ class RobotManager(QObject):
             pub.publish_without_callback(RTC_TOPIC["ULIDAR_SWITCH"], "on")
             stream_started = True
             pub.subscribe(lidar_topic, on_lidar)
-            self.lidar_capture_status.emit(robot_id, True,
+            self.lidar_capture_status.emit(robot_id, session["map"], True,
                                            _t("已开始采集，请手动绕场移动机器人"))
             logger.info("[%s] 三维采集已开始", robot.name)
         except BaseException:
@@ -961,7 +961,7 @@ class RobotManager(QObject):
                 except Exception as exc:
                     logger.debug("恢复雷达流量节省模式失败：%s", exc)
                 self.lidar_capture_status.emit(
-                    robot_id, False,
+                    robot_id, session["map"], False,
                     _t("三维采集已停止，共 {frames} 帧，{points} 个原始点",
                        frames=session["frames"], points=session["points"]))
                 logger.info("[%s] 三维采集已停止，frames=%d points=%d",

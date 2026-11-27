@@ -1849,9 +1849,7 @@ class ControlPanel(QWidget):
         if self._mapping_dialog is None:
             self._mapping_dialog = MappingDialog(self._mgr, selected_id, self)
         else:
-            self._mapping_dialog._closing = False
-            self._mapping_dialog._selected_robot_id = selected_id
-            self._mapping_dialog._refresh_targets()
+            self._mapping_dialog.select_robot(selected_id)
         self._mapping_dialog.show()
         self._mapping_dialog.raise_()
         self._mapping_dialog.activateWindow()

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -25,10 +25,9 @@ from lidar_mapping import PointCloudMap, synthetic_demo
 from mapping_viewer import open_point_cloud_viewer
 from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED
 
+
 class MappingDialog(QDialog):
     """Non-modal capture window so the operator can keep using movement controls."""
-
-    _operation_done = pyqtSignal(str, bool, str)
 
     def __init__(self, manager, selected_robot_id: Optional[str] = None, parent=None):
         super().__init__(parent)
@@ -36,14 +35,19 @@ class MappingDialog(QDialog):
         self._selected_robot_id = selected_robot_id
         self._map: Optional[PointCloudMap] = None
         self._active_robot_id: Optional[str] = None
-        self._closing = False
+        self._operation: Optional[Future] = None
+        self._stopping = False
+        self._operation_timer = QTimer(self)
+        self._operation_timer.setInterval(50)
+        self._operation_timer.timeout.connect(self._poll_operation)
         self.setWindowTitle(tr("三维建图"))
         self.setMinimumWidth(500)
         self.setModal(False)
         self._build_ui()
         self._mgr.lidar_capture_status.connect(self._on_capture_status)
         self._mgr.lidar_capture_frame.connect(self._on_capture_frame)
-        self._operation_done.connect(self._on_operation_done)
+        self._mgr.robot_status_changed.connect(self._refresh_targets)
+        self._mgr.robot_removed.connect(self._refresh_targets)
         self._refresh_targets()
 
     def _build_ui(self):
@@ -97,7 +101,14 @@ class MappingDialog(QDialog):
         root.addWidget(self._status)
         root.addStretch()
 
+    def select_robot(self, robot_id: Optional[str]):
+        if self._active_robot_id is None and robot_id is not None:
+            self._selected_robot_id = robot_id
+        self._refresh_targets()
+
     def _refresh_targets(self):
+        if self._active_robot_id is not None:
+            return
         previous = self._selected_robot_id
         self._target_combo.blockSignals(True)
         self._target_combo.clear()
@@ -131,61 +142,65 @@ class MappingDialog(QDialog):
         self._stop_btn.setEnabled(True)
         self._demo_btn.setEnabled(False)
         self._import_btn.setEnabled(False)
+        self._stats.setText(tr("尚未接收点云"))
         self._status.setText(tr("正在启动雷达采集…"))
-        future = self._mgr.start_lidar_capture(robot_id, self._map)
-        self._watch_future(future, "start")
+        self._watch_future(self._mgr.start_lidar_capture(robot_id, self._map))
 
     def _stop_capture(self):
         robot_id = self._active_robot_id
-        if not robot_id:
+        if not robot_id or self._stopping:
             return
+        self._stopping = True
         self._stop_btn.setEnabled(False)
         self._status.setText(tr("正在停止雷达采集…"))
-        self._watch_future(self._mgr.stop_lidar_capture(robot_id), "stop")
+        self._watch_future(self._mgr.stop_lidar_capture(robot_id))
 
-    def _watch_future(self, future: Future, operation: str):
-        def done(completed: Future):
-            try:
-                completed.result()
-            except Exception as exc:
-                if not self._closing:
-                    self._operation_done.emit(operation, False, str(exc))
-            else:
-                if not self._closing:
-                    self._operation_done.emit(operation, True, "")
-        future.add_done_callback(done)
+    def _watch_future(self, future: Future):
+        self._operation = future
+        self._operation_timer.start()
 
-    def _on_operation_done(self, operation: str, ok: bool, message: str):
-        if operation == "start" and not ok:
-            self._active_robot_id = None
-            self._target_combo.setEnabled(True)
-            self._start_btn.setEnabled(bool(self._selected_robot_id))
-            self._stop_btn.setEnabled(False)
-            self._demo_btn.setEnabled(True)
-            self._import_btn.setEnabled(True)
-            self._status.setText(tr("启动采集失败：{msg}", msg=message))
-        elif operation == "stop":
-            if not ok:
-                self._stop_btn.setEnabled(bool(self._active_robot_id))
-                self._status.setText(tr("停止采集失败：{msg}", msg=message))
-            else:
-                self._active_robot_id = None
-                self._target_combo.setEnabled(True)
-                self._start_btn.setEnabled(bool(self._selected_robot_id))
-                self._demo_btn.setEnabled(True)
-                self._import_btn.setEnabled(True)
-                self._status.setText(tr("采集已停止，可以打开三维视图或导出 PCD"))
-                self._refresh_targets()
-
-    def _on_capture_status(self, robot_id: str, running: bool, message: str):
-        if robot_id != self._active_robot_id:
+    def _poll_operation(self):
+        future = self._operation
+        if future is None or not future.done():
             return
-        self._status.setText(message)
-        if not running:
-            self._stop_btn.setEnabled(False)
+        self._operation = None
+        self._operation_timer.stop()
+        try:
+            future.result()
+        except Exception as exc:
+            if self._stopping:
+                self._stopping = False
+                self._stop_btn.setEnabled(True)
+                self._status.setText(tr("停止采集失败：{msg}", msg=str(exc)))
+            else:
+                self._finish_capture(tr("启动采集失败：{msg}", msg=str(exc)))
+        else:
+            if self._stopping:
+                self._finish_capture(tr("采集已停止，可以打开三维视图或导出 PCD"))
 
-    def _on_capture_frame(self, robot_id: str, frame_points: int, accumulated_points: int):
-        if robot_id != self._active_robot_id:
+    def _finish_capture(self, message: str):
+        self._active_robot_id = None
+        self._stopping = False
+        self._operation = None
+        self._operation_timer.stop()
+        self._target_combo.setEnabled(True)
+        self._stop_btn.setEnabled(False)
+        self._demo_btn.setEnabled(True)
+        self._import_btn.setEnabled(True)
+        self._status.setText(message)
+        self._refresh_targets()
+
+    def _on_capture_status(self, robot_id: str, point_map: PointCloudMap, running: bool, message: str):
+        if robot_id != self._active_robot_id or point_map is not self._map:
+            return
+        if not running:
+            self._finish_capture(message)
+        elif not self._stopping:
+            self._status.setText(message)
+
+    def _on_capture_frame(self, robot_id: str, point_map: PointCloudMap,
+                          frame_points: int, accumulated_points: int):
+        if robot_id != self._active_robot_id or point_map is not self._map:
             return
         self._stats.setText(tr("已接收当前帧 {frame} 点，累计地图 {total} 点",
                                frame=frame_points, total=accumulated_points))
@@ -241,14 +256,6 @@ class MappingDialog(QDialog):
             return
         self._status.setText(tr("PCD 已导出：{name}", name=Path(path).name))
 
-    def closeEvent(self, event):
-        self._closing = True
-        if self._active_robot_id:
-            self._mgr.stop_lidar_capture(self._active_robot_id)
-            self._active_robot_id = None
-        try:
-            self._mgr.lidar_capture_status.disconnect(self._on_capture_status)
-            self._mgr.lidar_capture_frame.disconnect(self._on_capture_frame)
-        except (TypeError, RuntimeError):
-            pass
-        event.accept()
+    def done(self, result: int):
+        self._stop_capture()
+        super().done(result)
