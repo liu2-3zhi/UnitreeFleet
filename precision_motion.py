@@ -9,6 +9,10 @@ PRECISION_MIN_SPEED_MPS = 0.23
 PRECISION_MAX_SPEED_MPS = 0.35
 _ANGLE_TOLERANCE = math.radians(2)
 _DISTANCE_TOLERANCE = 0.03
+_MIN_ANGLE_TOLERANCE = math.radians(0.35)
+_MIN_DISTANCE_TOLERANCE = 0.01
+_TARGET_TOLERANCE_FRACTION = 0.05
+_TURN_OVERSHOOT_TOLERANCE = math.radians(0.35)
 
 
 def read_pose(message: dict) -> tuple[float, float, float]:
@@ -33,22 +37,42 @@ class PrecisionMotion:
         self.distance = math.hypot(distance_m, lateral_m)
         self.speed_mps = speed_mps
         self.turn_remaining = math.radians(angle_deg)
+        # Match one minimum command step on normal targets, while keeping tiny
+        # targets outside the completion window at their starting pose.
+        self.angle_tolerance = min(
+            _ANGLE_TOLERANCE,
+            abs(self.turn_remaining) / 2,
+            max(_MIN_ANGLE_TOLERANCE, abs(self.turn_remaining) * _TARGET_TOLERANCE_FRACTION),
+        )
+        self.distance_tolerance = min(
+            _DISTANCE_TOLERANCE,
+            self.distance / 2,
+            max(_MIN_DISTANCE_TOLERANCE, self.distance * _TARGET_TOLERANCE_FRACTION),
+        )
         self.heading = yaw + self.turn_remaining
         self.path_heading = self.heading + math.atan2(lateral_m, distance_m)
         self.path_x = math.cos(self.path_heading)
         self.path_y = math.sin(self.path_heading)
         self.previous_yaw = yaw
         self.origin = (x, y) if angle_deg == 0 else None
+        self.turn_target_reached = False
         self.settled_samples = 0
 
     def update(self, pose: tuple[float, float, float]):
         """Return (velocity, phase, remaining) or None after reaching the target."""
         x, y, yaw = pose
-        self.turn_remaining -= math.remainder(yaw - self.previous_yaw, math.tau)
+        yaw_delta = math.remainder(yaw - self.previous_yaw, math.tau)
+        previous_remaining = self.turn_remaining
+        if self.origin is None and not self.turn_target_reached:
+            self.turn_remaining -= yaw_delta
+            crossed_target = previous_remaining * self.turn_remaining < 0
+            if crossed_target and abs(self.turn_remaining) <= _TURN_OVERSHOOT_TOLERANCE:
+                self.turn_remaining = 0
+                self.turn_target_reached = True
         self.previous_yaw = yaw
 
         if self.origin is None:
-            if abs(self.turn_remaining) > _ANGLE_TOLERANCE:
+            if abs(self.turn_remaining) > self.angle_tolerance:
                 self.settled_samples = 0
                 yaw_speed = _bounded(1.5 * self.turn_remaining, 0.6, 0.12)
                 return (0.0, 0.0, yaw_speed), "turn", abs(self.turn_remaining)
@@ -64,7 +88,7 @@ class PrecisionMotion:
         along = self.distance - (dx * self.path_x + dy * self.path_y)
         across = dx * self.path_y - dy * self.path_x
         remaining = math.hypot(along, across)
-        if remaining <= _DISTANCE_TOLERANCE:
+        if remaining <= self.distance_tolerance:
             self.settled_samples += 1
             if self.settled_samples >= 2:
                 return None

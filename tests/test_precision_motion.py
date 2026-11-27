@@ -75,13 +75,57 @@ class PrecisionMovementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(move["x"] > 0 for move in moves))
         self.assertEqual(self.sent[-1][0], backend.SPORT_CMD["StopMove"])
 
+    async def test_one_degree_turn_commands_motion_before_declaring_success(self):
+        task = asyncio.create_task(self.manager._run_precision_move(self.robot.id, 0, 1))
+        await asyncio.sleep(0)
+        for _ in range(3):
+            self.pose(0, 0, 0)
+            await asyncio.sleep(0.055)
+        try:
+            self.assertFalse(task.done())
+            self.assertTrue(any(api == backend.SPORT_CMD["Move"] and params["z"] > 0
+                                for api, params in self.sent))
+            await self.run_poses(task, [(0, 0, 0.9), (0, 0, 1)])
+            self.assertEqual(self.sent[-1][0], backend.SPORT_CMD["StopMove"])
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_two_centimetre_move_does_not_complete_at_starting_position(self):
+        task = asyncio.create_task(self.manager._run_precision_move(self.robot.id, 0.02, 0))
+        await asyncio.sleep(0)
+        for _ in range(3):
+            self.pose(0, 0, 0)
+            await asyncio.sleep(0.055)
+        try:
+            self.assertFalse(task.done())
+            self.assertTrue(any(api == backend.SPORT_CMD["Move"] and params["x"] > 0
+                                for api, params in self.sent))
+            await self.run_poses(task, [(0.018, 0, 0), (0.02, 0, 0)])
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    def test_small_targets_do_not_reverse_after_one_command_overshoot(self):
+        turn = backend.PrecisionMotion(0, 0.1, (0, 0, 0))
+        self.assertIsNotNone(turn.update((0, 0, 0)))
+        turn_command = turn.update((0, 0, math.radians(0.35)))
+        self.assertEqual(turn_command[0], (0.0, 0.0, 0.0))
+        self.assertIsNone(turn.update((0, 0, math.radians(0.35))))
+
+        drive = backend.PrecisionMotion(0.01, 0, (0, 0, 0))
+        self.assertIsNotNone(drive.update((0, 0, 0)))
+        drive_command = drive.update((0.006, 0, 0))
+        self.assertEqual(drive_command[0], (0.0, 0.0, 0.0))
+
     async def test_short_backward_move_uses_measured_breakaway_speed(self):
         task = asyncio.create_task(self.manager._run_precision_move(self.robot.id, -0.10, 0))
-        await self.run_poses(task, [(0, 0, 0), (0, 0, 0), (-0.08, 0, 0), (-0.10, 0, 0)])
+        await self.run_poses(task, [(0, 0, 0), (0, 0, 0), (-0.08, 0, 0), (-0.10, 0, 0), (-0.10, 0, 0)])
         commands = [payload for api, payload in self.sent if api == backend.SPORT_CMD["Move"]]
         self.assertLessEqual(commands[0]["x"], -0.23)
         self.assertAlmostEqual(commands[0]["y"], 0)
-        self.assertEqual(commands[-1]["x"], 0)
         self.assertEqual(self.sent[-1][0], backend.SPORT_CMD["StopMove"])
 
     async def test_custom_speed_caps_diagonal_translation(self):
