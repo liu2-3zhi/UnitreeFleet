@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import time as _time
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
@@ -48,10 +49,10 @@ os.makedirs(CHOREO_AUTO_DIR, exist_ok=True)
 from PyQt6.QtCore import Qt, QTimer, QRect, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen, QFont
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QDialog, QFileDialog, QGroupBox,
+    QAbstractItemView, QButtonGroup, QDialog, QFileDialog, QGroupBox,
     QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMessageBox, QProgressBar,
-    QPushButton, QScrollArea, QSizePolicy, QSlider, QDoubleSpinBox, QSpinBox,
+    QPushButton, QScrollArea, QSizePolicy, QSlider, QDoubleSpinBox, QSpinBox, QStyle,
     QSplitter, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
     QComboBox,
 )
@@ -152,6 +153,31 @@ class ChoreoStep:
     duration_ms: int   # 发送动作后等待多少毫秒再执行下一步
     parameters: dict = field(default_factory=dict)
 
+    @property
+    def audio_mode(self) -> str:
+        if self.action_type != "audio" or not isinstance(self.parameters, dict):
+            return ""
+        mode = self.parameters.get("audio_mode")
+        return mode if mode in ("async", "sync") else ""
+
+    @property
+    def audio_delay_ms(self) -> int:
+        delay = self.parameters.get("audio_delay_ms", 0) if self.audio_mode == "async" else 0
+        return max(0, delay) if isinstance(delay, int) else 0
+
+    @property
+    def audio_limit_ms(self) -> int:
+        limit = self.parameters.get("audio_limit_ms", 0) if self.audio_mode else 0
+        return max(0, limit) if isinstance(limit, int) else 0
+
+    @property
+    def is_turn(self) -> bool:
+        return self.action_type == "move" and bool((self.parameters or {}).get("rx"))
+
+    @property
+    def timeline_duration_ms(self) -> int:
+        return 0 if self.audio_mode else self.duration_ms
+
 
 @dataclass
 class ChoreoTrack:
@@ -160,8 +186,20 @@ class ChoreoTrack:
     robot_type: str    # "go2" | "g1"
     steps: List[ChoreoStep] = field(default_factory=list)
 
+    def preview_steps(self):
+        t_ms = 0
+        turn_start = None
+        for step in self.steps:
+            if step.audio_mode == "async":
+                anchor = t_ms if turn_start is None else turn_start
+                yield anchor + step.audio_delay_ms, step
+            else:
+                yield t_ms, step
+                turn_start = t_ms if step.is_turn else None
+                t_ms += step.timeline_duration_ms
+
     def total_duration_ms(self) -> int:
-        return sum(s.duration_ms for s in self.steps)
+        return max((start + step.timeline_duration_ms for start, step in self.preview_steps()), default=0)
 
 
 def _slot_role_name(idx0: int, robot_type: str) -> str:
@@ -224,6 +262,12 @@ class ChoreoScript:
 
     def has_any_steps(self) -> bool:
         return any(t.steps for t in self.tracks)
+
+    def duration_label(self) -> str:
+        duration = f"{self.total_duration_ms() / 1000:.1f}"
+        if any(step.audio_mode == "sync" for track in self.tracks for step in track.steps):
+            return f"≥ {duration}"
+        return duration
 
     def describe_layout(self) -> str:
         """例：'Go2 × 2 + G1 × 1（共 3 个位置）'"""
@@ -611,9 +655,12 @@ class TimelineCanvas(QWidget):
                        f"{icon} {track.role_name}")
 
             # steps
-            t_ms = 0
-            for si, step in enumerate(track.steps):
+            audio_markers = []
+            for si, (t_ms, step) in enumerate(track.preview_steps()):
                 sx = _LABEL_W + self._ms2px(t_ms)
+                if step.audio_mode:
+                    audio_markers.append((si, sx))
+                    continue
                 sw = max(6, self._ms2px(step.duration_ms))
                 bg = _STEP_BG.get(step.action_type, QColor("#2a2a3e"))
                 fg = _STEP_FG.get(step.action_type, QColor("#cdd6f4"))
@@ -634,7 +681,12 @@ class TimelineCanvas(QWidget):
                                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                                step.label)
 
-                t_ms += step.duration_ms
+            for si, sx in audio_markers:
+                marker = QRect(sx, y + 2, 8, 10)
+                color = QColor("#f5c2e7") if (ti, si) == self._sel else _STEP_FG["audio"]
+                p.fillRect(marker, color)
+                p.setPen(QColor("#1e1e2e"))
+                p.drawRect(marker)
 
         # ── grid lines ──
         p.setPen(QPen(QColor("#313244"), 1))
@@ -658,16 +710,18 @@ class TimelineCanvas(QWidget):
         if ti < 0 or ti >= len(self._script.tracks):
             return
         track = self._script.tracks[ti]
-        t_ms  = 0
-        for si, step in enumerate(track.steps):
+        hits = []
+        for si, (t_ms, step) in enumerate(track.preview_steps()):
             sx = _LABEL_W + self._ms2px(t_ms)
-            sw = max(6, self._ms2px(step.duration_ms))
-            if sx <= x <= sx + sw:
-                self._sel = (ti, si)
-                self.update()
-                self.step_selected.emit(ti, si)
-                return
-            t_ms += step.duration_ms
+            if step.audio_mode:
+                if sx <= x <= sx + 8 and y - _HEAD_H - ti * _TH <= 12:
+                    hits.insert(0, si)
+            elif sx <= x <= sx + max(6, self._ms2px(step.duration_ms)):
+                hits.append(si)
+        if hits:
+            self._sel = (ti, hits[0])
+            self.update()
+            self.step_selected.emit(*self._sel)
 
 
 # ──────────────────────────────────────────────────────────
@@ -925,28 +979,82 @@ class ChoreoEditorDialog(QDialog):
         return grp
 
     def _build_audio_picker(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
+        page = QScrollArea()
+        page.setWidgetResizable(True)
+        content = QWidget()
+        layout = QVBoxLayout(content)
         row = QHBoxLayout()
         self._audio_picker = QComboBox()
         self._audio_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self._audio_picker.setMinimumContentsLength(12)
+        self._audio_picker.setMinimumContentsLength(5)
         self._audio_picker.setPlaceholderText(tr("选择音频"))
         self._audio_picker.currentIndexChanged.connect(self._update_audio_add_button)
-        refresh = QPushButton(tr("刷新列表"))
+        refresh = QPushButton()
+        refresh.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
+        refresh.setToolTip(tr("刷新列表"))
+        refresh.setAccessibleName(tr("刷新列表"))
         refresh.setStyleSheet(_BTN)
         refresh.clicked.connect(self._refresh_audio_picker)
         row.addWidget(self._audio_picker, 1)
         row.addWidget(refresh)
         layout.addLayout(row)
 
+        modes = QHBoxLayout()
+        modes.setSpacing(0)
+        self._audio_async_btn = QPushButton(tr("异步播放"))
+        self._audio_sync_btn = QPushButton(tr("同步播放"))
+        self._audio_sync_btn.setToolTip(tr("同步播放会等当前音频结束，再执行本轨道的下一步。"))
+        mode_group = QButtonGroup(content)
+        for btn in (self._audio_async_btn, self._audio_sync_btn):
+            btn.setCheckable(True)
+            btn.setStyleSheet(_BTN + "QPushButton:checked { background: #1e3a5f; color: #89b4fa; }")
+            mode_group.addButton(btn)
+            modes.addWidget(btn)
+        self._audio_async_btn.setChecked(True)
+        modes.addStretch()
+        layout.addLayout(modes)
+
+        options = QGridLayout()
+        delay_label = QLabel(tr("播放延迟"))
+        self._audio_delay_spin = QDoubleSpinBox()
+        self._audio_delay_spin.setRange(0.0, 3600.0)
+        self._audio_delay_spin.setSingleStep(0.1)
+        self._audio_delay_spin.setDecimals(1)
+        self._audio_delay_spin.setSuffix(" s")
+        self._audio_delay_spin.setStyleSheet("QDoubleSpinBox { font-size: 12px; }")
+        self._audio_delay_spin.setToolTip(tr("紧接旋转步骤时，从发出旋转指令开始计时。否则从本步开始计时。"))
+        delay_label.setBuddy(self._audio_delay_spin)
+        options.addWidget(delay_label, 0, 0)
+        options.addWidget(self._audio_delay_spin, 0, 1)
+        self._audio_async_btn.toggled.connect(self._audio_delay_spin.setEnabled)
+
+        limit_label = QLabel(tr("播放时长"))
+        self._audio_limit_spin = QDoubleSpinBox()
+        self._audio_limit_spin.setRange(0.0, 3600.0)
+        self._audio_limit_spin.setSingleStep(0.1)
+        self._audio_limit_spin.setDecimals(1)
+        self._audio_limit_spin.setSuffix(" s")
+        self._audio_limit_spin.setStyleSheet("QDoubleSpinBox { font-size: 12px; }")
+        self._audio_limit_spin.setSpecialValueText(tr("不限"))
+        self._audio_limit_spin.setToolTip(tr("不限时完整播放。设定时长后，播放到时暂停。"))
+        limit_label.setBuddy(self._audio_limit_spin)
+        options.addWidget(limit_label, 1, 0)
+        options.addWidget(self._audio_limit_spin, 1, 1)
+        options.setColumnStretch(2, 1)
+        layout.addLayout(options)
+
         self._audio_add_btn = QPushButton(tr("添加音频播放"))
-        self._audio_add_btn.setStyleSheet(_PRIMARY)
+        self._audio_add_btn.setStyleSheet(_PRIMARY + "QPushButton { font-size: 12px; }")
         self._audio_add_btn.setEnabled(False)
-        self._audio_add_btn.setToolTip(tr("音频在本步开始时播放，步骤时长决定何时开始下一步。"))
         self._audio_add_btn.clicked.connect(self._add_audio_step)
         layout.addWidget(self._audio_add_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        self._apply_audio_btn = QPushButton(tr("更新所选音频步骤"))
+        self._apply_audio_btn.setStyleSheet(_BTN)
+        self._apply_audio_btn.setEnabled(False)
+        self._apply_audio_btn.clicked.connect(self._update_audio_step)
+        layout.addWidget(self._apply_audio_btn, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addStretch()
+        page.setWidget(content)
         return page
 
     def _on_action_tab_changed(self):
@@ -993,8 +1101,29 @@ class ChoreoEditorDialog(QDialog):
         if audio is None:
             return
         name = audio["name"]
-        self._add_step(ChoreoStep("audio", 0, name, int(self._dur_spin.value() * 1000),
-                                  {"audio_uuid": audio["uuid"], "audio_name": name}))
+        step = ChoreoStep("audio", 0, name, 0, {"audio_uuid": audio["uuid"], "audio_name": name})
+        self._set_audio_step_options(step)
+        self._add_step(step)
+
+    def _set_audio_step_options(self, step: ChoreoStep):
+        step.duration_ms = 0
+        step.parameters = dict(step.parameters or {})
+        step.parameters["audio_mode"] = "sync" if self._audio_sync_btn.isChecked() else "async"
+        step.parameters.pop("audio_delay_ms", None)
+        step.parameters.pop("audio_limit_ms", None)
+        if step.audio_mode == "async":
+            step.parameters["audio_delay_ms"] = round(self._audio_delay_spin.value() * 1000)
+        if self._audio_limit_spin.value() > 0:
+            step.parameters["audio_limit_ms"] = round(self._audio_limit_spin.value() * 1000)
+
+    def _update_audio_step(self):
+        step = self._selected_step()
+        if step is None or step.action_type != "audio":
+            return
+        self._set_audio_step_options(step)
+        self._is_dirty = True
+        self._refresh_step_list()
+        self._timeline.refresh()
 
     def _build_go2_picker(self) -> QWidget:
         page   = QWidget()
@@ -1197,12 +1326,12 @@ class ChoreoEditorDialog(QDialog):
         self._step_dur_spin.setDecimals(1)
         self._step_dur_spin.setSuffix(" s")
         self._step_dur_spin.setFixedWidth(90)
-        apply_btn = QPushButton(tr("应用"))
-        apply_btn.setStyleSheet(_PRIMARY)
-        apply_btn.setFixedHeight(28)
-        apply_btn.clicked.connect(self._apply_step_dur)
+        self._apply_dur_btn = QPushButton(tr("应用"))
+        self._apply_dur_btn.setStyleSheet(_PRIMARY)
+        self._apply_dur_btn.setFixedHeight(28)
+        self._apply_dur_btn.clicked.connect(self._apply_step_dur)
         dur_row.addWidget(self._step_dur_spin)
-        dur_row.addWidget(apply_btn)
+        dur_row.addWidget(self._apply_dur_btn)
         dur_row.addStretch()
         v.addLayout(dur_row)
 
@@ -1347,20 +1476,45 @@ class ChoreoEditorDialog(QDialog):
             return
         track = self._script.tracks[self._sel_track_idx]
         for i, step in enumerate(track.steps):
-            action = tr("音频") if step.action_type == "audio" else step.action_type
-            self._step_list.addItem(
-                f"{i + 1}. [{action}] {step.label}"
-                f"  ({step.duration_ms / 1000:.1f}s)")
+            if step.audio_mode == "async":
+                action = tr("异步播放")
+                detail = tr("延迟 {s} 秒", s=f"{step.audio_delay_ms / 1000:.1f}") if step.audio_delay_ms else ""
+            elif step.audio_mode == "sync":
+                action, detail = tr("同步播放"), ""
+            else:
+                action = tr("音频") if step.action_type == "audio" else step.action_type
+                detail = f"{step.duration_ms / 1000:.1f}s"
+            if step.audio_limit_ms:
+                limit = tr("最多 {s} 秒", s=f"{step.audio_limit_ms / 1000:.1f}")
+                detail = f"{detail} · {limit}" if detail else limit
+            suffix = f"  ({detail})" if detail else ""
+            self._step_list.addItem(f"{i + 1}. [{action}] {step.label}{suffix}")
         if 0 <= prev < self._step_list.count():
             self._step_list.setCurrentRow(prev)
+
+    def _selected_step(self) -> Optional[ChoreoStep]:
+        if 0 <= self._sel_track_idx < len(self._script.tracks):
+            steps = self._script.tracks[self._sel_track_idx].steps
+            if 0 <= self._sel_step_idx < len(steps):
+                return steps[self._sel_step_idx]
+        return None
 
     def _on_step_select(self, idx: int):
         self._sel_step_idx = idx
         self._timeline.set_selection(self._sel_track_idx, idx)
-        if (0 <= self._sel_track_idx < len(self._script.tracks) and
-                0 <= idx < len(self._script.tracks[self._sel_track_idx].steps)):
-            step = self._script.tracks[self._sel_track_idx].steps[idx]
+        step = self._selected_step()
+        is_audio = step is not None and step.action_type == "audio"
+        self._apply_audio_btn.setEnabled(is_audio)
+        can_set_duration = step is not None and not step.audio_mode
+        self._step_dur_spin.setEnabled(can_set_duration)
+        self._apply_dur_btn.setEnabled(can_set_duration)
+        if can_set_duration:
             self._step_dur_spin.setValue(step.duration_ms / 1000.0)
+        if is_audio:
+            mode_btn = self._audio_sync_btn if step.audio_mode == "sync" else self._audio_async_btn
+            mode_btn.setChecked(True)
+            self._audio_delay_spin.setValue(step.audio_delay_ms / 1000.0)
+            self._audio_limit_spin.setValue(step.audio_limit_ms / 1000.0)
 
     def _on_timeline_click(self, ti: int, si: int):
         """时间线点击 → 同步到列表选中。"""
@@ -1413,6 +1567,8 @@ class ChoreoEditorDialog(QDialog):
         steps = self._script.tracks[self._sel_track_idx].steps
         if 0 <= idx < len(steps):
             step = steps[idx]
+            if step.audio_mode:
+                return
             new_dur = int(self._step_dur_spin.value() * 1000)
 
             # sport / arm / g1_mode 这类动作没有"停动作"API，时长由固件行为决定，
@@ -1609,6 +1765,13 @@ class ChoreoEditorDialog(QDialog):
 # ──────────────────────────────────────────────────────────
 # ChoreoPlayerDialog — 播放器
 # ──────────────────────────────────────────────────────────
+@dataclass
+class _TrackPlayback:
+    next_step: int = 0
+    next_ms: int = 0
+    audio_wait: Optional[Tuple[ChoreoStep, Future]] = None
+
+
 class ChoreoPlayerDialog(QDialog):
     """
     编排播放器（新模型）：
@@ -1640,8 +1803,8 @@ class ChoreoPlayerDialog(QDialog):
         # 播放状态
         self._playing          = False
         self._start_t          = 0.0
-        self._events:     List[Tuple[int, int, ChoreoStep]] = []
-        self._next_evt         = 0
+        self._track_playback: List[_TrackPlayback] = []
+        self._delayed_audio: List[Tuple[int, int, ChoreoStep]] = []
         self._total_ms         = 0
         # 持续移动：{track_idx: (robot_id, lx, ly, rx, end_ms)} — 在 _tick 中持续发送
         self._active_moves: Dict[int, Tuple[str, float, float, float, int]] = {}
@@ -1651,7 +1814,7 @@ class ChoreoPlayerDialog(QDialog):
         self._prev_step_type: Dict[int, str] = {}
         self._audio_requests: Dict[str, int] = {}
         self._audio_catalogs: Dict[str, list] = {}
-        self._audio_started: set[str] = set()
+        self._audio_started: Dict[str, str] = {}
 
         self._timer = QTimer(self)
         self._timer.setInterval(20)   # 20ms tick，提高播放时间精度
@@ -1674,12 +1837,11 @@ class ChoreoPlayerDialog(QDialog):
         root.setSpacing(8)
 
         # 剧本信息
-        total_ms = self._script.total_duration_ms()
         info = QLabel(tr(
             "剧本：{name}  |  位置数：{n}  |  总时长：{s} 秒",
             name=self._script.name,
             n=len(self._script.tracks),
-            s=f"{total_ms / 1000:.1f}"))
+            s=self._script.duration_label()))
         info.setStyleSheet("color: #89b4fa; font-size: 12px;")
         root.addWidget(info)
 
@@ -1790,27 +1952,13 @@ class ChoreoPlayerDialog(QDialog):
 
     # ── 播放逻辑 ─────────────────────────────────────────────
 
-    def _build_event_list(self) -> bool:
-        """构建排序好的事件列表：[(abs_time_ms, track_idx, step)]。"""
-        if not self._compat_ok:
-            return False
-        self._events = []
-        for ti, track in enumerate(self._script.tracks):
-            t_ms = 0
-            for step in track.steps:
-                self._events.append((t_ms, ti, step))
-                t_ms += step.duration_ms
-        self._events.sort(key=lambda e: e[0])
-        self._total_ms = self._script.total_duration_ms()
-        return True
-
     def _on_play(self):
         if self._playing or self._audio_requests:
             return
         if not self._compat_ok:
             QMessageBox.warning(self, tr("无法播放"), self._compat_msg)
             return
-        if not self._build_event_list() or not self._events:
+        if not self._script.has_any_steps():
             QMessageBox.warning(self, tr("提示"), tr("编排中所有轨道都没有步骤。"))
             return
 
@@ -1843,7 +1991,8 @@ class ChoreoPlayerDialog(QDialog):
 
     def _start_playback(self):
         self._playing  = True
-        self._next_evt = 0
+        self._track_playback = [_TrackPlayback() for _ in self._script.tracks]
+        self._total_ms = self._script.total_duration_ms()
         self._start_t  = _time.monotonic()
         self._finish_called = False
         self._prev_step_type.clear()
@@ -1947,23 +2096,11 @@ class ChoreoPlayerDialog(QDialog):
         if not self._playing:
             return
 
-        elapsed_ms = int((_time.monotonic() - self._start_t) * 1000)
-
-        # 进度条更新
-        if self._total_ms > 0:
-            self._progress.setValue(
-                min(1000, int(elapsed_ms * 1000 / self._total_ms)))
-            self._progress.setFormat(
-                f"{elapsed_ms / 1000:.1f}s / {self._total_ms / 1000:.1f}s")
-
-        # 触发到期事件
-        while self._next_evt < len(self._events):
-            ev_ms, ti, step = self._events[self._next_evt]
-            if elapsed_ms >= ev_ms:
-                self._fire_step(ti, step, ev_ms)
-                self._next_evt += 1
-            else:
-                break
+        elapsed_ms = self._elapsed_ms()
+        self._resume_audio_tracks(elapsed_ms)
+        self._play_due_audio(elapsed_ms)
+        self._advance_tracks(elapsed_ms)
+        self._update_playback_progress(elapsed_ms)
 
         # 持续移动：限频到 ~80ms 发一次（20ms tick 时 4 次才发 1 次）；
         # 避免把 rt/wirelesscontroller 刷爆、压垮 asyncio 任务队列
@@ -1977,19 +2114,91 @@ class ChoreoPlayerDialog(QDialog):
                 self._mgr.send_joystick([robot_id], lx, ly, rx)
                 self._last_joy_sent[ti] = now_s
 
-        # 全部触发且时间到 → 完成
-        if (self._next_evt >= len(self._events) and
-                elapsed_ms >= self._total_ms):
+        if not self._delayed_audio and all(
+            state.next_step == len(track.steps) and state.next_ms <= elapsed_ms and state.audio_wait is None
+            for track, state in zip(self._script.tracks, self._track_playback)
+        ):
             self._on_finish()
 
-    def _fire_step(self, track_idx: int, step: ChoreoStep, start_ms: int = 0):
+    def _elapsed_ms(self):
+        return int((_time.monotonic() - self._start_t) * 1000)
+
+    def _advance_tracks(self, elapsed_ms: int):
+        while (due := min(
+            ((state.next_ms, ti) for ti, (track, state) in enumerate(zip(self._script.tracks, self._track_playback))
+             if state.next_ms <= elapsed_ms and state.audio_wait is None and state.next_step < len(track.steps)),
+            default=None,
+        )) is not None:
+            start_ms, ti = due
+            steps = self._script.tracks[ti].steps
+            state = self._track_playback[ti]
+            step = steps[state.next_step]
+            state.next_step += 1
+            state.next_ms += step.timeline_duration_ms
+            if step.audio_mode == "async":
+                self._queue_async_audio(ti, step, elapsed_ms)
+                continue
+
+            sent = self._fire_step(ti, step, start_ms)
+            if step.is_turn:
+                turn_sent_ms = self._elapsed_ms()
+                # 紧接旋转的异步音频从首条旋转指令计时。
+                while state.next_step < len(steps) and steps[state.next_step].audio_mode == "async":
+                    if sent:
+                        self._queue_async_audio(ti, steps[state.next_step], turn_sent_ms)
+                    state.next_step += 1
+
+    def _queue_async_audio(self, track_idx: int, step: ChoreoStep, start_ms: int):
+        if step.audio_delay_ms == 0:
+            self._fire_step(track_idx, step)
+        else:
+            self._delayed_audio.append((start_ms + step.audio_delay_ms, track_idx, step))
+
+    def _play_due_audio(self, elapsed_ms: int):
+        remaining = []
+        for due, ti, step in sorted(self._delayed_audio, key=lambda item: item[0]):
+            if due <= elapsed_ms and self._track_playback[ti].audio_wait is None:
+                self._fire_step(ti, step)
+            else:
+                remaining.append((due, ti, step))
+        self._delayed_audio = remaining
+
+    def _resume_audio_tracks(self, elapsed_ms: int):
+        for ti, state in enumerate(self._track_playback):
+            if state.audio_wait is None:
+                continue
+            step, future = state.audio_wait
+            if not future.done():
+                continue
+            state.audio_wait = None
+            state.next_ms = elapsed_ms
+            self._audio_started.pop(self._role_robot_ids[ti], None)
+            try:
+                future.result()
+            except Exception as e:
+                self._log(tr("{role} 的音频「{name}」播放失败：{err}",
+                             role=self._script.tracks[ti].role_name, name=step.label,
+                             err=str(e) or type(e).__name__), "#f9e2af")
+
+    def _update_playback_progress(self, elapsed_ms: int):
+        elapsed = f"{elapsed_ms / 1000:.1f}s"
+        if self._total_ms > 0:
+            self._progress.setValue(min(999, int(elapsed_ms * 1000 / self._total_ms)))
+        if any(state.audio_wait for state in self._track_playback):
+            self._progress.setFormat(tr("等待音频播放结束 · {s}", s=elapsed))
+        elif elapsed_ms < self._total_ms:
+            self._progress.setFormat(f"{elapsed} / {self._total_ms / 1000:.1f}s")
+        else:
+            self._progress.setFormat(elapsed)
+
+    def _fire_step(self, track_idx: int, step: ChoreoStep, start_ms: int = 0) -> bool:
         """发送单条步骤指令到对应机器人。"""
-        # 无论什么新步骤，先停止该轨道正在进行的持续移动
-        self._stop_track_move(track_idx)
+        if step.audio_mode != "async":
+            self._stop_track_move(track_idx)
 
         robot_id = self._role_robot_ids[track_idx]
         if robot_id is None:
-            return
+            return False
         robot = self._mgr.get_robot(robot_id)
         if not robot or robot.status != STATUS_CONNECTED:
             track = self._script.tracks[track_idx]
@@ -1997,7 +2206,7 @@ class ChoreoPlayerDialog(QDialog):
                 tr("⚠ {role}：机器人未连接，跳过 [{label}]",
                    role=track.role_name, label=step.label),
                 "#f9e2af")
-            return
+            return False
         
         # 在执行移动步骤前，确保该机器人处于可行走姿态
         if step.action_type == "move" and robot.is_go2:
@@ -2009,7 +2218,8 @@ class ChoreoPlayerDialog(QDialog):
 
         track = self._script.tracks[track_idx]
         prev_type = self._prev_step_type.get(track_idx, "")
-        self._prev_step_type[track_idx] = step.action_type
+        if step.audio_mode != "async":
+            self._prev_step_type[track_idx] = step.action_type
 
         self._log(
             f"▶ {track.role_name} [{robot.name}]：{step.label}",
@@ -2029,7 +2239,7 @@ class ChoreoPlayerDialog(QDialog):
         elif step.action_type == "g1_mode":
             self._mgr.send_g1_switch_mode([robot_id], step.api_id)
         elif step.action_type == "audio":
-            self._play_audio_step(robot, step)
+            self._play_audio_step(track_idx, robot, step)
         elif step.action_type == "move":
             p   = step.parameters or {}
             lx  = p.get("lx", 0.0)
@@ -2049,8 +2259,9 @@ class ChoreoPlayerDialog(QDialog):
             # 注：ContinuousGait 模式已在 _fire_step 开头设置，这里直接发摇杆
             self._mgr.send_joystick([robot_id], lx, ly, rx)
             self._last_joy_sent[track_idx] = _time.monotonic()
+        return True
 
-    def _play_audio_step(self, robot: RobotInfo, step: ChoreoStep):
+    def _play_audio_step(self, track_idx: int, robot: RobotInfo, step: ChoreoStep):
         if not robot.is_go2:
             self._log(tr("{robot} 不支持 Go2 音频播放", robot=robot.name), "#f9e2af")
             return
@@ -2069,13 +2280,24 @@ class ChoreoPlayerDialog(QDialog):
                 self._log(tr(message, robot=robot.name, name=name), "#f9e2af")
                 return
             audio = matches[0]
-        self._mgr.play_audio([robot.id], audio["uuid"], audio["name"])
-        self._audio_started.add(robot.id)
+        if step.audio_mode == "sync" or step.audio_limit_ms:
+            future = self._mgr.play_audio_until_finished(robot.id, audio["uuid"], step.audio_limit_ms)
+            if step.audio_mode == "sync":
+                self._track_playback[track_idx].audio_wait = (step, future)
+        else:
+            self._mgr.play_audio([robot.id], audio["uuid"], audio["name"])
+        self._audio_started[robot.id] = step.audio_mode
 
-    def _pause_choreo_audio(self):
-        if self._audio_started:
-            self._mgr.pause_audio(sorted(self._audio_started))
-            self._audio_started.clear()
+    def _pause_choreo_audio(self, *, completed: bool = False):
+        self._delayed_audio.clear()
+        for state in self._track_playback:
+            if state.audio_wait is not None:
+                state.audio_wait[1].cancel()
+                state.audio_wait = None
+        robot_ids = sorted(rid for rid, mode in self._audio_started.items() if not completed or mode != "async")
+        if robot_ids:
+            self._mgr.pause_audio(robot_ids)
+        self._audio_started.clear()
 
     def _schedule_sport_cmd(self, robot_id: str, step: ChoreoStep, delay_ms: int):
         """发送 sport 指令，可选延迟。使用 fire-and-forget 不等待回复。
@@ -2137,13 +2359,15 @@ class ChoreoPlayerDialog(QDialog):
         self._playing = False
         self._timer.stop()
         self._stop_all_moves()
-        self._pause_choreo_audio()
+        self._pause_choreo_audio(completed=True)
         # 编排时间线走完后必须主动发收尾指令：
         # 1) Go2 没有可靠的"停动作"API，舞蹈会一直循环（见 logs/app.log 的
         #    "跳个不停"问题），只有切 MOTION_SWITCHER 才能强制中断；
         # 2) 收尾后 RecoveryStand 让狗回到可控状态，避免下次摇杆无响应。
         motion_stopped = self._stop_sport_commands()
         self._progress.setValue(1000)
+        elapsed = self._elapsed_ms()
+        self._progress.setFormat(f"{elapsed / 1000:.1f}s")
         self._play_btn.setEnabled(self._compat_ok)
         self._stop_btn.setEnabled(False)
         try:
@@ -2311,7 +2535,6 @@ class ChoreoLibraryDialog(QDialog):
                 self._scripts.append(None)
                 continue
 
-            total_s = script.total_duration_ms() / 1000
             ok, why = check_script_compat(script, ordered)
             compat = tr("✅ 可播放") if ok else tr("⚠ 布局不匹配")
             compat_color = "#a6e3a1" if ok else "#f9e2af"
@@ -2319,7 +2542,7 @@ class ChoreoLibraryDialog(QDialog):
             text = (
                 f"{compat}   {script.name}"
                 f"   |   {tr('要求：')}{script.describe_layout()}"
-                f"   |   {total_s:.1f}s   |   {fpath.name}")
+                f"   |   {script.duration_label()}s   |   {fpath.name}")
             item = QListWidgetItem(f"  {text}")
             item.setForeground(QColor(compat_color))
             item.setData(Qt.ItemDataRole.UserRole, ok)

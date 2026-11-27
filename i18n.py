@@ -458,9 +458,25 @@ _EN: dict[str, str] = {
         "Audio files (*.mp3 *.wav);;MP3 (*.mp3);;WAV (*.wav)",
     "音频": "Audio",
     "选择音频": "Select audio",
-    "添加音频播放": "Add Audio Playback",
-    "音频在本步开始时播放，步骤时长决定何时开始下一步。":
-        "Audio starts at this step. The step duration sets when the next step begins.",
+    "添加音频播放": "Add Audio",
+    "异步播放": "Async",
+    "同步播放": "Sync",
+    "播放延迟": "Delay",
+    "延迟 {s} 秒": "{s}s delay",
+    "播放时长": "Length",
+    "不限": "Full",
+    "最多 {s} 秒": "Up to {s}s",
+    "不限时完整播放。设定时长后，播放到时暂停。":
+        "Unlimited plays the whole file. A time limit pauses playback when it expires.",
+    "紧接旋转步骤时，从发出旋转指令开始计时。否则从本步开始计时。":
+        "After a turn step, the delay starts when the turn command is sent. Otherwise it starts at this step.",
+    "同步播放会等当前音频结束，再执行本轨道的下一步。":
+        "Sync playback waits for this audio to finish before advancing this track.",
+    "更新所选音频步骤": "Update Step",
+    "等待音频播放结束 · {s}": "Waiting for audio · {s}",
+    "等待机器人报告音频播放状态超时": "Timed out waiting for the robot's audio status",
+    "目标音频被另一首音频打断": "Another track interrupted the selected audio",
+    "{role} 的音频「{name}」播放失败：{err}": "Audio ‘{name}’ failed on {role}: {err}",
     "该轨道对应的 Go2 未连接": "The Go2 assigned to this track is disconnected",
     "正在读取编排所需的音频列表…": "Loading audio lists for this choreography…",
     "{robot} 的音频列表读取失败：{err}": "Could not load audio from {robot}: {err}",

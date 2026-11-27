@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 from io import BytesIO
 from itertools import count
 from typing import Dict, List, Optional
@@ -149,6 +150,7 @@ STATUS_RECONNECTING  = "reconnecting"
 STATUS_ERROR         = "error"
 
 _AUDIO_REQUEST_TIMEOUT = 10.0
+_AUDIO_STATE_TIMEOUT = 10.0
 _audio_list_request_ids = count(1)
 
 GO2_SN_PREFIXES = ("B42D",)
@@ -590,6 +592,7 @@ class RobotManager(QObject):
         self._pending_cleanup: Dict[str, object] = {}
         # 看门狗代际编号：每次新建看门狗时递增，旧看门狗检测到不匹配后自动退出
         self._watchdog_gen: Dict[str, int] = {}
+        self._audio_playback_tasks: Dict[str, asyncio.Task] = {}
         # 录制钩子：(event, robot_ids, **kw) 可选回调
         self._rec_hook = None
 
@@ -832,6 +835,10 @@ class RobotManager(QObject):
     def play_audio(self, robot_ids: List[str], audio_uuid: str, audio_name: str):
         """在指定机器人上播放音频。"""
         self._submit(self._play_audio_async(list(robot_ids), audio_uuid, audio_name))
+
+    def play_audio_until_finished(self, robot_id: str, audio_uuid: str,
+                                  limit_ms: int = 0) -> Future:
+        return self._submit(self._play_audio_until_finished_async(robot_id, audio_uuid, limit_ms))
 
     def pause_audio(self, robot_ids: List[str]):
         """暂停音频播放。"""
@@ -1584,16 +1591,30 @@ class RobotManager(QObject):
     # ── 音频控制（AudioHub）内部异步实现 ──
 
     @staticmethod
+    async def _await_audio(awaitable, timeout: float):
+        # Python 3.10/3.11 的 wait_for 在回包与取消同时到达时可能吞掉取消。
+        task = asyncio.create_task(awaitable)
+        try:
+            done, _ = await asyncio.wait((task,), timeout=timeout)
+            if not done:
+                raise asyncio.TimeoutError
+            return task.result()
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+
+    @staticmethod
     async def _request_audio_hub(pub_sub, api_id: int, parameter: dict):
         try:
-            response = await asyncio.wait_for(
+            response = await RobotManager._await_audio(
                 pub_sub.publish_request_new(
                     RTC_TOPIC["AUDIO_HUB_REQ"],
                     {"api_id": api_id, "parameter": json.dumps(parameter)},
                 ),
                 timeout=_AUDIO_REQUEST_TIMEOUT,
             )
-        except TimeoutError as e:
+        except asyncio.TimeoutError as e:
             raise RuntimeError(_t("等待机器人回复超时")) from e
 
         if not isinstance(response, dict):
@@ -1682,11 +1703,85 @@ class RobotManager(QObject):
 
     async def _play_audio_async(self, robot_ids: List[str],
                                 audio_uuid: str, audio_name: str):
+        for robot_id in robot_ids:
+            self._cancel_audio_playback(robot_id)
         await self._audio_hub_cmd_async(
             robot_ids, AUDIO_API["SELECT_START_PLAY"],
             {"unique_id": audio_uuid}, f"播放音频 [{audio_name}]")
 
+    def _cancel_audio_playback(self, robot_id: str):
+        task = self._audio_playback_tasks.pop(robot_id, None)
+        if task is not None:
+            task.cancel()
+
+    async def _play_audio_until_finished_async(self, robot_id: str, audio_uuid: str, limit_ms: int = 0):
+        robot = self._robots.get(robot_id)
+        pub_sub = self._audio_pub_sub(robot)
+        topic = RTC_TOPIC["AUDIO_HUB_PLAY_STATE"]
+        states = asyncio.Queue()
+
+        def on_state(message):
+            data = message.get("data")
+            if isinstance(data, (str, bytes)):
+                try:
+                    data = json.loads(data)
+                except ValueError:
+                    return
+            if isinstance(data, dict) and isinstance(data.get("is_playing"), bool):
+                states.put_nowait((data.get("current_audio_unique_id"), data["is_playing"]))
+
+        self._cancel_audio_playback(robot_id)
+        task = asyncio.current_task()
+        self._audio_playback_tasks[robot_id] = task
+        try:
+            pub_sub.subscribe(topic, on_state)
+            await self._request_audio_hub(
+                pub_sub, AUDIO_API["SELECT_START_PLAY"], {"unique_id": audio_uuid})
+            loop = asyncio.get_running_loop()
+            acknowledged_at = loop.time()
+            stop_at = acknowledged_at + limit_ms / 1000 if limit_ms > 0 else None
+            start_deadline = acknowledged_at + _AUDIO_STATE_TIMEOUT
+            started = False
+            playing_uuid = None
+            while self._audio_playback_tasks.get(robot_id) is task:
+                if stop_at is not None:
+                    timeout = stop_at - loop.time()
+                else:
+                    timeout = _AUDIO_STATE_TIMEOUT if started else start_deadline - loop.time()
+                try:
+                    state_uuid, is_playing = await self._await_audio(states.get(), timeout)
+                except asyncio.TimeoutError as e:
+                    if self._audio_playback_tasks.get(robot_id) is not task:
+                        raise asyncio.CancelledError from e
+                    if stop_at is None:
+                        raise RuntimeError(_t("等待机器人报告音频播放状态超时")) from e
+                    if playing_uuid and playing_uuid != audio_uuid:
+                        raise RuntimeError(_t("目标音频被另一首音频打断")) from e
+                    await self._request_audio_hub(pub_sub, AUDIO_API["PAUSE"], {})
+                    return
+                playing_uuid = state_uuid if is_playing else None
+                if started:
+                    if not is_playing:
+                        return
+                    if state_uuid != audio_uuid:
+                        raise RuntimeError(_t("目标音频被另一首音频打断"))
+                elif is_playing and state_uuid == audio_uuid:
+                    started = True
+            raise asyncio.CancelledError
+        except Exception as e:
+            self._log(f"❌ [{robot.name}] 播放音频失败：{e}", "error")
+            raise
+        finally:
+            if self._audio_playback_tasks.get(robot_id) is task:
+                del self._audio_playback_tasks[robot_id]
+            if pub_sub.subscriptions.get(topic) is on_state:
+                del pub_sub.subscriptions[topic]
+                if pub_sub.channel.readyState == "open":
+                    pub_sub.unsubscribe(topic)
+
     async def _pause_audio_async(self, robot_ids: List[str]):
+        for robot_id in robot_ids:
+            self._cancel_audio_playback(robot_id)
         await self._audio_hub_cmd_async(
             robot_ids, AUDIO_API["PAUSE"], {}, "暂停音频")
 

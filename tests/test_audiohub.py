@@ -3,7 +3,9 @@ import json
 import logging
 import logging.handlers
 import os
+import time
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -17,6 +19,7 @@ with patch.object(logging.handlers, "RotatingFileHandler", return_value=logging.
     import backend
 
 from backend import AUDIO_API, ROBOT_TYPE_GO2, RTC_TOPIC, STATUS_CONNECTED, RobotInfo, RobotManager
+import choreography
 from choreography import ChoreoEditorDialog, ChoreoPlayerDialog, ChoreoScript, ChoreoStep, ChoreoTrack
 from main_window import Go2ControlTab
 from unitree_webrtc_connect.msgs.pub_sub import WebRTCDataChannelPubSub
@@ -178,16 +181,110 @@ class AudioHubTests(unittest.TestCase):
         })
         with patch.object(self.manager, "_submit", side_effect=asyncio.run):
             editor._action_tabs.setCurrentWidget(editor._audio_tab)
-        editor._dur_spin.setValue(0.5)
+        editor._audio_add_btn.click()
+        editor._audio_delay_spin.setValue(1.5)
+        editor._audio_limit_spin.setValue(1.0)
+        editor._audio_add_btn.click()
+        editor._audio_sync_btn.click()
+        self.assertFalse(editor._audio_delay_spin.isEnabled())
         editor._audio_add_btn.click()
 
         with TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "audio.json"
             editor._script.save(path)
             restored = ChoreoScript.load(path)
-        step = restored.tracks[0].steps[0]
-        self.assertEqual((step.action_type, step.duration_ms), ("audio", 500))
-        self.assertEqual(step.parameters, {"audio_uuid": "intro-1", "audio_name": "Intro"})
+        steps = restored.tracks[0].steps
+        self.assertEqual([(step.action_type, step.duration_ms) for step in steps], [("audio", 0)] * 3)
+        self.assertEqual([step.parameters for step in steps], [
+            {"audio_uuid": "intro-1", "audio_name": "Intro", "audio_mode": "async", "audio_delay_ms": 0},
+            {"audio_uuid": "intro-1", "audio_name": "Intro", "audio_mode": "async", "audio_delay_ms": 1500,
+             "audio_limit_ms": 1000},
+            {"audio_uuid": "intro-1", "audio_name": "Intro", "audio_mode": "sync", "audio_limit_ms": 1000},
+        ])
+
+    def test_async_audio_delay_runs_from_turn_start_and_stop_clears_pending_audio(self):
+        self.pub_sub.publish_request_new.return_value = robot_reply({
+            "audio_list": [{"CUSTOM_NAME": "Intro", "UNIQUE_ID": "intro-1"}]
+        })
+        for delay_ms in (0, 1000):
+            with self.subTest(delay_ms=delay_ms):
+                script = ChoreoScript("Turn with audio")
+                script.tracks.append(ChoreoTrack("#1 Go2", ROBOT_TYPE_GO2, [
+                    ChoreoStep("move", 0, "Turn", 3000, {"rx": 0.5}),
+                    ChoreoStep("audio", 0, "Intro", 0, {
+                        "audio_uuid": "intro-1", "audio_mode": "async", "audio_delay_ms": delay_ms,
+                    }),
+                ]))
+                player = ChoreoPlayerDialog(script, self.manager, [self.robot])
+                clock = SimpleNamespace(now=100.0, monotonic=lambda: clock.now, strftime=time.strftime)
+                calls = []
+                with patch.object(choreography, "_time", clock), patch.object(
+                    self.manager, "_submit", side_effect=asyncio.run
+                ), patch.object(self.manager, "send_sport_cmd_fire_and_forget"), patch.object(
+                    self.manager, "stop_choreography"
+                ), patch.object(self.manager, "pause_audio"), patch.object(
+                    self.manager, "send_joystick", side_effect=lambda *_: calls.append("turn")
+                ), patch.object(self.manager, "play_audio", side_effect=lambda *_: calls.append("audio")):
+                    player._play_btn.click()
+                    player._tick()
+                    self.assertEqual(calls, ["turn", "audio"] if delay_ms == 0 else ["turn"])
+                    if delay_ms:
+                        clock.now = 100.9
+                        player._tick()
+                        self.assertNotIn("audio", calls)
+                        clock.now = 101.1
+                        player._tick()
+                        self.assertEqual(calls.count("audio"), 1)
+
+                        player._stop_btn.click()
+                        player._play_btn.click()
+                        player._tick()
+                        player._stop_btn.click()
+                        clock.now = 110.0
+                        player._tick()
+                        self.assertEqual(calls.count("audio"), 1)
+                    player.close()
+
+    def test_sync_audio_only_waits_on_its_own_track(self):
+        other = RobotInfo("other", "Other", ROBOT_TYPE_GO2)
+        other.status = STATUS_CONNECTED
+        other.conn = self.robot.conn
+        self.manager._robots[other.id] = other
+        self.pub_sub.publish_request_new.return_value = robot_reply({
+            "audio_list": [{"CUSTOM_NAME": "Intro", "UNIQUE_ID": "intro-1"}]
+        })
+        script = ChoreoScript("Parallel tracks")
+        script.tracks.extend([
+            ChoreoTrack("#1 Go2", ROBOT_TYPE_GO2, [
+                ChoreoStep("audio", 0, "Intro", 0, {"audio_uuid": "intro-1", "audio_mode": "sync"}),
+                ChoreoStep("wait", 0, "After sync", 300),
+            ]),
+            ChoreoTrack("#2 Go2", ROBOT_TYPE_GO2, [
+                ChoreoStep("wait", 0, "Other start", 300),
+                ChoreoStep("wait", 0, "Other next", 300),
+            ]),
+        ])
+        done = Future()
+        clock = SimpleNamespace(now=100.0, monotonic=lambda: clock.now, strftime=time.strftime)
+        player = ChoreoPlayerDialog(script, self.manager, [self.robot, other])
+        with patch.object(choreography, "_time", clock), patch.object(
+            self.manager, "_submit", side_effect=asyncio.run
+        ), patch.object(self.manager, "play_audio_until_finished", create=True, return_value=done):
+            player._play_btn.click()
+            player._tick()
+            clock.now = 100.7
+            player._tick()
+            self.assertIn("Other next", player._log_edit.toPlainText())
+            self.assertNotIn("After sync", player._log_edit.toPlainText())
+            self.assertTrue(player._stop_btn.isEnabled())
+            done.set_result(None)
+            player._tick()
+            self.assertIn("After sync", player._log_edit.toPlainText())
+            self.assertTrue(player._stop_btn.isEnabled())
+            clock.now = 101.1
+            player._tick()
+            self.assertFalse(player._stop_btn.isEnabled())
+            player.close()
 
     def test_player_resolves_audio_on_the_assigned_robot_and_pauses_at_stop(self):
         script = ChoreoScript("With audio")
@@ -216,6 +313,62 @@ class AudioHubTests(unittest.TestCase):
         self.assertEqual(json.loads(calls[1].args[1]["parameter"]), {"unique_id": "this-go2"})
         sport.assert_not_called()
         stop_motion.assert_not_called()
+
+    def make_audio_channel(self):
+        commands = []
+        play_sent = asyncio.Event()
+
+        def send(wire):
+            message = json.loads(wire)
+            if message["type"] != "req":
+                return
+            identity = message["data"]["header"]["identity"]
+            api_id = identity["api_id"]
+            commands.append(api_id)
+            reply = robot_reply({}, api_id=api_id, request_id=identity["id"])
+            asyncio.get_running_loop().call_soon(pub_sub.run_resolve, reply)
+            if api_id == AUDIO_API["SELECT_START_PLAY"]:
+                play_sent.set()
+
+        pub_sub = WebRTCDataChannelPubSub(SimpleNamespace(readyState="open", send=send))
+        self.robot.conn.datachannel.pub_sub = pub_sub
+        return pub_sub, commands, play_sent
+
+    def test_audio_limit_pauses_and_natural_finish_needs_no_pause(self):
+        async def run(finish_early):
+            pub, commands, play_sent = self.make_audio_channel()
+            topic = RTC_TOPIC["AUDIO_HUB_PLAY_STATE"]
+
+            def publish_state(audio_uuid, playing):
+                pub.run_resolve({"type": "msg", "topic": topic, "data": {
+                    "current_audio_unique_id": audio_uuid, "is_playing": playing,
+                }})
+
+            loading = asyncio.create_task(self.manager._play_audio_until_finished_async(self.robot.id, "clip", 20))
+            await asyncio.wait_for(play_sent.wait(), 0.5)
+            publish_state("", False)
+            publish_state("clip", True)
+            if finish_early:
+                publish_state("", False)
+            await asyncio.wait_for(loading, 0.5)
+            self.assertEqual(commands, [1002] if finish_early else [1002, 1003])
+            self.assertNotIn(topic, pub.subscriptions)
+
+        for finish_early in (False, True):
+            with self.subTest(finish_early=finish_early):
+                asyncio.run(run(finish_early))
+
+    def test_replacing_a_limited_audio_cancels_its_pending_pause(self):
+        async def run():
+            _, commands, play_sent = self.make_audio_channel()
+            monitor = asyncio.create_task(self.manager._play_audio_until_finished_async(self.robot.id, "first", 30))
+            await asyncio.wait_for(play_sent.wait(), 0.5)
+            await self.manager._play_audio_async([self.robot.id], "replacement", "Replacement")
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(monitor, 0.5)
+            self.assertEqual(commands, [1002, 1002])
+
+        asyncio.run(run())
 
     def test_list_timeout_reports_an_error_and_ignores_late_reply(self):
         sent = []
