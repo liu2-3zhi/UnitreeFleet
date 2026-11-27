@@ -13,11 +13,13 @@ import json
 import logging
 import logging.handlers
 import os
+import shutil
 import socket
 import sys
 import threading
 import time
 import uuid
+from io import BytesIO
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -44,6 +46,7 @@ if _LIB_DIR not in sys.path:
 
 from unitree_webrtc_connect import UnitreeWebRTCConnection, WebRTCConnectionMethod
 from unitree_webrtc_connect.constants import RTC_TOPIC, SPORT_CMD, VUI_COLOR, AUDIO_API, DATA_CHANNEL_TYPE
+from unitree_webrtc_connect.util import get_nested_field
 
 from i18n import tr as _t
 
@@ -143,6 +146,8 @@ STATUS_CONNECTED     = "connected"
 STATUS_DISCONNECTED  = "disconnected"
 STATUS_RECONNECTING  = "reconnecting"
 STATUS_ERROR         = "error"
+
+_AUDIO_REQUEST_TIMEOUT = 10.0
 
 GO2_SN_PREFIXES = ("B42D",)
 G1_SN_PREFIXES  = ("B42F", "G100", "G1")
@@ -535,7 +540,7 @@ class RobotManager(QObject):
     scan_finished         = pyqtSignal(dict)          # sn -> ip
     command_result        = pyqtSignal(str, bool, str) # id, ok, msg
     log_message           = pyqtSignal(str)           # UI 日志（带时间戳）
-    audio_list_result     = pyqtSignal(str, list)     # robot_id, [{name, uuid}, ...]
+    audio_list_result     = pyqtSignal(str, list, str, int)  # robot_id, items, error, request_id
     audio_upload_progress = pyqtSignal(str, int, int)  # robot_id, current, total
     audio_upload_done     = pyqtSignal(str, bool, str) # robot_id, ok, msg
 
@@ -813,9 +818,9 @@ class RobotManager(QObject):
 
     # ── 音频控制（AudioHub）──
 
-    def fetch_audio_list(self, robot_id: str):
+    def fetch_audio_list(self, robot_id: str, request_id: int = 0):
         """获取指定机器人上的音频列表（结果通过 audio_list_result 信号返回）。"""
-        self._submit(self._fetch_audio_list_async(robot_id))
+        self._submit(self._fetch_audio_list_async(robot_id, request_id))
 
     def play_audio(self, robot_ids: List[str], audio_uuid: str, audio_name: str):
         """在指定机器人上播放音频。"""
@@ -1132,9 +1137,6 @@ class RobotManager(QObject):
 
     # ─────────────── 指令实现 ───────────────
     # ⚠️ 核心规则：
-    #   - 不使用 asyncio.wait_for 包裹 publish_request_new！
-    #     wait_for 取消协程 → 库内 Future 进入 cancelled 态 →
-    #     迟到响应触发 set_result() → InvalidStateError 刷屏。
     #   - 每个机器人独立构建 options dict（不共享对象）。
     #   - 使用 asyncio.gather(return_exceptions=True) 并发发送。
 
@@ -1571,43 +1573,68 @@ class RobotManager(QObject):
 
     # ── 音频控制（AudioHub）内部异步实现 ──
 
-    async def _fetch_audio_list_async(self, robot_id: str):
-        robot = self._robots.get(robot_id)
-        if not robot or not robot.is_go2:
-            return
-        if robot.status != STATUS_CONNECTED or not robot.conn:
-            self._log(f"⚠️ [{robot.name}] 未连接，无法获取音频列表", "warning")
-            return
+    @staticmethod
+    async def _request_audio_hub(pub_sub, api_id: int, parameter: dict):
         try:
-            resp = await robot.conn.datachannel.pub_sub.publish_request_new(
-                RTC_TOPIC["AUDIO_HUB_REQ"],
-                {"api_id": AUDIO_API["GET_AUDIO_LIST"],
-                 "parameter": json.dumps({})})
-            # 解析响应中的音频列表
+            response = await asyncio.wait_for(
+                pub_sub.publish_request_new(
+                    RTC_TOPIC["AUDIO_HUB_REQ"],
+                    {"api_id": api_id, "parameter": json.dumps(parameter)},
+                ),
+                timeout=_AUDIO_REQUEST_TIMEOUT,
+            )
+        except TimeoutError as e:
+            raise RuntimeError(_t("等待机器人回复超时")) from e
+
+        if not isinstance(response, dict):
+            raise ValueError(_t("机器人返回了无效的音频响应"))
+        envelope = response.get("data", response)
+        code = get_nested_field(envelope, "header", "status", "code")
+        if code is None:
+            code = get_nested_field(response, "header", "status", "code")
+        if code not in (None, 0, "0"):
+            raise RuntimeError(_t("机器人返回错误码 {code}", code=code))
+        return envelope.get("data", envelope) if isinstance(envelope, dict) else envelope
+
+    async def _fetch_audio_list_async(self, robot_id: str, request_id: int = 0):
+        robot = self._robots.get(robot_id)
+        try:
+            if not robot or not robot.is_go2:
+                raise ValueError(_t("非 Go2 机器人"))
+            if robot.status != STATUS_CONNECTED or not robot.conn:
+                raise RuntimeError(_t("未连接"))
+
+            items = await self._request_audio_hub(
+                robot.conn.datachannel.pub_sub, AUDIO_API["GET_AUDIO_LIST"], {})
+            if isinstance(items, (str, bytes, bytearray)):
+                items = json.loads(items)
+            if isinstance(items, dict):
+                for key in ("audio_list", "music_list", "list"):
+                    if key in items:
+                        value = items[key]
+                        items = [] if value is None else value
+                        break
+            if not isinstance(items, list):
+                raise ValueError(_t("机器人返回了无效的音频列表"))
+
             audio_list = []
-            if isinstance(resp, dict):
-                data = resp.get("data", resp)
-                if isinstance(data, str):
-                    data = json.loads(data)
-                # 常见响应格式：{..., "data": {"music_list": [...]}}
-                items = (data.get("music_list")
-                         or data.get("audio_list")
-                         or data.get("list")
-                         or [])
-                for item in items:
-                    if isinstance(item, dict):
-                        audio_list.append({
-                            "name": item.get("file_name")
-                                    or item.get("name", "未知"),
-                            "uuid": item.get("unique_id")
-                                    or item.get("uuid", ""),
-                        })
-            logger.info("[%s] 音频列表：%d 首", robot.name, len(audio_list))
-            self.audio_list_result.emit(robot_id, audio_list)
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                audio_uuid = item.get("UNIQUE_ID") or item.get("unique_id") or item.get("uuid")
+                if not isinstance(audio_uuid, str) or not audio_uuid.strip():
+                    continue
+                name = item.get("CUSTOM_NAME") or item.get("file_name") or item.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    name = _t("未知")
+                audio_list.append({"name": name, "uuid": audio_uuid})
         except Exception as e:
-            logger.warning("[%s] 获取音频列表失败: %s", robot.name, e)
-            self._log(f"❌ [{robot.name}] 获取音频列表失败：{e}", "error")
-            self.audio_list_result.emit(robot_id, [])
+            name = robot.name if robot else robot_id
+            self._log(f"❌ [{name}] 获取音频列表失败：{e}", "error")
+            self.audio_list_result.emit(robot_id, [], str(e) or type(e).__name__, request_id)
+        else:
+            logger.info("[%s] 音频列表：%d 首", robot.name, len(audio_list))
+            self.audio_list_result.emit(robot_id, audio_list, "", request_id)
 
     async def _audio_hub_cmd_async(self, robot_ids: List[str],
                                    api_id: int, parameter: dict,
@@ -1622,10 +1649,8 @@ class RobotManager(QObject):
                 continue
             if robot.status != STATUS_CONNECTED or not robot.conn:
                 continue
-            tasks.append(robot.conn.datachannel.pub_sub.publish_request_new(
-                RTC_TOPIC["AUDIO_HUB_REQ"],
-                {"api_id": api_id,
-                 "parameter": json.dumps(parameter)}))
+            tasks.append(self._request_audio_hub(
+                robot.conn.datachannel.pub_sub, api_id, parameter))
             valid_ids.append(robot_id)
             valid_names.append(robot.name)
 
@@ -1656,42 +1681,43 @@ class RobotManager(QObject):
         await self._audio_hub_cmd_async(
             robot_ids, AUDIO_API["UNSUSPEND"], {}, "恢复音频")
 
+    @staticmethod
+    def _read_audio_for_upload(file_path: str) -> bytes:
+        if not file_path.lower().endswith(".mp3"):
+            with open(file_path, "rb") as source:
+                return source.read()
+
+        if not (shutil.which("ffmpeg") or shutil.which("avconv")) or not (
+            shutil.which("ffprobe") or shutil.which("avprobe")
+        ):
+            raise RuntimeError(_t("无法转换 MP3，请将 FFmpeg 和 FFprobe 加入 PATH"))
+        try:
+            from pydub import AudioSegment
+        except ImportError as e:
+            raise RuntimeError(_t("缺少 pydub 库，无法转换 MP3")) from e
+
+        audio = AudioSegment.from_mp3(file_path).set_frame_rate(44100)
+        with BytesIO() as wav_file:
+            audio.export(wav_file, format="wav")
+            return wav_file.getvalue()
+
     async def _upload_audio_async(self, robot_id: str, file_path: str):
         robot = self._robots.get(robot_id)
         if not robot or not robot.is_go2:
-            self.audio_upload_done.emit(robot_id, False, "非 Go2 机器人")
+            self.audio_upload_done.emit(robot_id, False, _t("非 Go2 机器人"))
             return
         if robot.status != STATUS_CONNECTED or not robot.conn:
-            self.audio_upload_done.emit(robot_id, False, "未连接")
+            self.audio_upload_done.emit(robot_id, False, _t("未连接"))
             return
 
         file_name = os.path.splitext(os.path.basename(file_path))[0]
         self._log(f"♪ 上传音频 [{file_name}] → [{robot.name}]")
 
         try:
-            wav_path = file_path
-            # MP3 → WAV 转换（需要 pydub + ffmpeg）
-            if file_path.lower().endswith(".mp3"):
-                try:
-                    from pydub import AudioSegment
-                    import os as _os
-                    audio = AudioSegment.from_mp3(file_path)
-                    audio = audio.set_frame_rate(44100)
-                    # 修复P2：使用os.path.splitext解决无扩展名问题
-                    base_path = _os.path.splitext(file_path)[0]
-                    wav_path = base_path + ".wav"
-                    audio.export(wav_path, format="wav",
-                                 parameters=["-ar", "44100"])
-                    logger.info("[%s] MP3 → WAV 转换完成: %s", robot.name, wav_path)
-                except ImportError:
-                    self._log(f"❌ MP3 转换需要 pydub 库，请 pip install pydub",
-                              "error")
-                    self.audio_upload_done.emit(robot_id, False,
-                                                "缺少 pydub 库，无法转换 MP3")
-                    return
-
-            with open(wav_path, "rb") as f:
-                audio_data = f.read()
+            pub = robot.conn.datachannel.pub_sub
+            audio_data = await asyncio.to_thread(self._read_audio_for_upload, file_path)
+            if not audio_data:
+                raise ValueError(_t("音频文件为空"))
 
             file_md5 = hashlib.md5(audio_data).hexdigest()
             b64_data = base64.b64encode(audio_data).decode("utf-8")
@@ -1704,7 +1730,6 @@ class RobotManager(QObject):
                         robot.name, file_name, total,
                         len(audio_data) / 1024)
 
-            pub = robot.conn.datachannel.pub_sub
             for i, chunk in enumerate(chunks, 1):
                 param = {
                     "file_name": file_name,
@@ -1717,19 +1742,15 @@ class RobotManager(QObject):
                     "file_md5": file_md5,
                     "create_time": int(time.time() * 1000),
                 }
-                await pub.publish_request_new(
-                    RTC_TOPIC["AUDIO_HUB_REQ"],
-                    {"api_id": AUDIO_API["UPLOAD_AUDIO_FILE"],
-                     "parameter": json.dumps(param, ensure_ascii=True)})
+                await self._request_audio_hub(pub, AUDIO_API["UPLOAD_AUDIO_FILE"], param)
                 self.audio_upload_progress.emit(robot_id, i, total)
                 await asyncio.sleep(0.05)
 
             self._log(f"✅ 音频 [{file_name}] 上传完成")
             self.audio_upload_done.emit(robot_id, True, "")
         except Exception as e:
-            logger.error("[%s] 上传音频失败: %s", robot.name, e)
             self._log(f"❌ [{robot.name}] 上传音频失败：{e}", "error")
-            self.audio_upload_done.emit(robot_id, False, str(e))
+            self.audio_upload_done.emit(robot_id, False, str(e) or type(e).__name__)
 
     # ── 网络扫描 ──
 

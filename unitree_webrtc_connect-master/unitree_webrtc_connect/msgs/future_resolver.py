@@ -9,11 +9,20 @@ class FutureResolver:
         self.chunk_data_storage = {}
 
     def save_resolve(self, message_type, topic, future, identifier):
-        key = self.generate_message_key(message_type,topic,identifier)
-        if key in self.pending_callbacks:
-            self.pending_callbacks[key].append(future)
-        else:
-            self.pending_callbacks[key] = [future]
+        key = self.generate_message_key(message_type, topic, identifier)
+        self.pending_callbacks.setdefault(key, []).append(future)
+        future.add_done_callback(lambda completed: self._discard_cancelled(key, completed))
+
+    def _discard_cancelled(self, key, future):
+        if not future.cancelled():
+            return
+        callbacks = self.pending_callbacks.get(key)
+        if callbacks is None or future not in callbacks:
+            return
+        callbacks.remove(future)
+        if not callbacks:
+            del self.pending_callbacks[key]
+            self.chunk_data_storage.pop(key, None)
 
     def run_resolve_for_topic(self, message):
         if not message.get("type"):
@@ -57,11 +66,9 @@ class FutureResolver:
                     del self.chunk_data_storage[key]
 
         # Resolve the pending future with the final message
-        if key in self.pending_callbacks:
-            for future in self.pending_callbacks[key]:
-                if future:
-                    future.set_result(message)  # Resolve the future with the message
-            del self.pending_callbacks[key]
+        for future in self.pending_callbacks.pop(key, ()):
+            if not future.done():
+                future.set_result(message)
 
     def merge_array_buffers(self, buffers):
         total_length = sum(len(buf) for buf in buffers)
@@ -110,11 +117,9 @@ class FutureResolver:
                 del self.chunk_data_storage[key]  # Clean up the storage
 
         # Resolve the pending future with the final message
-        if key in self.pending_callbacks:
-            for future in self.pending_callbacks[key]:
-                if future:
-                    future.set_result(message)  # Resolve the future with the message
-            del self.pending_callbacks[key]
+        for future in self.pending_callbacks.pop(key, ()):
+            if not future.done():
+                future.set_result(message)
 
     def generate_message_key(self, message_type, topic, identifier):
         return identifier or f"{message_type} $ {topic}"

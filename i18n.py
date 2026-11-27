@@ -438,6 +438,18 @@ _EN: dict[str, str] = {
     "上传": "Upload",
     "正在加载…": "Loading…",
     "（无音频文件）": "(no audio files)",
+    "获取音频列表失败：{err}": "Could not fetch audio files: {err}",
+    "未知": "Unknown",
+    "音频上传失败": "Audio upload failed",
+    "等待机器人回复超时": "Timed out waiting for the robot",
+    "机器人返回错误码 {code}": "The robot returned error code {code}",
+    "机器人返回了无效的音频响应": "The robot returned an invalid audio response",
+    "机器人返回了无效的音频列表": "The robot returned an invalid audio list",
+    "非 Go2 机器人": "The robot is not a Go2",
+    "无法转换 MP3，请将 FFmpeg 和 FFprobe 加入 PATH":
+        "Could not convert MP3. Add FFmpeg and FFprobe to PATH.",
+    "缺少 pydub 库，无法转换 MP3": "Could not convert MP3 because pydub is missing",
+    "音频文件为空": "The audio file is empty",
     "选择音频文件": "Choose audio file",
     "音频文件 (*.mp3 *.wav);;MP3 (*.mp3);;WAV (*.wav)":
         "Audio files (*.mp3 *.wav);;MP3 (*.mp3);;WAV (*.wav)",

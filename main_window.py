@@ -1285,9 +1285,16 @@ class Go2ControlTab(QWidget):
         super().__init__(parent)
         self._mgr       = manager
         self._robot_ids : List[str] = []
+        self._audio_list_request_id = 0
+        self._upload_robot_id: Optional[str] = None
         self._build_ui()
 
     def set_robots(self, ids: List[str]):
+        if ids[:1] != self._robot_ids[:1]:
+            self._audio_list_request_id += 1
+            self._audio_items.clear()
+            self._audio_list_widget.clear()
+            self._upload_bar.setVisible(bool(ids and ids[0] == self._upload_robot_id))
         self._robot_ids = ids
 
     def _send(self, api_id: int, label: str):
@@ -1453,14 +1460,22 @@ class Go2ControlTab(QWidget):
     def _refresh_audio_list(self):
         if not self._robot_ids:
             return
+        self._audio_list_request_id += 1
         self._audio_list_widget.clear()
         self._audio_items.clear()
         self._audio_list_widget.addItem(tr("正在加载…"))
-        self._mgr.fetch_audio_list(self._robot_ids[0])
+        self._mgr.fetch_audio_list(self._robot_ids[0], self._audio_list_request_id)
 
-    def _on_audio_list_result(self, robot_id: str, items: list):
+    def _on_audio_list_result(self, robot_id: str, items: list, error: str, request_id: int):
+        if self._robot_ids[:1] != [robot_id] or request_id != self._audio_list_request_id:
+            return
         self._audio_list_widget.clear()
         self._audio_items = items
+        if error:
+            item = QListWidgetItem(tr("获取音频列表失败：{err}", err=error))
+            item.setToolTip(item.text())
+            self._audio_list_widget.addItem(item)
+            return
         if not items:
             self._audio_list_widget.addItem(tr("（无音频文件）"))
             return
@@ -1494,31 +1509,42 @@ class Go2ControlTab(QWidget):
     # ── 机器人内置音频上传 ──
 
     def _upload_audio(self):
-        if not self._robot_ids:
+        if not self._robot_ids or self._upload_robot_id is not None:
             return
+        robot_id = self._robot_ids[0]
         path, _ = QFileDialog.getOpenFileName(
             self, tr("选择音频文件"), "",
             tr("音频文件 (*.mp3 *.wav);;MP3 (*.mp3);;WAV (*.wav)"))
-        if not path:
+        if not path or self._robot_ids[:1] != [robot_id]:
             return
-        self._upload_bar.setValue(0)
+        self._upload_robot_id = robot_id
+        self._upload_bar.setRange(0, 0)
         self._upload_bar.setVisible(True)
         self._music_upload_btn.setEnabled(False)
         self._mgr.log_user_action(
             f"Go2 上传音频 [{os.path.basename(path)}]",
-            f"目标={self._robot_ids[0]}")
-        self._mgr.upload_audio(self._robot_ids[0], path)
+            f"目标={robot_id}")
+        self._mgr.upload_audio(robot_id, path)
 
     def _on_upload_progress(self, robot_id: str, current: int, total: int):
+        if robot_id != self._upload_robot_id:
+            return
         self._upload_bar.setMaximum(total)
         self._upload_bar.setValue(current)
         self._upload_bar.setFormat(f"{current}/{total}")
 
     def _on_upload_done(self, robot_id: str, ok: bool, msg: str):
+        if robot_id != self._upload_robot_id:
+            return
+        self._upload_robot_id = None
         self._upload_bar.setVisible(False)
         self._music_upload_btn.setEnabled(True)
+        if self._robot_ids[:1] != [robot_id]:
+            return
         if ok:
             self._refresh_audio_list()
+        else:
+            QMessageBox.warning(self, tr("音频上传失败"), msg)
 
 
 # ──────────────────────────────────────────────────────────
@@ -1794,6 +1820,7 @@ class ControlPanel(QWidget):
         self._robot_ids = robot_ids
 
         if not robot_ids:
+            self._go2_tab.set_robots([])
             self._stack.setCurrentIndex(0)
             self._header_lbl.setText(tr("请在左侧选择机器人"))
             self._reconnect_btn.setVisible(False)
@@ -1815,8 +1842,9 @@ class ControlPanel(QWidget):
         go2_ids = [r.id for r in robots if r.is_go2]
         g1_ids  = [r.id for r in robots if r.is_g1]
 
-        if len(types) == 1 and ROBOT_TYPE_GO2 in types:
-            self._go2_tab.set_robots(go2_ids)
+        all_go2 = types == {ROBOT_TYPE_GO2}
+        self._go2_tab.set_robots(go2_ids if all_go2 else [])
+        if all_go2:
             self._stack.setCurrentIndex(1)
         elif len(types) == 1 and ROBOT_TYPE_G1 in types:
             self._g1_tab.set_robots(g1_ids)
