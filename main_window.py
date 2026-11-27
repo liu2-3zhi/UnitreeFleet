@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from concurrent.futures import CancelledError, Future
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import Qt, QSize, QTimer, pyqtSignal, QPoint
@@ -40,6 +41,7 @@ from backend import (
 )
 from joystick import MovementButtonPanel, KeyboardMoveFilter
 from i18n import tr, get_language, set_language
+from precision_controls import PrecisionMoveInputs
 from dialogs import AddByIPDialog, AutoAddDialog, ConfirmDeleteDialog
 from choreography import (ChoreoEditorDialog, ChoreoLibraryDialog,
                           ChoreoScript, RecordingSession, CHOREO_AUTO_DIR,
@@ -1297,12 +1299,16 @@ class Go2ControlTab(QWidget):
             self._audio_list_widget.clear()
             self._upload_controls.setVisible(bool(ids and ids[0] == self._upload_robot_id))
         self._robot_ids = ids
+        self._stop_actions_btn.setEnabled(bool(ids))
 
     def _send(self, api_id: int, label: str):
         self._mgr.log_user_action(
             f"Go2 动作 [{label}(api_id={api_id})]",
             f"目标={self._robot_ids}")
         self._mgr.send_sport_cmd(self._robot_ids, api_id)
+
+    def _stop_actions(self):
+        self._mgr.stop_go2_actions(self._robot_ids)
 
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -1322,6 +1328,12 @@ class Go2ControlTab(QWidget):
                 grid.addWidget(btn, idx // 3, idx % 3)
             tabs.addTab(page, tr(category))
         root.addWidget(tabs)
+
+        self._stop_actions_btn = QPushButton(tr("停止动作"))
+        self._stop_actions_btn.setStyleSheet(_ACTION_BTN)
+        self._stop_actions_btn.setEnabled(False)
+        self._stop_actions_btn.clicked.connect(self._stop_actions)
+        root.addWidget(self._stop_actions_btn, alignment=Qt.AlignmentFlag.AlignLeft)
 
         # 高级设置
         adv = QGroupBox(tr("高级设置"))
@@ -1758,6 +1770,9 @@ class ControlPanel(QWidget):
         self._log        = log_panel
         self._robot_ids  : List[str] = []
         self._lx = self._ly = self._rx = self._ry = 0.0
+        self._precision_future: Optional[Future] = None
+        self._precision_robot_id: Optional[str] = None
+        self._precision_stopping = False
 
         # 100ms 定时器持续推送摇杆
         self._joystick_timer = QTimer(self)
@@ -1844,12 +1859,98 @@ class ControlPanel(QWidget):
         scroll.setWidgetResizable(True)
         if robot_type == "go2":
             self._go2_tab = Go2ControlTab(self._mgr)
-            scroll.setWidget(self._go2_tab)
+            content = QWidget()
+            content_layout = QVBoxLayout(content)
+            content_layout.setContentsMargins(0, 0, 0, 0)
+            content_layout.addWidget(self._build_precision_group())
+            content_layout.addWidget(self._go2_tab)
+            scroll.setWidget(content)
         else:
             self._g1_tab = G1ControlTab(self._mgr)
             scroll.setWidget(self._g1_tab)
         v.addWidget(scroll, 1)
         return page
+
+    def _build_precision_group(self) -> QGroupBox:
+        group = QGroupBox(tr("精细移动"))
+        layout = QVBoxLayout(group)
+        self._precision_inputs = PrecisionMoveInputs()
+        self._precision_inputs.valueChanged.connect(self._update_precision_controls)
+        layout.addWidget(self._precision_inputs)
+
+        buttons = QHBoxLayout()
+        self._precision_start_btn = QPushButton(tr("执行精细移动"))
+        self._precision_start_btn.setStyleSheet(_PRIMARY_BTN)
+        self._precision_start_btn.clicked.connect(self._start_precision_move)
+        self._precision_stop_btn = QPushButton(tr("停止移动"))
+        self._precision_stop_btn.setStyleSheet(_ACTION_BTN)
+        self._precision_stop_btn.clicked.connect(self._cancel_precision_move)
+        buttons.addWidget(self._precision_start_btn)
+        buttons.addWidget(self._precision_stop_btn)
+        buttons.addStretch()
+        layout.addLayout(buttons)
+
+        self._precision_status = QLabel()
+        self._precision_status.setTextFormat(Qt.TextFormat.PlainText)
+        self._precision_status.setWordWrap(True)
+        layout.addWidget(self._precision_status)
+        self._update_precision_controls()
+        return group
+
+    def _precision_target(self) -> Optional[RobotInfo]:
+        if len(self._robot_ids) != 1:
+            return None
+        robot = self._mgr.get_robot(self._robot_ids[0])
+        if robot and robot.is_go2 and robot.status == STATUS_CONNECTED:
+            return robot
+        return None
+
+    def _update_precision_controls(self):
+        available = self._precision_target() is not None
+        running = self._precision_future is not None
+        self._precision_inputs.setEnabled(available and not running)
+        self._precision_start_btn.setEnabled(
+            available and not running and any(self._precision_inputs.values()))
+        self._precision_stop_btn.setEnabled(running and not self._precision_stopping)
+        self._precision_start_btn.setToolTip("" if available else tr("请选择一台已连接的 Go2"))
+
+    def _start_precision_move(self):
+        robot = self._precision_target()
+        distance_m, angle_deg, lateral_m = self._precision_inputs.values()
+        if robot is None or self._precision_future is not None or not (distance_m or angle_deg or lateral_m):
+            return
+        panel = self.get_active_panel()
+        if panel:
+            panel.release_all()
+        self._lx = self._ly = self._rx = self._ry = 0.0
+        self._precision_robot_id = robot.id
+        self._precision_future = self._mgr.start_precision_move(
+            robot.id, distance_m, angle_deg, lateral_m=lateral_m)
+        self._precision_status.setText(tr("正在精细移动…"))
+        self._update_precision_controls()
+
+    def _cancel_precision_move(self):
+        if self._precision_future is None or self._precision_future.done() or self._precision_stopping:
+            return
+        self._precision_stopping = True
+        self._mgr.cancel_precision_move(self._precision_robot_id)
+        self._precision_status.setText(tr("正在停止移动…"))
+        self._update_precision_controls()
+
+    def _finish_precision_move(self):
+        try:
+            self._precision_future.result()
+        except CancelledError:
+            self._precision_status.setText(tr("已停止移动"))
+        except Exception as exc:
+            self._precision_status.setText(tr("精细移动失败：{msg}", msg=str(exc)))
+        else:
+            text = "已停止移动" if self._precision_stopping else "精细移动完成"
+            self._precision_status.setText(tr(text))
+        self._precision_future = None
+        self._precision_robot_id = None
+        self._precision_stopping = False
+        self._update_precision_controls()
 
     def _build_mixed_page(self) -> QWidget:
         page = QWidget()
@@ -1884,13 +1985,17 @@ class ControlPanel(QWidget):
             old_panel.release_all()
 
         self._robot_ids = robot_ids
+        if self._precision_robot_id is not None and robot_ids != [self._precision_robot_id]:
+            self._cancel_precision_move()
+        self._update_precision_controls()
 
         if not robot_ids:
             self._go2_tab.set_robots([])
             self._stack.setCurrentIndex(0)
             self._header_lbl.setText(tr("请在左侧选择机器人"))
             self._reconnect_btn.setVisible(False)
-            self._joystick_timer.stop()
+            if self._precision_future is None:
+                self._joystick_timer.stop()
             return
 
         robots = [self._mgr.get_robot(i) for i in robot_ids
@@ -1936,9 +2041,16 @@ class ControlPanel(QWidget):
         self._lx, self._ly, self._rx, self._ry = lx, ly, rx, ry
         if lx != 0.0 or ly != 0.0 or rx != 0.0 or ry != 0.0:
             self._zero_send_count = 0
+            if self._precision_robot_id in self._robot_ids:
+                self._cancel_precision_move()
 
     def _tick_joystick(self):
+        if self._precision_future is not None and self._precision_future.done():
+            self._finish_precision_move()
+
         if not self._robot_ids:
+            if self._precision_future is None:
+                self._joystick_timer.stop()
             return
             
         if self._lx == 0.0 and self._ly == 0.0 and self._rx == 0.0 and self._ry == 0.0:
@@ -1947,7 +2059,7 @@ class ControlPanel(QWidget):
                 return  # Stop spamming 0.0 to allow choreography/scripts to move the robot
                 
         connected = [rid for rid in self._robot_ids
-                     if self._mgr.get_robot(rid) and
+                     if rid != self._precision_robot_id and self._mgr.get_robot(rid) and
                      self._mgr.get_robot(rid).status == STATUS_CONNECTED]
         if connected:
             self._mgr.send_joystick(connected,
@@ -1961,6 +2073,7 @@ class ControlPanel(QWidget):
         """
         self._lx = self._ly = self._rx = self._ry = 0.0
         self._zero_send_count = 0
+        self._cancel_precision_move()
         connected = [rid for rid in self._robot_ids
                      if self._mgr.get_robot(rid) and
                      self._mgr.get_robot(rid).status == STATUS_CONNECTED]
@@ -1988,6 +2101,9 @@ class ControlPanel(QWidget):
     def _on_any_status_changed(self, robot_id: str, status: str, _msg: str):
         if robot_id not in self._robot_ids:
             return
+        if robot_id == self._precision_robot_id and status != STATUS_CONNECTED:
+            self._cancel_precision_move()
+        self._update_precision_controls()
         robots  = [self._mgr.get_robot(i) for i in self._robot_ids
                    if self._mgr.get_robot(i)]
         any_bad = any(r.status in (STATUS_ERROR, STATUS_DISCONNECTED)

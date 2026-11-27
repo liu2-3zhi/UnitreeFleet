@@ -1,0 +1,106 @@
+import logging
+import logging.handlers
+import os
+import unittest
+from concurrent.futures import Future
+from unittest.mock import Mock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import QApplication
+
+with patch.object(logging.handlers, "RotatingFileHandler", return_value=logging.NullHandler()):
+    from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotInfo, RobotManager
+
+from choreography import ChoreoEditorDialog, ChoreoPlayerDialog, ChoreoScript, ChoreoStep, ChoreoTrack
+
+
+class ChoreoPrecisionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.manager = RobotManager()
+        self.addCleanup(self.stop_manager)
+        self.robots = [RobotInfo(str(i), name, ROBOT_TYPE_GO2) for i, name in enumerate(("A", "B"))]
+        for robot in self.robots:
+            robot.status = STATUS_CONNECTED
+            self.manager._robots[robot.id] = robot
+        self.script = ChoreoScript()
+        self.script.tracks = [
+            ChoreoTrack("A", ROBOT_TYPE_GO2, [
+                ChoreoStep("precision", 0, "First", 0, {"distance_m": 1.5, "angle_deg": 720}),
+                ChoreoStep("wait", 0, "Next on A", 500),
+            ]),
+            ChoreoTrack("B", ROBOT_TYPE_GO2, [
+                ChoreoStep("wait", 0, "Step on B", 500),
+            ]),
+        ]
+
+    def stop_manager(self):
+        self.manager.shutdown()
+        self.manager._thread.join(timeout=3)
+
+    def test_editor_serializes_and_edits_distance_and_turn(self):
+        editor = ChoreoEditorDialog(self.manager, ordered_robots=self.robots[:1])
+        editor._precision_inputs.set_values(1.5, 720, 0.3)
+        editor._precision_add_btn.click()
+        step = ChoreoScript.from_dict(editor._script.to_dict()).tracks[0].steps[0]
+        self.assertEqual((step.action_type, step.duration_ms), ("precision", 0))
+        self.assertEqual(step.parameters, {"distance_m": 1.5, "angle_deg": 720, "lateral_m": 0.3})
+        self.assertFalse(editor._apply_dur_btn.isEnabled())
+
+        editor._precision_inputs.set_values(-1, -90, -0.4)
+        editor._precision_update_btn.click()
+        self.assertEqual(editor._script.tracks[0].steps[0].parameters,
+                         {"distance_m": -1, "angle_deg": -90, "lateral_m": -0.4})
+
+    def test_editor_displays_current_device_names_without_storing_them(self):
+        self.robots[0].name = "设备甲"
+        self.robots[1].name = "设备乙"
+        editor = ChoreoEditorDialog(self.manager, initial_script=self.script,
+                                    get_ordered_robots=lambda: list(reversed(self.robots)))
+        self.assertIn("设备乙", editor._track_list.item(0).text())
+        self.assertIn("设备甲", editor._timeline._track_labels[1])
+        self.assertNotIn("设备甲", str(editor._script.to_dict()))
+
+    def test_only_own_track_waits_until_precision_move_finishes(self):
+        result = Future()
+        player = ChoreoPlayerDialog(self.script, self.manager, self.robots)
+        with patch.object(self.manager, "start_precision_move", return_value=result) as start:
+            player._play_btn.click()
+            player._tick()
+            start.assert_called_once_with("0", 1.5, 720, 0)
+            self.assertIn("Step on B", player._log_edit.toPlainText())
+            self.assertNotIn("Next on A", player._log_edit.toPlainText())
+            result.set_result(None)
+            player._tick()
+            self.assertIn("Next on A", player._log_edit.toPlainText())
+            player._stop_btn.click()
+
+    def test_ordinary_stop_cancels_pending_precision_move(self):
+        player = ChoreoPlayerDialog(self.script, self.manager, self.robots)
+        with patch.object(self.manager, "start_precision_move", return_value=Future()), patch.object(
+            self.manager, "cancel_precision_move"
+        ) as cancel, patch.object(self.manager, "emergency_stop_go2", new=Mock()) as emergency_stop:
+            player._play_btn.click()
+            player._tick()
+            player._stop_btn.click()
+            cancel.assert_called_once_with("0")
+            emergency_stop.assert_not_called()
+            self.assertNotIn("Next on A", player._log_edit.toPlainText())
+
+    def test_failed_precision_move_stops_following_steps_on_its_track(self):
+        result = Future()
+        player = ChoreoPlayerDialog(self.script, self.manager, self.robots)
+        with patch.object(self.manager, "start_precision_move", return_value=result):
+            player._play_btn.click()
+            player._tick()
+            result.set_exception(RuntimeError("Missing odometry"))
+            player._tick()
+            log = player._log_edit.toPlainText()
+            self.assertIn("Missing odometry", log)
+            self.assertNotIn("Next on A", log)
+            self.assertIn("Step on B", log)
+            player._stop_btn.click()

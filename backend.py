@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import logging.handlers
+import math
 import os
 import shutil
 import socket
@@ -51,6 +52,12 @@ from unitree_webrtc_connect.constants import RTC_TOPIC, SPORT_CMD, VUI_COLOR, AU
 from unitree_webrtc_connect.util import get_nested_field
 
 from i18n import tr as _t
+from precision_motion import (
+    PRECISION_MAX_ANGLE_DEG, PRECISION_MAX_DISTANCE_M, PrecisionMotion, read_pose,
+)
+
+_PRECISION_TELEMETRY_TIMEOUT = 0.75
+_precision_request_ids = count(1)
 
 # 新版库的结构化异常（旧版没有，导入失败说明库还是旧的）
 try:
@@ -594,6 +601,7 @@ class RobotManager(QObject):
         # 看门狗代际编号：每次新建看门狗时递增，旧看门狗检测到不匹配后自动退出
         self._watchdog_gen: Dict[str, int] = {}
         self._audio_playback_tasks: Dict[str, asyncio.Task] = {}
+        self._precision_move_tasks: Dict[str, asyncio.Task] = {}
         # 仅在后台事件循环访问；None 表示取消中，仍占用该机器人的上传位置。
         self._audio_uploads: Dict[str, Optional[asyncio.Task]] = {}
         # 录制钩子：(event, robot_ids, **kw) 可选回调
@@ -636,6 +644,8 @@ class RobotManager(QObject):
         self._loop.call_soon_threadsafe(self._loop.stop)
 
     async def _disconnect_all(self):
+        await asyncio.gather(*(self._cancel_precision_move_async(rid)
+                               for rid in tuple(self._precision_move_tasks)))
         tasks = [r.conn.disconnect()
                  for r in self._robots.values() if r.conn]
         if tasks:
@@ -695,12 +705,13 @@ class RobotManager(QObject):
                 # 按 IP/SN 登记"清理中"，让后续同 IP 连接等待清理完成
                 cleanup_key = robot.ip or robot.sn or robot_id
                 self._pending_cleanup[cleanup_key] = robot.conn
-                self._submit(self._cleanup_conn_async(cleanup_key, robot.conn))
+                self._submit(self._cleanup_conn_async(robot_id, cleanup_key, robot.conn))
         self.robot_removed.emit(robot_id)
 
-    async def _cleanup_conn_async(self, cleanup_key: str, conn):
+    async def _cleanup_conn_async(self, robot_id: str, cleanup_key: str, conn):
         """等待旧连接完全断开后，从 pending_cleanup 中移除。"""
         try:
+            await self._cancel_precision_move_async(robot_id)
             await conn.disconnect()
             logger.info("旧连接已释放 [key=%s]", cleanup_key)
         except Exception as e:
@@ -747,6 +758,14 @@ class RobotManager(QObject):
         if self._rec_hook:
             self._rec_hook("joystick", list(robot_ids), lx=lx, ly=ly, rx=rx, ry=ry)
         self._submit(self._send_joystick_async(list(robot_ids), lx, ly, rx, ry))
+
+    def start_precision_move(self, robot_id: str, distance_m: float, angle_deg: float,
+                             lateral_m: float = 0) -> Future:
+        """Rotate relative to the starting heading, then move the requested distance."""
+        return self._submit(self._run_precision_move(robot_id, distance_m, angle_deg, lateral_m))
+
+    def cancel_precision_move(self, robot_id: str) -> Future:
+        return self._submit(self._cancel_precision_move_async(robot_id))
 
     def g1_ids_among(self, robot_ids: List[str]) -> List[str]:
         """筛出 robot_ids 里的 G1，UI 用来判断要不要在急停前弹二次确认。"""
@@ -795,14 +814,11 @@ class RobotManager(QObject):
             logger.info("🚨 全体 G1 紧急停止：当前无已连接 G1")
 
     def stop_choreography(self, robot_ids: List[str]):
-        """编排结束/停止的收尾指令：强制中断舞蹈 + 恢复可控移动。
+        self.stop_go2_actions(robot_ids)
 
-        Go2 的 StopMove API 只能停"移动"，不能中断正在播放的舞蹈动画。
-        真正的办法是切 MOTION_SWITCHER 重置状态机，然后 RecoveryStand
-        把机器狗带回站立姿态，让它重新能接收摇杆指令。
-        """
-        logger.info("[编排] 收尾停止 → %s", robot_ids)
-        self._submit(self._stop_choreography_async(list(robot_ids)))
+    def stop_go2_actions(self, robot_ids: List[str]):
+        """停止 Go2 当前动作并恢复可控站立。"""
+        self._submit(self._stop_go2_actions_async(list(robot_ids)))
 
     def send_g1_arm_action(self, robot_ids: List[str], action_data: int):
         if self._rec_hook:
@@ -1079,6 +1095,7 @@ class RobotManager(QObject):
         robot = self._robots.get(robot_id)
         if not robot:
             return
+        await self._cancel_precision_move_async(robot_id)
 
         for attempt in range(1, max_attempts + 1):
             if robot_id not in self._robots:
@@ -1188,6 +1205,9 @@ class RobotManager(QObject):
             if not robot.conn:
                 logger.warning("[%s] conn 为 None，跳过", robot.name)
                 continue
+            if robot_id in self._precision_move_tasks:
+                self.command_result.emit(robot_id, False, _t("该机器人已有精细移动在执行"))
+                continue
 
             # 每个机器人独立构建 options dict（避免 dict 被共享/修改）
             opts: dict = {"api_id": api_id}
@@ -1247,6 +1267,8 @@ class RobotManager(QObject):
                 continue
             if robot.status != STATUS_CONNECTED or not robot.conn:
                 continue
+            if robot_id in self._precision_move_tasks:
+                continue
             # 构建与 publish_request_new 相同格式的 payload
             import random as _rnd
             generated_id = int(time.time() * 1000) % 2147483648 + _rnd.randint(0, 1000)
@@ -1286,6 +1308,7 @@ class RobotManager(QObject):
         names = []
         tasks = []
 
+        await asyncio.gather(*(self._cancel_precision_move_async(rid) for rid in robot_ids))
         for robot_id in robot_ids:
             robot = self._robots.get(robot_id)
             if not robot or not robot.is_go2 or robot.status != STATUS_CONNECTED or not robot.conn:
@@ -1359,16 +1382,9 @@ class RobotManager(QObject):
             for result in results:
                 if isinstance(result, Exception):
                     logger.warning("G1 紧急停止指令下发失败: %s", result)
-    async def _stop_choreography_async(self, robot_ids: List[str]):
-        """编排收尾：强制中断舞蹈 + 恢复站立。相对紧急停止更温和、无日志告警。
 
-        流程（只处理 Go2；G1 暂不支持"停动作"）：
-          1) 发一次零摇杆（fire & forget）
-          2) StopMove（fire & forget）
-          3) 切 MOTION_SWITCHER → normal，强制中断正在播放的舞蹈
-          4) 等 300ms 让模式切换生效
-          5) RecoveryStand，把机器狗带回可控站立
-        """
+    async def _stop_go2_actions_async(self, robot_ids: List[str]):
+        """用正常模式切换打断舞蹈，再恢复站立。"""
         go2_robots = []
         for rid in robot_ids:
             r = self._robots.get(rid)
@@ -1378,60 +1394,161 @@ class RobotManager(QObject):
             return
 
         names = [r.name for r in go2_robots]
-        self._log(f"⏹ 编排收尾停止 → {', '.join(names)}")
+        self._log(f"停止动作 → {', '.join(names)}")
 
-        # 1) 零摇杆
+        await asyncio.gather(*(self._cancel_precision_move_async(r.id) for r in go2_robots))
+        go2_robots = [r for r in go2_robots
+                      if self._robots.get(r.id) is r and r.conn and r.status == STATUS_CONNECTED]
+
         zero = {"lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "keys": 0}
         for r in go2_robots:
             try:
                 r.conn.datachannel.pub_sub.publish_without_callback(
                     RTC_TOPIC["WIRELESS_CONTROLLER"], zero)
             except Exception as e:
-                logger.debug("[%s] 收尾零摇杆失败: %s", r.name, e)
+                logger.debug("[%s] 停止动作时摇杆归零失败: %s", r.name, e)
 
-        # 2) StopMove（fire & forget，避免阻塞）
-        for r in go2_robots:
-            try:
-                generated_id = int(time.time() * 1000) & 0x7fffffff
-                r.conn.datachannel.pub_sub.publish_without_callback(
-                    RTC_TOPIC["SPORT_MOD"],
-                    {"header": {"identity": {
-                         "id": generated_id,
-                         "api_id": SPORT_CMD["StopMove"]}}})
-            except Exception as e:
-                logger.debug("[%s] 收尾 StopMove 失败: %s", r.name, e)
+        go2_ids = [r.id for r in go2_robots]
+        await self._send_sport_cmd_ff_async(go2_ids, SPORT_CMD["StopMove"], None)
 
-        # 3) 切 normal 模式，强制中断舞蹈动画
-        mode_tasks = []
-        for r in go2_robots:
-            mode_tasks.append(
+        # 切 normal 模式会中断舞蹈。
+        mode_tasks = [
+            self._await_robot(
                 r.conn.datachannel.pub_sub.publish_request_new(
                     RTC_TOPIC["MOTION_SWITCHER"],
-                    {"api_id": 1002, "parameter": {"name": "normal"}}))
-        if mode_tasks:
-            results = await asyncio.gather(*mode_tasks, return_exceptions=True)
-            for r, result in zip(go2_robots, results):
-                if isinstance(result, Exception):
-                    logger.warning("[%s] 收尾切 normal 失败: %s", r.name, result)
+                    {"api_id": 1002, "parameter": {"name": "normal"}}),
+                timeout=2.0,
+            )
+            for r in go2_robots
+        ]
+        results = await asyncio.gather(*mode_tasks, return_exceptions=True)
+        for r, result in zip(go2_robots, results):
+            if isinstance(result, Exception):
+                logger.warning("[%s] 停止动作时切 normal 失败: %s", r.name, result)
 
-        # 4) 等模式切换生效
         await asyncio.sleep(0.3)
+        await self._send_sport_cmd_ff_async(go2_ids, SPORT_CMD["RecoveryStand"], None)
 
-        # 5) RecoveryStand（fire & forget，让狗恢复站立 & 接受摇杆）
-        for r in go2_robots:
+    @staticmethod
+    def _send_precision_command(pub, api_id: int, parameter=None):
+        pub.publish_without_callback(
+            RTC_TOPIC["SPORT_MOD"],
+            {
+                "header": {"identity": {
+                    "id": next(_precision_request_ids), "api_id": api_id,
+                }, "policy": {"priority": 0, "noreply": True}},
+                "parameter": json.dumps(parameter) if parameter is not None else "",
+                "binary": [],
+            },
+        )
+
+    async def _run_precision_move(self, robot_id: str, distance_m: float, angle_deg: float,
+                                  lateral_m: float = 0):
+        if (type(distance_m) not in (int, float) or not abs(distance_m) <= PRECISION_MAX_DISTANCE_M
+                or type(lateral_m) not in (int, float) or not abs(lateral_m) <= PRECISION_MAX_DISTANCE_M
+                or type(angle_deg) not in (int, float) or not -PRECISION_MAX_ANGLE_DEG <= angle_deg <= PRECISION_MAX_ANGLE_DEG
+                or (distance_m == 0 and lateral_m == 0 and angle_deg == 0)):
+            raise ValueError(_t("精细移动参数超出范围"))
+        robot = self._robots.get(robot_id)
+        if not robot or not robot.is_go2:
+            raise RuntimeError(_t("精细移动仅支持 Go2"))
+        if robot.status != STATUS_CONNECTED or not robot.conn:
+            raise RuntimeError(_t("未连接"))
+        if robot_id in self._precision_move_tasks:
+            raise RuntimeError(_t("该机器人已有精细移动在执行"))
+
+        conn = robot.conn
+        pub = conn.datachannel.pub_sub
+        if pub.channel.readyState != "open":
+            raise RuntimeError(_t("未连接"))
+        topic = RTC_TOPIC["LF_SPORT_MOD_STATE"]
+        if topic in pub.subscriptions:
+            raise RuntimeError(_t("无法订阅运动状态"))
+        loop = asyncio.get_running_loop()
+        telemetry = asyncio.Queue(maxsize=1)
+
+        def on_pose(message):
             try:
-                generated_id = int(time.time() * 1000) & 0x7fffffff
-                r.conn.datachannel.pub_sub.publish_without_callback(
-                    RTC_TOPIC["SPORT_MOD"],
-                    {"header": {"identity": {
-                         "id": generated_id,
-                         "api_id": SPORT_CMD["RecoveryStand"]}}})
-            except Exception as e:
-                logger.debug("[%s] 收尾 RecoveryStand 失败: %s", r.name, e)
-        logger.info("[编排收尾] 已发送 → %s", ", ".join(names))
+                pose = read_pose(message)
+            except (KeyError, TypeError, ValueError, IndexError, OverflowError):
+                return
+            if telemetry.full():
+                telemetry.get_nowait()
+            telemetry.put_nowait((loop.time(), pose))
+
+        self._precision_move_tasks[robot_id] = asyncio.current_task()
+        motion_started = False
+        try:
+            pub.subscribe(topic, on_pose)
+            controller = None
+            previous_pose = None
+            last_phase = None
+            last_command = -math.inf
+            duration_limit = 12 + math.hypot(distance_m, lateral_m) / 0.08 + abs(math.radians(angle_deg)) / 0.12
+            deadline = loop.time() + duration_limit
+            while loop.time() < deadline:
+                try:
+                    stamp, pose = await self._await_robot(
+                        telemetry.get(), _PRECISION_TELEMETRY_TIMEOUT if motion_started else 2.5,
+                    )
+                except asyncio.TimeoutError as error:
+                    raise RuntimeError(_t("精细移动缺少有效的机器人位姿反馈")) from error
+                if (robot.conn is not conn or self._robots.get(robot_id) is not robot
+                        or robot.status != STATUS_CONNECTED or pub.channel.readyState != "open"):
+                    raise RuntimeError(_t("未连接"))
+                now = loop.time()
+                if now - stamp > _PRECISION_TELEMETRY_TIMEOUT:
+                    raise RuntimeError(_t("精细移动缺少有效的机器人位姿反馈"))
+                if not motion_started:
+                    motion_started = True
+                    pub.publish_without_callback(RTC_TOPIC["WIRELESS_CONTROLLER"],
+                                                 {"lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "keys": 0})
+                    self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
+                    if robot.needs_recovery:
+                        self._send_precision_command(pub, SPORT_CMD["RecoveryStand"], {})
+                        await asyncio.sleep(0.6)
+                        robot.needs_recovery = False
+                    previous_pose = pose
+                    continue
+                if controller is None:
+                    dx, dy = pose[0] - previous_pose[0], pose[1] - previous_pose[1]
+                    dyaw = math.remainder(pose[2] - previous_pose[2], math.tau)
+                    previous_pose = pose
+                    if math.hypot(dx, dy) > 0.02 or abs(dyaw) > math.radians(1):
+                        continue
+                    controller = PrecisionMotion(distance_m, angle_deg, pose, lateral_m)
+                command = controller.update(pose)
+                if command is None:
+                    return
+                (vx, vy, yaw_speed), phase, remaining = command
+                if phase != last_phase or remaining < best_remaining - 0.015:
+                    last_phase, best_remaining, last_progress = phase, remaining, now
+                elif now - last_progress > 4:
+                    raise RuntimeError(_t("精细移动未检测到进展"))
+                if now - last_command >= 0.05:
+                    self._send_precision_command(pub, SPORT_CMD["Move"], {"x": vx, "y": vy, "z": yaw_speed})
+                    last_command = now
+            raise RuntimeError(_t("精细移动超时"))
+        finally:
+            self._precision_move_tasks.pop(robot_id, None)
+            try:
+                if motion_started and pub.channel.readyState == "open":
+                    self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
+            finally:
+                if pub.subscriptions.get(topic) is on_pose:
+                    pub.subscriptions.pop(topic, None)
+                    if pub.channel.readyState == "open":
+                        pub.unsubscribe(topic)
+
+    async def _cancel_precision_move_async(self, robot_id: str):
+        task = self._precision_move_tasks.get(robot_id)
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _send_joystick_async(self, robot_ids: List[str],
                                    lx: float, ly: float, rx: float, ry: float):
+        robot_ids = [rid for rid in robot_ids if rid not in self._precision_move_tasks]
         is_moving = (abs(lx) > 0.01 or abs(ly) > 0.01 or abs(rx) > 0.01)
         # 如果有 Go2 需要恢复行走姿态，先批量发 RecoveryStand
         if is_moving:
@@ -1456,6 +1573,8 @@ class RobotManager(QObject):
 
         payload = {"lx": lx, "ly": ly, "rx": rx, "ry": ry, "keys": 0}
         for robot_id in robot_ids:
+            if robot_id in self._precision_move_tasks:
+                continue
             robot = self._robots.get(robot_id)
             if not robot or robot.status != STATUS_CONNECTED or not robot.conn:
                 continue
@@ -1597,7 +1716,7 @@ class RobotManager(QObject):
     # ── 音频控制（AudioHub）内部异步实现 ──
 
     @staticmethod
-    async def _await_audio(awaitable, timeout: float):
+    async def _await_robot(awaitable, timeout: float):
         # Python 3.10/3.11 的 wait_for 在回包与取消同时到达时可能吞掉取消。
         task = asyncio.create_task(awaitable)
         try:
@@ -1613,7 +1732,7 @@ class RobotManager(QObject):
     @staticmethod
     async def _request_audio_hub(pub_sub, api_id: int, parameter: dict):
         try:
-            response = await RobotManager._await_audio(
+            response = await RobotManager._await_robot(
                 pub_sub.publish_request_new(
                     RTC_TOPIC["AUDIO_HUB_REQ"],
                     {"api_id": api_id, "parameter": json.dumps(parameter)},
@@ -1755,7 +1874,7 @@ class RobotManager(QObject):
                 else:
                     timeout = _AUDIO_STATE_TIMEOUT if started else start_deadline - loop.time()
                 try:
-                    state_uuid, is_playing = await self._await_audio(states.get(), timeout)
+                    state_uuid, is_playing = await self._await_robot(states.get(), timeout)
                 except asyncio.TimeoutError as e:
                     if self._audio_playback_tasks.get(robot_id) is not task:
                         raise asyncio.CancelledError from e
