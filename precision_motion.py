@@ -13,6 +13,14 @@ _MIN_ANGLE_TOLERANCE = math.radians(0.35)
 _MIN_DISTANCE_TOLERANCE = 0.01
 _TARGET_TOLERANCE_FRACTION = 0.05
 _TURN_OVERSHOOT_TOLERANCE = math.radians(0.35)
+_MIN_PROGRESS_THRESHOLD = 0.001
+_MAX_PROGRESS_THRESHOLD = 0.015
+
+
+def precision_progress_threshold(remaining: float) -> float:
+    """Return a scale-aware watchdog progress threshold in source units."""
+    return min(_MAX_PROGRESS_THRESHOLD,
+               max(_MIN_PROGRESS_THRESHOLD, abs(remaining) * 0.1))
 
 
 def read_pose(message: dict) -> tuple[float, float, float]:

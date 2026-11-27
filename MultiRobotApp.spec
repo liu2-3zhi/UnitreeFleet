@@ -29,6 +29,9 @@ hidden_imports = [
     'backend',
     'main_window',
     'choreography',
+    'lidar_mapping',
+    'mapping_dialog',
+    'mapping_viewer',
     'joystick',
     'dialogs',
     # unitree 库
@@ -59,6 +62,9 @@ hidden_imports = [
 
 # ── 需要打包的数据文件 ──
 datas = [
+    # Three.js 离线点云查看器（HTML 内嵌，运行时不访问 CDN）
+    (os.path.join(ROOT, 'three.min.js'), '.'),
+    (os.path.join(ROOT, 'THREEJS-LICENSE.txt'), '.'),
     # .wasm 文件（lidar 解码器需要）
     (os.path.join(ROOT, 'unitree_webrtc_connect-master',
                   'unitree_webrtc_connect', 'lidar', 'libvoxel.wasm'),

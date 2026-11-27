@@ -55,6 +55,7 @@ from i18n import tr as _t
 from precision_motion import (
     PRECISION_MAX_ANGLE_DEG, PRECISION_MAX_DISTANCE_M, PRECISION_MAX_SPEED_MPS,
     PRECISION_MIN_SPEED_MPS, PrecisionMotion, read_pose,
+    precision_progress_threshold as _precision_progress_threshold,
 )
 
 _PRECISION_TELEMETRY_TIMEOUT = 0.75
@@ -557,6 +558,8 @@ class RobotManager(QObject):
     audio_upload_cancelled = pyqtSignal(str)          # robot_id
     audio_upload_done     = pyqtSignal(str, bool, str) # robot_id, ok, msg
     audio_delete_done     = pyqtSignal(str, str, bool, str)  # robot_id, audio_uuid, ok, error
+    lidar_capture_status  = pyqtSignal(str, bool, str)  # robot_id, running, message
+    lidar_capture_frame   = pyqtSignal(str, int, int)  # robot_id, frame points, accumulated points
 
     # 执行后会脱离行走模式的 sport 指令 api_id 集合。
     # 发送这些指令后，需要在下次摇杆移动前先发 RecoveryStand 恢复行走。
@@ -605,6 +608,10 @@ class RobotManager(QObject):
         self._precision_move_tasks: Dict[str, asyncio.Task] = {}
         # 仅在后台事件循环访问；None 表示取消中，仍占用该机器人的上传位置。
         self._audio_uploads: Dict[str, Optional[asyncio.Task]] = {}
+        # 每台机器人的独立 LiDAR 采集会话。会话只在后台 asyncio 线程读写。
+        self._lidar_sessions: Dict[str, dict] = {}
+        self._lidar_starting: Dict[str, asyncio.Task] = {}
+        self._lidar_stopping: Dict[str, asyncio.Task] = {}
         # 录制钩子：(event, robot_ids, **kw) 可选回调
         self._rec_hook = None
 
@@ -645,6 +652,11 @@ class RobotManager(QObject):
         self._loop.call_soon_threadsafe(self._loop.stop)
 
     async def _disconnect_all(self):
+        await asyncio.gather(*(self._stop_lidar_capture_async(rid)
+                               for rid in (set(self._lidar_sessions)
+                                           | set(self._lidar_starting)
+                                           | set(self._lidar_stopping))),
+                             return_exceptions=True)
         await asyncio.gather(*(self._cancel_precision_move_async(rid)
                                for rid in tuple(self._precision_move_tasks)))
         tasks = [r.conn.disconnect()
@@ -707,11 +719,15 @@ class RobotManager(QObject):
                 cleanup_key = robot.ip or robot.sn or robot_id
                 self._pending_cleanup[cleanup_key] = robot.conn
                 self._submit(self._cleanup_conn_async(robot_id, cleanup_key, robot.conn))
+            elif (robot_id in self._lidar_sessions or robot_id in self._lidar_starting
+                  or robot_id in self._lidar_stopping):
+                self._submit(self._stop_lidar_capture_async(robot_id))
         self.robot_removed.emit(robot_id)
 
     async def _cleanup_conn_async(self, robot_id: str, cleanup_key: str, conn):
         """等待旧连接完全断开后，从 pending_cleanup 中移除。"""
         try:
+            await self._stop_lidar_capture_async(robot_id)
             await self._cancel_precision_move_async(robot_id)
             await conn.disconnect()
             logger.info("旧连接已释放 [key=%s]", cleanup_key)
@@ -767,6 +783,192 @@ class RobotManager(QObject):
 
     def cancel_precision_move(self, robot_id: str) -> Future:
         return self._submit(self._cancel_precision_move_async(robot_id))
+
+    def start_lidar_capture(self, robot_id: str, map_obj=None) -> Future:
+        """Start a manual LiDAR capture session for one connected Go2.
+
+        The caller remains responsible for driving the robot around the scene.  Frames are
+        decoded and accumulated on the asyncio thread so the Qt thread is never blocked.
+        """
+        return self._submit(self._start_lidar_capture_async(robot_id, map_obj))
+
+    def stop_lidar_capture(self, robot_id: str) -> Future:
+        return self._submit(self._stop_lidar_capture_async(robot_id))
+
+    async def _start_lidar_capture_async(self, robot_id: str, map_obj=None):
+        from lidar_mapping import PointCloudMap, parse_native_lidar_message
+
+        robot = self._robots.get(robot_id)
+        if not robot or not robot.is_go2:
+            raise RuntimeError(_t("三维建图仅支持 Go2"))
+        if robot.status != STATUS_CONNECTED or not robot.conn:
+            raise RuntimeError(_t("未连接"))
+        if (robot_id in self._lidar_sessions or robot_id in self._lidar_starting
+                or robot_id in self._lidar_stopping):
+            raise RuntimeError(_t("该机器人已有三维采集在执行"))
+
+        conn = robot.conn
+        pub = conn.datachannel.pub_sub
+        datachannel = conn.datachannel
+        lidar_topic = RTC_TOPIC["ULIDAR_ARRAY"]
+        session = {
+            "conn": conn,
+            "datachannel": datachannel,
+            "pub": pub,
+            "map": map_obj if map_obj is not None else PointCloudMap(voxel_size=0.05),
+            "frames": 0,
+            "points": 0,
+            "last_emit": 0.0,
+            "previous_decoder": getattr(datachannel, "decoder", None),
+            "on_lidar": None,
+            "frame_id": None,
+            "discarded_frames": 0,
+            "frame_change_reported": False,
+            "traffic_saving_disabled": False,
+        }
+
+        def on_lidar(message):
+            if self._lidar_sessions.get(robot_id) is not session:
+                return
+            try:
+                points, metadata = parse_native_lidar_message(message)
+                if points is None or len(points) == 0:
+                    return
+                frame_id = str(metadata.get("frame_id", "")).lower()
+                world_frame = frame_id in {"odom", "map", "world"}
+                if not world_frame:
+                    session["discarded_frames"] += 1
+                    if session["discarded_frames"] == 1:
+                        self.lidar_capture_status.emit(
+                            robot_id, True,
+                            _t("已跳过不支持的雷达坐标帧：{frame}", frame=frame_id or "未标注"))
+                    return
+                if session["frame_id"] is None:
+                    session["frame_id"] = frame_id
+                elif session["frame_id"] != frame_id:
+                    session["discarded_frames"] += 1
+                    if not session["frame_change_reported"]:
+                        session["frame_change_reported"] = True
+                        self.lidar_capture_status.emit(
+                            robot_id, True,
+                            _t("坐标帧发生变化，已跳过：{frame}", frame=frame_id))
+                    return
+                session["map"].add_frame(points)
+                session["frames"] += 1
+                session["points"] += len(points)
+                if session["frames"] == 1 and session["discarded_frames"]:
+                    self.lidar_capture_status.emit(
+                        robot_id, True, _t("已收到注册坐标帧，正在累计"))
+                now = time.monotonic()
+                if now - session["last_emit"] >= 0.25:
+                    session["last_emit"] = now
+                    self.lidar_capture_frame.emit(
+                        robot_id, len(points), session["map"].point_count)
+            except Exception as exc:
+                logger.debug("[%s] LiDAR 帧解析失败：%s", robot.name, exc)
+
+        session["on_lidar"] = on_lidar
+        stream_started = False
+        self._lidar_starting[robot_id] = asyncio.current_task()
+        try:
+            # The default decoder produces a triangle mesh.  Native decoding gives us
+            # Nx3 points suitable for PCD export and offline registration.
+            datachannel.set_decoder(decoder_type="native")
+            try:
+                session["traffic_saving_disabled"] = True
+                await asyncio.wait_for(
+                    datachannel.disableTrafficSaving(True), timeout=3.0)
+            except Exception as exc:
+                logger.info("[%s] 关闭雷达流量节省模式失败，继续采集：%s", robot.name, exc)
+            if (self._robots.get(robot_id) is not robot or robot.conn is not conn
+                    or robot.status != STATUS_CONNECTED
+                    or datachannel.pub_sub.channel.readyState != "open"):
+                raise RuntimeError(_t("未连接"))
+            if lidar_topic in pub.subscriptions:
+                raise RuntimeError(_t("雷达数据已被其它采集会话占用"))
+
+            self._lidar_sessions[robot_id] = session
+            pub.publish_without_callback(RTC_TOPIC["ULIDAR_SWITCH"], "on")
+            stream_started = True
+            pub.subscribe(lidar_topic, on_lidar)
+            self.lidar_capture_status.emit(robot_id, True,
+                                           _t("已开始采集，请手动绕场移动机器人"))
+            logger.info("[%s] 三维采集已开始", robot.name)
+        except BaseException:
+            self._lidar_sessions.pop(robot_id, None)
+            for topic, callback in ((lidar_topic, session["on_lidar"]),):
+                if pub.subscriptions.get(topic) is callback:
+                    pub.subscriptions.pop(topic, None)
+                    if pub.channel.readyState == "open":
+                        try:
+                            pub.unsubscribe(topic)
+                        except Exception as exc:
+                            logger.debug("取消雷达订阅失败：%s", exc)
+            if stream_started and pub.channel.readyState == "open":
+                try:
+                    pub.publish_without_callback(RTC_TOPIC["ULIDAR_SWITCH"], "off")
+                except Exception as exc:
+                    logger.debug("关闭雷达数据流失败：%s", exc)
+            if conn.datachannel is datachannel:
+                datachannel.decoder = session["previous_decoder"]
+            if session["traffic_saving_disabled"]:
+                try:
+                    await asyncio.wait_for(datachannel.disableTrafficSaving(False), timeout=1.0)
+                except Exception as exc:
+                    logger.debug("[%s] 恢复雷达流量节省模式失败：%s", robot.name, exc)
+            raise
+        finally:
+            self._lidar_starting.pop(robot_id, None)
+
+    async def _stop_lidar_capture_async(self, robot_id: str):
+        current_task = asyncio.current_task()
+        stopping = self._lidar_stopping.get(robot_id)
+        if stopping and stopping is not current_task:
+            await asyncio.gather(stopping, return_exceptions=True)
+            return
+        starting = self._lidar_starting.get(robot_id)
+        if starting and starting is not current_task:
+            starting.cancel()
+            await asyncio.gather(starting, return_exceptions=True)
+        session = self._lidar_sessions.pop(robot_id, None)
+        if not session:
+            return
+        self._lidar_stopping[robot_id] = current_task
+        pub = session["pub"]
+        conn = session["conn"]
+        lidar_topic = RTC_TOPIC["ULIDAR_ARRAY"]
+        try:
+            if pub.subscriptions.get(lidar_topic) is session["on_lidar"]:
+                pub.subscriptions.pop(lidar_topic, None)
+                if pub.channel.readyState == "open":
+                    try:
+                        pub.unsubscribe(lidar_topic)
+                    except Exception as exc:
+                        logger.debug("取消雷达订阅失败：%s", exc)
+        finally:
+            try:
+                previous_decoder = session.get("previous_decoder")
+                if getattr(conn, "datachannel", None) is session["datachannel"]:
+                    session["datachannel"].decoder = previous_decoder
+                if pub.channel.readyState == "open":
+                    try:
+                        pub.publish_without_callback(RTC_TOPIC["ULIDAR_SWITCH"], "off")
+                    except Exception as exc:
+                        logger.debug("关闭雷达数据流失败：%s", exc)
+                try:
+                    await asyncio.wait_for(
+                        session["datachannel"].disableTrafficSaving(False), timeout=1.0)
+                except Exception as exc:
+                    logger.debug("恢复雷达流量节省模式失败：%s", exc)
+                self.lidar_capture_status.emit(
+                    robot_id, False,
+                    _t("三维采集已停止，共 {frames} 帧，{points} 个原始点",
+                       frames=session["frames"], points=session["points"]))
+                logger.info("[%s] 三维采集已停止，frames=%d points=%d",
+                            robot.name if (robot := self._robots.get(robot_id)) else robot_id,
+                            session["frames"], session["points"])
+            finally:
+                self._lidar_stopping.pop(robot_id, None)
 
     def g1_ids_among(self, robot_ids: List[str]) -> List[str]:
         """筛出 robot_ids 里的 G1，UI 用来判断要不要在急停前弹二次确认。"""
@@ -997,6 +1199,9 @@ class RobotManager(QObject):
             robot.status    = STATUS_ERROR
             robot.error_msg = msg
         self.robot_status_changed.emit(robot_id, STATUS_ERROR, msg)
+        if (robot_id in self._lidar_sessions or robot_id in self._lidar_starting
+                or robot_id in self._lidar_stopping):
+            asyncio.ensure_future(self._stop_lidar_capture_async(robot_id))
 
     async def _setup_go2_monitoring(self, robot_id: str):
         robot = self._robots.get(robot_id)
@@ -1081,6 +1286,7 @@ class RobotManager(QObject):
                     if pc and pc.connectionState in ("disconnected", "failed", "closed"):
                         msg = f"WebRTC 连接中断（{pc.connectionState}）"
                         self._log(f"⚠️ [{robot.name}] {msg}，启动自动重连…", "warning")
+                        await self._stop_lidar_capture_async(robot_id)
                         robot.status    = STATUS_RECONNECTING
                         robot.error_msg = msg
                         self.robot_status_changed.emit(
@@ -1096,6 +1302,7 @@ class RobotManager(QObject):
         robot = self._robots.get(robot_id)
         if not robot:
             return
+        await self._stop_lidar_capture_async(robot_id)
         await self._cancel_precision_move_async(robot_id)
 
         for attempt in range(1, max_attempts + 1):
@@ -1529,7 +1736,8 @@ class RobotManager(QObject):
                 if command is None:
                     return
                 (vx, vy, yaw_speed), phase, remaining = command
-                if phase != last_phase or remaining < best_remaining - 0.015:
+                if (phase != last_phase
+                        or remaining < best_remaining - _precision_progress_threshold(best_remaining)):
                     last_phase, best_remaining, last_progress = phase, remaining, now
                 elif now - last_progress > 4:
                     logger.warning("[%s] 精细移动停滞 phase=%s remaining=%.3f best=%.3f command=(%.3f, %.3f, %.3f)",

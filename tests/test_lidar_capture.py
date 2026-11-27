@@ -1,0 +1,170 @@
+import os
+import threading
+import time
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import QApplication
+
+from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotInfo, RobotManager
+from lidar_mapping import PointCloudMap
+
+
+class _FakePubSub:
+    def __init__(self):
+        self.channel = type("Channel", (), {"readyState": "open"})()
+        self.subscriptions = {}
+        self.published = []
+
+    def subscribe(self, topic, callback=None):
+        self.subscriptions[topic] = callback
+        self.published.append(("subscribe", topic))
+
+    def unsubscribe(self, topic):
+        self.published.append(("unsubscribe", topic))
+
+    def publish_without_callback(self, topic, data=None, msg_type=None):
+        self.published.append((topic, data, msg_type))
+
+
+class _FakeDataChannel:
+    def __init__(self):
+        self.pub_sub = _FakePubSub()
+        self.decoder = object()
+        self.decoder_types = []
+
+    def set_decoder(self, decoder_type):
+        self.decoder_types.append(decoder_type)
+        self.decoder = object()
+
+    async def disableTrafficSaving(self, _switch):
+        return True
+
+
+class _StopDataChannel(_FakeDataChannel):
+    def __init__(self):
+        super().__init__()
+        self.traffic_restored = threading.Event()
+
+    async def disableTrafficSaving(self, switch):
+        import asyncio
+
+        if not switch:
+            await asyncio.sleep(0.2)
+            self.traffic_restored.set()
+        else:
+            self.traffic_restored.clear()
+        return True
+
+
+class _FakeConnection:
+    def __init__(self):
+        self.datachannel = _FakeDataChannel()
+
+
+class _DelayedDataChannel(_FakeDataChannel):
+    async def disableTrafficSaving(self, _switch):
+        import asyncio
+
+        await asyncio.sleep(1)
+        return True
+
+
+class _DelayedConnection(_FakeConnection):
+    def __init__(self):
+        self.datachannel = _DelayedDataChannel()
+
+
+class _StopConnection(_FakeConnection):
+    def __init__(self):
+        self.datachannel = _StopDataChannel()
+        self.disconnected_before_traffic_restore = False
+
+    async def disconnect(self):
+        self.disconnected_before_traffic_restore = not self.datachannel.traffic_restored.is_set()
+
+
+class LidarCaptureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.manager = RobotManager()
+        self.robot = RobotInfo("go2", "测试 Go2", ROBOT_TYPE_GO2)
+        self.robot.status = STATUS_CONNECTED
+        self.robot.conn = _FakeConnection()
+        self.manager._robots[self.robot.id] = self.robot
+
+    def tearDown(self):
+        self.manager.shutdown()
+        self.manager._thread.join(timeout=3)
+
+    def test_capture_switches_to_native_decoder_accumulates_and_restores(self):
+        previous_decoder = self.robot.conn.datachannel.decoder
+        point_map = PointCloudMap(voxel_size=0.05)
+        self.manager.start_lidar_capture(self.robot.id, point_map).result(timeout=2)
+
+        pub = self.robot.conn.datachannel.pub_sub
+        lidar_topic = "rt/utlidar/voxel_map_compressed"
+        pub.subscriptions[lidar_topic]({
+            "data": {
+                "frame_id": "odom",
+                "data": {"points": [[0, 0, 0], [1, 0, 0]]},
+            }
+        })
+        self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
+
+        points = point_map.snapshot()
+        self.assertEqual(points.shape, (2, 3))
+        self.assertEqual(points[0].tolist(), [0.0, 0.0, 0.0])
+        self.assertIn("native", self.robot.conn.datachannel.decoder_types)
+        self.assertIs(self.robot.conn.datachannel.decoder, previous_decoder)
+        self.assertNotIn(lidar_topic, pub.subscriptions)
+        self.assertNotIn("rt/utlidar/robot_pose", pub.subscriptions)
+
+    def test_capture_keeps_one_registered_coordinate_frame(self):
+        point_map = PointCloudMap(voxel_size=None)
+        self.manager.start_lidar_capture(self.robot.id, point_map).result(timeout=2)
+        pub = self.robot.conn.datachannel.pub_sub
+        lidar_topic = "rt/utlidar/voxel_map_compressed"
+        callback = pub.subscriptions[lidar_topic]
+        callback({"data": {"frame_id": "odom", "data": {"points": [[4, 5, 6]]}}})
+        callback({"data": {"frame_id": "map", "data": {"points": [[1, 2, 3]]}}})
+        callback({"data": {"frame_id": "odom", "data": {"points": [[7, 8, 9]]}}})
+        self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
+
+        self.assertEqual(point_map.point_count, 2)
+        self.assertEqual(point_map.snapshot().tolist(), [[4.0, 5.0, 6.0], [7.0, 8.0, 9.0]])
+
+    def test_stop_during_start_cancels_partial_capture_setup(self):
+        self.robot.conn = _DelayedConnection()
+        previous_decoder = self.robot.conn.datachannel.decoder
+        self.manager._robots[self.robot.id].conn = self.robot.conn
+        start = self.manager.start_lidar_capture(self.robot.id, PointCloudMap())
+        time.sleep(0.05)
+        self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
+        with self.assertRaises(Exception):
+            start.result(timeout=2)
+
+        self.assertNotIn(self.robot.id, self.manager._lidar_sessions)
+        self.assertEqual(self.robot.conn.datachannel.pub_sub.subscriptions, {})
+        self.assertIs(self.robot.conn.datachannel.decoder, previous_decoder)
+
+    def test_global_disconnect_waits_for_capture_stop_cleanup(self):
+        self.robot.conn = _StopConnection()
+        self.manager._robots[self.robot.id].conn = self.robot.conn
+        self.manager.start_lidar_capture(self.robot.id, PointCloudMap()).result(timeout=2)
+        stop = self.manager.stop_lidar_capture(self.robot.id)
+        time.sleep(0.05)
+
+        self.manager._submit(self.manager._disconnect_all()).result(timeout=2)
+        stop.result(timeout=2)
+
+        self.assertTrue(self.robot.conn.datachannel.traffic_restored.is_set())
+        self.assertFalse(self.robot.conn.disconnected_before_traffic_restore)
+
+
+if __name__ == "__main__":
+    unittest.main()

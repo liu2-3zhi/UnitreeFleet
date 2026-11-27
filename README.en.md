@@ -105,6 +105,14 @@ MultiRobotApp.py  →  main_window.py  →  backend.py  →  unitree_webrtc_conn
 
 ---
 
+## 3D mapping
+
+Click `3D Mapping` at the top of the control panel to open a non-modal capture window. Select a connected Go2, click `Start capture`, drive it around the scene with the existing movement controls, then click `Stop capture`. The background thread uses the bundled WebRTC native LiDAR decoder and only accumulates a consistent registered `odom`, `map`, or `world` frame. Unlabelled or local sensor frames are reported and skipped because this app does not have verified LiDAR extrinsics and timestamp synchronization.
+
+Without a robot, click `Load offline demo` to check the Three.js view, orbit/zoom controls, and PCD export. Three.js is bundled locally and the viewer does not access a CDN. PCD import and export currently support ASCII files. LiDAR model support, firmware point-cloud frames, and loop-closure error still require live-device validation.
+
+---
+
 ## 🛠 Config file
 
 On first launch the app creates `unitree_robots_config.json` in the program directory:
@@ -134,7 +142,7 @@ On first launch the app creates `unitree_robots_config.json` in the program dire
 - New-firmware robots must first be activated/bound via the official Unitree app (only devices visible in your cloud device list can have their key fetched).
 - LAN scan only detects Go2 (relies on Unitree's multicast protocol). Use `+ Add by IP` to add G1 manually.
 - LAN scan relies on the router allowing UDP multicast on the same subnet; some corporate/hotel networks block this.
-- WebRTC video and lidar data channels are only subscribed (not fully visualized) at the moment.
+- The 3D capture workflow needs a connected Go2 with a supported LiDAR stream. It is intentionally manual and does not drive the robot automatically.
 - In rare cases Qt's `InternalMove` drag-drop wipes custom widgets; `RobotListPanel._on_order_changed()` re-binds them as a fallback.
 
 ---

@@ -34,6 +34,11 @@ class PrecisionMovementTests(unittest.IsolatedAsyncioTestCase):
         self.manager.shutdown()
         self.manager._thread.join(timeout=3)
 
+    def test_progress_threshold_scales_with_remaining_target(self):
+        self.assertAlmostEqual(backend._precision_progress_threshold(0.01), 0.001)
+        self.assertAlmostEqual(backend._precision_progress_threshold(1), 0.015)
+        self.assertAlmostEqual(backend._precision_progress_threshold(math.radians(1)), math.radians(0.1))
+
     def publish(self, topic, payload, message_type=None):
         if topic == backend.RTC_TOPIC["SPORT_MOD"]:
             api = payload["header"]["identity"]["api_id"]

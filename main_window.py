@@ -43,6 +43,7 @@ from joystick import MovementButtonPanel, KeyboardMoveFilter
 from i18n import tr, get_language, set_language
 from precision_controls import PrecisionMoveInputs
 from dialogs import AddByIPDialog, AutoAddDialog, ConfirmDeleteDialog
+from mapping_dialog import MappingDialog
 from choreography import (ChoreoEditorDialog, ChoreoLibraryDialog,
                           ChoreoScript, RecordingSession, CHOREO_AUTO_DIR,
                           _sanitize_filename)
@@ -1773,6 +1774,7 @@ class ControlPanel(QWidget):
         self._precision_future: Optional[Future] = None
         self._precision_robot_id: Optional[str] = None
         self._precision_stopping = False
+        self._mapping_dialog: Optional[MappingDialog] = None
 
         # 100ms 定时器持续推送摇杆
         self._joystick_timer = QTimer(self)
@@ -1798,6 +1800,12 @@ class ControlPanel(QWidget):
         self._header_lbl.setStyleSheet("color:#a6adc8; font-size:13px;")
         h_row.addWidget(self._header_lbl)
         h_row.addStretch()
+
+        self._mapping_btn = QPushButton(tr("三维建图"))
+        self._mapping_btn.setStyleSheet(_PRIMARY_BTN)
+        self._mapping_btn.setToolTip(tr("手动采集 LiDAR 点云并打开离线三维视图"))
+        self._mapping_btn.clicked.connect(self._open_mapping_dialog)
+        h_row.addWidget(self._mapping_btn)
 
         self._reconnect_btn = QPushButton(tr("↺ 重连"))
         self._reconnect_btn.setStyleSheet(_PRIMARY_BTN)
@@ -1834,6 +1842,19 @@ class ControlPanel(QWidget):
         self._stack.addWidget(self._mixed_page) # idx 3
 
         root.addWidget(self._stack, 1)
+
+    def _open_mapping_dialog(self):
+        selected = self._precision_target()
+        selected_id = selected.id if selected else None
+        if self._mapping_dialog is None:
+            self._mapping_dialog = MappingDialog(self._mgr, selected_id, self)
+        else:
+            self._mapping_dialog._closing = False
+            self._mapping_dialog._selected_robot_id = selected_id
+            self._mapping_dialog._refresh_targets()
+        self._mapping_dialog.show()
+        self._mapping_dialog.raise_()
+        self._mapping_dialog.activateWindow()
 
     def _make_movement_panel(self, tag: str) -> MovementButtonPanel:
         panel = MovementButtonPanel()
@@ -2110,6 +2131,8 @@ class ControlPanel(QWidget):
         any_bad = any(r.status in (STATUS_ERROR, STATUS_DISCONNECTED)
                       for r in robots)
         self._reconnect_btn.setVisible(any_bad)
+        if self._mapping_dialog and self._mapping_dialog.isVisible():
+            self._mapping_dialog._refresh_targets()
 
     def _on_reconnect(self):
         for rid in self._robot_ids:
@@ -2251,5 +2274,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         logger.info("应用关闭，断开所有连接")
+        mapping_dialog = getattr(self._control_panel, "_mapping_dialog", None)
+        if mapping_dialog:
+            mapping_dialog.close()
         self._manager.shutdown()
         event.accept()
