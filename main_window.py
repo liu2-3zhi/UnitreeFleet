@@ -1925,7 +1925,8 @@ class ControlPanel(QWidget):
         self._lx = self._ly = self._rx = self._ry = 0.0
         self._precision_robot_id = robot.id
         self._precision_future = self._mgr.start_precision_move(
-            robot.id, distance_m, angle_deg, lateral_m=lateral_m)
+            robot.id, distance_m, angle_deg, lateral_m=lateral_m,
+            speed_mps=self._precision_inputs.speed())
         self._precision_status.setText(tr("正在精细移动…"))
         self._update_precision_controls()
 

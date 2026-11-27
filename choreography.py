@@ -1336,8 +1336,11 @@ class ChoreoEditorDialog(QDialog):
             translation.append(tr("左移 {distance} m" if lateral > 0 else "右移 {distance} m",
                                   distance=f"{abs(lateral):g}"))
         label = " → ".join(part for part in (rotation, " + ".join(translation)) if part)
-        return ChoreoStep("precision", 0, label, 0,
-                          {"distance_m": distance, "angle_deg": angle, "lateral_m": lateral})
+        parameters = {"distance_m": distance, "angle_deg": angle, "lateral_m": lateral}
+        speed = self._precision_inputs.speed()
+        if speed is not None:
+            parameters["speed_mps"] = speed
+        return ChoreoStep("precision", 0, label, 0, parameters)
 
     def _add_precision_step(self):
         if any(self._precision_inputs.values()):
@@ -1556,7 +1559,11 @@ class ChoreoEditorDialog(QDialog):
             elif step.audio_mode == "sync":
                 action, detail = tr("同步播放"), ""
             elif step.action_type == "precision":
-                action, detail = tr("精细移动"), ""
+                action = tr("精细移动")
+                params = step.parameters if isinstance(step.parameters, dict) else {}
+                speed = params.get("speed_mps")
+                detail = (tr("平移上限 {speed} m/s", speed=f"{speed:.2f}")
+                          if type(speed) in (int, float) else tr("默认速度"))
             else:
                 action = tr("音频") if step.action_type == "audio" else step.action_type
                 detail = f"{step.duration_ms / 1000:.1f}s"
@@ -1597,7 +1604,7 @@ class ChoreoEditorDialog(QDialog):
             angle = params.get("angle_deg", 0)
             lateral = params.get("lateral_m", 0)
             if all(isinstance(value, (int, float)) for value in (distance, angle, lateral)):
-                self._precision_inputs.set_values(distance, angle, lateral)
+                self._precision_inputs.set_values(distance, angle, lateral, speed=params.get("speed_mps"))
         self._update_precision_buttons()
 
     def _on_timeline_click(self, ti: int, si: int):
@@ -2334,7 +2341,8 @@ class ChoreoPlayerDialog(QDialog):
         elif step.action_type == "precision":
             params = step.parameters if isinstance(step.parameters, dict) else {}
             future = self._mgr.start_precision_move(robot_id, params.get("distance_m", 0),
-                                                    params.get("angle_deg", 0), params.get("lateral_m", 0))
+                                                    params.get("angle_deg", 0), params.get("lateral_m", 0),
+                                                    speed_mps=params.get("speed_mps"))
             self._track_playback[track_idx].precision_wait = (step, future)
         elif step.action_type == "move":
             p   = step.parameters or {}

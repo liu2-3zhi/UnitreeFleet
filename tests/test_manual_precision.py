@@ -39,7 +39,7 @@ class ManualPrecisionTests(unittest.TestCase):
         ) as joystick:
             self.panel._precision_inputs.set_values(-2.5, -720, 1.25)
             self.panel._precision_start_btn.click()
-            start.assert_called_once_with("go2", -2.5, -720, lateral_m=1.25)
+            start.assert_called_once_with("go2", -2.5, -720, lateral_m=1.25, speed_mps=None)
             self.panel._tick_joystick()
             joystick.assert_not_called()
             self.panel._precision_stop_btn.click()
@@ -50,3 +50,9 @@ class ManualPrecisionTests(unittest.TestCase):
 
         self.assertTrue(self.panel._precision_start_btn.isEnabled())
         self.assertFalse(self.panel._precision_stop_btn.isEnabled())
+
+    def test_manual_precision_passes_custom_speed_to_the_manager(self):
+        self.panel._precision_inputs.set_values(-1, 0, speed=0.32)
+        with patch.object(self.manager, "start_precision_move", return_value=Future()) as start:
+            self.panel._precision_start_btn.click()
+            start.assert_called_once_with("go2", -1, 0, lateral_m=0, speed_mps=0.32)

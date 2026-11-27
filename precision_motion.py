@@ -5,6 +5,8 @@ import math
 
 PRECISION_MAX_DISTANCE_M = 100
 PRECISION_MAX_ANGLE_DEG = 3600
+PRECISION_MIN_SPEED_MPS = 0.23
+PRECISION_MAX_SPEED_MPS = 0.35
 _ANGLE_TOLERANCE = math.radians(2)
 _DISTANCE_TOLERANCE = 0.03
 
@@ -26,9 +28,10 @@ def _bounded(value: float, limit: float, minimum: float = 0) -> float:
 
 class PrecisionMotion:
     def __init__(self, distance_m: float, angle_deg: float, pose: tuple[float, float, float],
-                 lateral_m: float = 0):
+                 lateral_m: float = 0, speed_mps: float = PRECISION_MAX_SPEED_MPS):
         x, y, yaw = pose
         self.distance = math.hypot(distance_m, lateral_m)
+        self.speed_mps = speed_mps
         self.turn_remaining = math.radians(angle_deg)
         self.heading = yaw + self.turn_remaining
         self.path_heading = self.heading + math.atan2(lateral_m, distance_m)
@@ -68,7 +71,8 @@ class PrecisionMotion:
             return (0.0, 0.0, 0.0), "drive", remaining
         self.settled_samples = 0
         heading_error = math.remainder(self.heading - yaw, math.tau)
-        speed = _bounded(1.1 * remaining, 0.35, 0.08)
+        # The tested Go2 accepts lower velocities without reliably starting to walk.
+        speed = _bounded(1.1 * remaining, self.speed_mps, PRECISION_MIN_SPEED_MPS)
         path_to_body = self.path_heading - yaw
         forward = speed * (along * math.cos(path_to_body) - across * math.sin(path_to_body)) / remaining
         lateral = speed * (along * math.sin(path_to_body) + across * math.cos(path_to_body)) / remaining

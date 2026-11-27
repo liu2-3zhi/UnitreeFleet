@@ -65,13 +65,39 @@ class ChoreoPrecisionTests(unittest.TestCase):
         self.assertIn("设备甲", editor._timeline._track_labels[1])
         self.assertNotIn("设备甲", str(editor._script.to_dict()))
 
+    def test_precision_speed_is_saved_and_restored(self):
+        self.script.tracks[0].steps.append(ChoreoStep(
+            "precision", 0, "Second", 0, {"distance_m": 1, "speed_mps": 0.28},
+        ))
+        editor = ChoreoEditorDialog(self.manager, initial_script=self.script, ordered_robots=self.robots)
+        editor._step_list.setCurrentRow(0)
+        self.assertIsNone(editor._precision_inputs.speed())
+        editor._step_list.setCurrentRow(2)
+        self.assertAlmostEqual(editor._precision_inputs.speed(), 0.28)
+        self.assertIn("0.28 m/s", editor._step_list.item(2).text())
+
+        editor._precision_inputs.set_values(1, 0, speed=0.30)
+        editor._precision_update_btn.click()
+        script = ChoreoScript.from_dict(editor._script.to_dict())
+        self.assertAlmostEqual(script.tracks[0].steps[2].parameters["speed_mps"], 0.30)
+        self.assertNotIn("speed_mps", script.tracks[0].steps[0].parameters)
+
+    def test_player_passes_custom_speed_to_the_manager(self):
+        self.script.tracks[0].steps[0].parameters["speed_mps"] = 0.27
+        player = ChoreoPlayerDialog(self.script, self.manager, self.robots)
+        with patch.object(self.manager, "start_precision_move", return_value=Future()) as start:
+            player._play_btn.click()
+            player._tick()
+            start.assert_called_once_with("0", 1.5, 720, 0, speed_mps=0.27)
+            player._stop_btn.click()
+
     def test_only_own_track_waits_until_precision_move_finishes(self):
         result = Future()
         player = ChoreoPlayerDialog(self.script, self.manager, self.robots)
         with patch.object(self.manager, "start_precision_move", return_value=result) as start:
             player._play_btn.click()
             player._tick()
-            start.assert_called_once_with("0", 1.5, 720, 0)
+            start.assert_called_once_with("0", 1.5, 720, 0, speed_mps=None)
             self.assertIn("Step on B", player._log_edit.toPlainText())
             self.assertNotIn("Next on A", player._log_edit.toPlainText())
             result.set_result(None)

@@ -53,7 +53,8 @@ from unitree_webrtc_connect.util import get_nested_field
 
 from i18n import tr as _t
 from precision_motion import (
-    PRECISION_MAX_ANGLE_DEG, PRECISION_MAX_DISTANCE_M, PrecisionMotion, read_pose,
+    PRECISION_MAX_ANGLE_DEG, PRECISION_MAX_DISTANCE_M, PRECISION_MAX_SPEED_MPS,
+    PRECISION_MIN_SPEED_MPS, PrecisionMotion, read_pose,
 )
 
 _PRECISION_TELEMETRY_TIMEOUT = 0.75
@@ -760,9 +761,9 @@ class RobotManager(QObject):
         self._submit(self._send_joystick_async(list(robot_ids), lx, ly, rx, ry))
 
     def start_precision_move(self, robot_id: str, distance_m: float, angle_deg: float,
-                             lateral_m: float = 0) -> Future:
+                             lateral_m: float = 0, speed_mps: Optional[float] = None) -> Future:
         """Rotate relative to the starting heading, then move the requested distance."""
-        return self._submit(self._run_precision_move(robot_id, distance_m, angle_deg, lateral_m))
+        return self._submit(self._run_precision_move(robot_id, distance_m, angle_deg, lateral_m, speed_mps))
 
     def cancel_precision_move(self, robot_id: str) -> Future:
         return self._submit(self._cancel_precision_move_async(robot_id))
@@ -1443,12 +1444,17 @@ class RobotManager(QObject):
         )
 
     async def _run_precision_move(self, robot_id: str, distance_m: float, angle_deg: float,
-                                  lateral_m: float = 0):
+                                  lateral_m: float = 0, speed_mps: Optional[float] = None):
         if (type(distance_m) not in (int, float) or not abs(distance_m) <= PRECISION_MAX_DISTANCE_M
                 or type(lateral_m) not in (int, float) or not abs(lateral_m) <= PRECISION_MAX_DISTANCE_M
                 or type(angle_deg) not in (int, float) or not -PRECISION_MAX_ANGLE_DEG <= angle_deg <= PRECISION_MAX_ANGLE_DEG
-                or (distance_m == 0 and lateral_m == 0 and angle_deg == 0)):
+                or (distance_m == 0 and lateral_m == 0 and angle_deg == 0)
+                or (speed_mps is not None and
+                    (type(speed_mps) not in (int, float)
+                     or not PRECISION_MIN_SPEED_MPS <= speed_mps <= PRECISION_MAX_SPEED_MPS))):
             raise ValueError(_t("精细移动参数超出范围"))
+        if speed_mps is None:
+            speed_mps = PRECISION_MAX_SPEED_MPS
         robot = self._robots.get(robot_id)
         if not robot or not robot.is_go2:
             raise RuntimeError(_t("精细移动仅支持 Go2"))
@@ -1477,6 +1483,8 @@ class RobotManager(QObject):
             telemetry.put_nowait((loop.time(), pose))
 
         self._precision_move_tasks[robot_id] = asyncio.current_task()
+        logger.info("[%s] 精细移动目标 前后=%.2f m 横向=%.2f m 转角=%.1f° 平移限速=%.2f m/s",
+                    robot.name, distance_m, lateral_m, angle_deg, speed_mps)
         motion_started = False
         try:
             pub.subscribe(topic, on_pose)
@@ -1516,7 +1524,7 @@ class RobotManager(QObject):
                     previous_pose = pose
                     if math.hypot(dx, dy) > 0.02 or abs(dyaw) > math.radians(1):
                         continue
-                    controller = PrecisionMotion(distance_m, angle_deg, pose, lateral_m)
+                    controller = PrecisionMotion(distance_m, angle_deg, pose, lateral_m, speed_mps)
                 command = controller.update(pose)
                 if command is None:
                     return
@@ -1524,6 +1532,8 @@ class RobotManager(QObject):
                 if phase != last_phase or remaining < best_remaining - 0.015:
                     last_phase, best_remaining, last_progress = phase, remaining, now
                 elif now - last_progress > 4:
+                    logger.warning("[%s] 精细移动停滞 phase=%s remaining=%.3f best=%.3f command=(%.3f, %.3f, %.3f)",
+                                   robot.name, phase, remaining, best_remaining, vx, vy, yaw_speed)
                     raise RuntimeError(_t("精细移动未检测到进展"))
                 if now - last_command >= 0.05:
                     self._send_precision_command(pub, SPORT_CMD["Move"], {"x": vx, "y": vy, "z": yaw_speed})

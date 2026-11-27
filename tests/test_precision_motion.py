@@ -75,6 +75,29 @@ class PrecisionMovementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(move["x"] > 0 for move in moves))
         self.assertEqual(self.sent[-1][0], backend.SPORT_CMD["StopMove"])
 
+    async def test_short_backward_move_uses_measured_breakaway_speed(self):
+        task = asyncio.create_task(self.manager._run_precision_move(self.robot.id, -0.10, 0))
+        await self.run_poses(task, [(0, 0, 0), (0, 0, 0), (-0.08, 0, 0), (-0.10, 0, 0)])
+        commands = [payload for api, payload in self.sent if api == backend.SPORT_CMD["Move"]]
+        self.assertLessEqual(commands[0]["x"], -0.23)
+        self.assertAlmostEqual(commands[0]["y"], 0)
+        self.assertEqual(commands[-1]["x"], 0)
+        self.assertEqual(self.sent[-1][0], backend.SPORT_CMD["StopMove"])
+
+    async def test_custom_speed_caps_diagonal_translation(self):
+        task = asyncio.create_task(
+            self.manager._run_precision_move(self.robot.id, 1, 0, 1, speed_mps=0.27),
+        )
+        await self.run_poses(task, [(0, 0, 0), (0, 0, 0), (1, 1, 0), (1, 1, 0)])
+        commands = [payload for api, payload in self.sent if api == backend.SPORT_CMD["Move"]]
+        self.assertAlmostEqual(math.hypot(commands[0]["x"], commands[0]["y"]), 0.27)
+
+    async def test_out_of_range_speed_does_not_command_robot(self):
+        for speed in (0, 0.22, 0.36, float("nan"), "0.30", True):
+            with self.subTest(speed=speed), self.assertRaises(ValueError):
+                await self.manager._run_precision_move(self.robot.id, 1, 0, speed_mps=speed)
+        self.assertFalse(self.sent)
+
     async def test_lateral_and_diagonal_use_robot_relative_heading(self):
         for forward, lateral in ((0, 1), (-1, -1)):
             with self.subTest(forward=forward, lateral=lateral):
