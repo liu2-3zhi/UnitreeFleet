@@ -546,6 +546,7 @@ class RobotManager(QObject):
     log_message           = pyqtSignal(str)           # UI 日志（带时间戳）
     audio_list_result     = pyqtSignal(str, list, str, int)  # robot_id, items, error, request_id
     audio_upload_progress = pyqtSignal(str, int, int)  # robot_id, current, total
+    audio_upload_cancelled = pyqtSignal(str)          # robot_id
     audio_upload_done     = pyqtSignal(str, bool, str) # robot_id, ok, msg
     audio_delete_done     = pyqtSignal(str, str, bool, str)  # robot_id, audio_uuid, ok, error
 
@@ -593,6 +594,8 @@ class RobotManager(QObject):
         # 看门狗代际编号：每次新建看门狗时递增，旧看门狗检测到不匹配后自动退出
         self._watchdog_gen: Dict[str, int] = {}
         self._audio_playback_tasks: Dict[str, asyncio.Task] = {}
+        # 仅在后台事件循环访问；None 表示取消中，仍占用该机器人的上传位置。
+        self._audio_uploads: Dict[str, Optional[asyncio.Task]] = {}
         # 录制钩子：(event, robot_ids, **kw) 可选回调
         self._rec_hook = None
 
@@ -851,6 +854,9 @@ class RobotManager(QObject):
     def upload_audio(self, robot_id: str, file_path: str):
         """上传音频文件到机器人（MP3 自动转 WAV）。"""
         self._submit(self._upload_audio_async(robot_id, file_path))
+
+    def cancel_audio_upload(self, robot_id: str):
+        self._submit(self._cancel_audio_upload_async(robot_id))
 
     def delete_audio(self, robot_id: str, audio_uuid: str, audio_name: str):
         self._submit(self._delete_audio_async(robot_id, audio_uuid, audio_name))
@@ -1823,7 +1829,15 @@ class RobotManager(QObject):
             audio.export(wav_file, format="wav")
             return wav_file.getvalue()
 
+    async def _cancel_audio_upload_async(self, robot_id: str):
+        task = self._audio_uploads.get(robot_id)
+        if task is not None:
+            self._audio_uploads[robot_id] = None
+            task.cancel()
+
     async def _upload_audio_async(self, robot_id: str, file_path: str):
+        if robot_id in self._audio_uploads:
+            return
         robot = self._robots.get(robot_id)
         if not robot or not robot.is_go2:
             self.audio_upload_done.emit(robot_id, False, _t("非 Go2 机器人"))
@@ -1835,6 +1849,7 @@ class RobotManager(QObject):
         file_name = os.path.splitext(os.path.basename(file_path))[0]
         self._log(f"♪ 上传音频 [{file_name}] → [{robot.name}]")
 
+        self._audio_uploads[robot_id] = asyncio.current_task()
         try:
             pub = robot.conn.datachannel.pub_sub
             audio_data = await asyncio.to_thread(self._read_audio_for_upload, file_path)
@@ -1866,13 +1881,20 @@ class RobotManager(QObject):
                 }
                 await self._request_audio_hub(pub, AUDIO_API["UPLOAD_AUDIO_FILE"], param)
                 self.audio_upload_progress.emit(robot_id, i, total)
-                await asyncio.sleep(0.05)
+                if i < total:
+                    await asyncio.sleep(0.05)
 
             self._log(f"✅ 音频 [{file_name}] 上传完成")
             self.audio_upload_done.emit(robot_id, True, "")
+        except asyncio.CancelledError:
+            self._log(_t("已取消向 {robot} 上传音频「{name}」", robot=robot.name, name=file_name))
+            self.audio_upload_cancelled.emit(robot_id)
+            raise
         except Exception as e:
             self._log(f"❌ [{robot.name}] 上传音频失败：{e}", "error")
             self.audio_upload_done.emit(robot_id, False, str(e) or type(e).__name__)
+        finally:
+            del self._audio_uploads[robot_id]
 
     # ── 网络扫描 ──
 

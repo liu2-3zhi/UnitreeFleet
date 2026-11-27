@@ -8,12 +8,14 @@ import unittest
 from concurrent.futures import Future
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication, QMessageBox
+from PyQt6.QtTest import QSignalSpy
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 with patch.object(logging.handlers, "RotatingFileHandler", return_value=logging.NullHandler()):
     import backend
@@ -135,6 +137,61 @@ class AudioHubTests(unittest.TestCase):
         self.assertFalse(results[0][1])
         self.assertIn("23", results[0][2])
         self.pub_sub.publish_request_new.assert_awaited_once()
+
+    def test_cancelled_upload_ignores_late_reply_and_restarts_from_first_block(self):
+        blocks = []
+        late_replies = []
+        awaiting_reply = Event()
+
+        def send(wire):
+            payload = json.loads(wire)["data"]
+            identity = payload["header"]["identity"]
+            api_id = identity["api_id"]
+            response = robot_reply({"audio_list": []}, api_id=api_id, request_id=identity["id"])
+            if api_id == AUDIO_API["UPLOAD_AUDIO_FILE"]:
+                block = json.loads(payload["parameter"])["current_block_index"]
+                blocks.append(block)
+                if block == 2 and not late_replies:
+                    late_replies.append(response)
+                    awaiting_reply.set()
+                    return
+            asyncio.get_running_loop().call_soon(pub_sub.run_resolve, response)
+
+        channel = SimpleNamespace(readyState="open", send=send)
+        pub_sub = WebRTCDataChannelPubSub(channel)
+        self.robot.conn.datachannel.pub_sub = pub_sub
+        tab = self.make_tab()
+        tab.show()
+        finished = QSignalSpy(self.manager.audio_upload_done)
+        with TemporaryDirectory() as temp_dir, patch.object(QMessageBox, "warning") as warning:
+            audio_path = Path(temp_dir) / "sample.wav"
+            audio_path.write_bytes(b"\x00" * 8192)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(audio_path), "")):
+                tab._music_upload_btn.click()
+                self.assertTrue(awaiting_reply.wait(2))
+                self.app.processEvents()
+                self.assertEqual(tab._upload_bar.value(), 1)
+                self.assertTrue(tab._cancel_upload_btn.isVisible())
+
+                cancelled = QSignalSpy(self.manager.audio_upload_cancelled)
+                tab._cancel_upload_btn.click()
+                self.assertTrue(cancelled or cancelled.wait(2000))
+                self.app.processEvents()
+                self.assertFalse(finished)
+                self.assertTrue(tab._music_upload_btn.isEnabled())
+                self.assertFalse(tab._cancel_upload_btn.isVisible())
+                self.assertEqual(blocks, [1, 2])
+
+                async def deliver_late_reply():
+                    pub_sub.run_resolve(late_replies[0])
+
+                self.manager._submit(deliver_late_reply()).result(timeout=2)
+                tab._music_upload_btn.click()
+                self.assertTrue(finished or finished.wait(2000))
+
+        self.assertEqual(list(finished), [[self.robot.id, True, ""]])
+        self.assertEqual(blocks, [1, 2, 1, 2, 3])
+        warning.assert_not_called()
 
     def test_confirmed_delete_sends_the_selected_id_and_refreshes(self):
         first = {"CUSTOM_NAME": "Same title", "UNIQUE_ID": "one"}

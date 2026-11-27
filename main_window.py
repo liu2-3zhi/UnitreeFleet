@@ -1295,7 +1295,7 @@ class Go2ControlTab(QWidget):
             self._audio_list_request_id = None
             self._audio_items.clear()
             self._audio_list_widget.clear()
-            self._upload_bar.setVisible(bool(ids and ids[0] == self._upload_robot_id))
+            self._upload_controls.setVisible(bool(ids and ids[0] == self._upload_robot_id))
         self._robot_ids = ids
 
     def _send(self, api_id: int, label: str):
@@ -1391,15 +1391,23 @@ class Go2ControlTab(QWidget):
         music_v = QVBoxLayout(music)
         music_v.setSpacing(6)
 
-        # 进度条（音频上传用）
+        # 音频上传进度与取消操作
+        self._upload_controls = QWidget()
+        upload_row = QHBoxLayout(self._upload_controls)
+        upload_row.setContentsMargins(0, 0, 0, 0)
         self._upload_bar = QProgressBar()
         self._upload_bar.setFixedHeight(16)
-        self._upload_bar.setVisible(False)
         self._upload_bar.setStyleSheet(
             "QProgressBar { background:#181825; border:1px solid #313244; "
             "border-radius:4px; text-align:center; color:#cdd6f4; font-size:11px; }"
             "QProgressBar::chunk { background:#89b4fa; border-radius:3px; }")
-        music_v.addWidget(self._upload_bar)
+        upload_row.addWidget(self._upload_bar, 1)
+        self._cancel_upload_btn = QPushButton(tr("取消上传"))
+        self._cancel_upload_btn.setStyleSheet(_DANGER_BTN)
+        self._cancel_upload_btn.clicked.connect(self._cancel_upload)
+        upload_row.addWidget(self._cancel_upload_btn)
+        self._upload_controls.hide()
+        music_v.addWidget(self._upload_controls)
 
         # 机器人内置音频（AudioHub）
         hub_lbl = QLabel(tr("机器人内置音频："))
@@ -1453,6 +1461,7 @@ class Go2ControlTab(QWidget):
         self._mgr.audio_list_result.connect(self._on_audio_list_result)
         self._mgr.audio_upload_progress.connect(self._on_upload_progress)
         self._mgr.audio_upload_done.connect(self._on_upload_done)
+        self._mgr.audio_upload_cancelled.connect(self._finish_upload)
         self._mgr.audio_delete_done.connect(self._on_audio_delete_done)
 
     def _set_color(self):
@@ -1564,12 +1573,21 @@ class Go2ControlTab(QWidget):
             return
         self._upload_robot_id = robot_id
         self._upload_bar.setRange(0, 0)
-        self._upload_bar.setVisible(True)
+        self._cancel_upload_btn.setText(tr("取消上传"))
+        self._cancel_upload_btn.setEnabled(True)
+        self._upload_controls.show()
         self._music_upload_btn.setEnabled(False)
         self._mgr.log_user_action(
             f"Go2 上传音频 [{os.path.basename(path)}]",
             f"目标={robot_id}")
         self._mgr.upload_audio(robot_id, path)
+
+    def _cancel_upload(self):
+        if self._upload_robot_id is None:
+            return
+        self._cancel_upload_btn.setText(tr("正在取消…"))
+        self._cancel_upload_btn.setEnabled(False)
+        self._mgr.cancel_audio_upload(self._upload_robot_id)
 
     def _on_upload_progress(self, robot_id: str, current: int, total: int):
         if robot_id != self._upload_robot_id:
@@ -1578,13 +1596,16 @@ class Go2ControlTab(QWidget):
         self._upload_bar.setValue(current)
         self._upload_bar.setFormat(f"{current}/{total}")
 
-    def _on_upload_done(self, robot_id: str, ok: bool, msg: str):
+    def _finish_upload(self, robot_id: str) -> bool:
         if robot_id != self._upload_robot_id:
-            return
+            return False
         self._upload_robot_id = None
-        self._upload_bar.setVisible(False)
+        self._upload_controls.hide()
         self._music_upload_btn.setEnabled(True)
-        if self._robot_ids[:1] != [robot_id]:
+        return True
+
+    def _on_upload_done(self, robot_id: str, ok: bool, msg: str):
+        if not self._finish_upload(robot_id) or self._robot_ids[:1] != [robot_id]:
             return
         if ok:
             self._refresh_audio_list()
