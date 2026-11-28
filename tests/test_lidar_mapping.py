@@ -5,6 +5,7 @@ import numpy as np
 
 from lidar_mapping import (
     PointCloudMap,
+    estimate_planar_candidates,
     estimate_planar_frame,
     register_planar_frame,
     parse_native_lidar_message,
@@ -89,13 +90,43 @@ class LidarMappingTests(unittest.TestCase):
         target = transform_points(points, (0.6, -2.0, 0.15, math.radians(38)))
 
         self.assertIsNone(estimate_planar_frame(points, target))
+        candidates = estimate_planar_candidates(points, target)
+        self.assertEqual(len(candidates), 2)
+        for x, y, z, _ in candidates:
+            np.testing.assert_allclose((x, y, z), (0.6, -2.0, 0.15), atol=0.05)
+        separation = math.remainder(candidates[0][3] - candidates[1][3], math.tau)
+        self.assertAlmostEqual(abs(separation), math.pi, delta=math.radians(2))
+
+    def test_automatic_planar_estimate_uses_shared_low_features_on_different_floor_crops(self):
+        rng = np.random.default_rng(124)
+        low_features = np.concatenate([
+            rng.normal(center, scale, (180, 3))
+            for center, scale in (
+                ((-1.0, 1.1, 0.13), (0.25, 0.06, 0.012)),
+                ((2.8, -1.2, 0.13), (0.05, 0.36, 0.013)),
+                ((0.7, -2.2, 0.12), (0.23, 0.06, 0.012)),
+            )
+        ])
+        source_only = rng.normal((-5.0, 2.2, 0.72), (0.07, 0.16, 0.16), (220, 3))
+        target_only = rng.normal((7.2, 1.9, 0.55), (0.22, 0.09, 0.16), (220, 3))
+        source_floor = rng.uniform((-7.0, -3.1, -0.02), (3.8, 4.6, 0.02), (8000, 3))
+        target_floor = rng.uniform((-2.9, -4.8, -0.02), (8.0, 3.0, 0.02), (7700, 3))
+        source = np.concatenate((source_floor, low_features[:400], source_only))
+        pose = (2.6, -1.9, 0.15, math.radians(22))
+        target = transform_points(np.concatenate((target_floor, low_features[70:], target_only)), pose)
+
+        estimate = estimate_planar_frame(source, target)
+
+        self.assertIsNotNone(estimate)
+        np.testing.assert_allclose(estimate[:3], pose[:3], atol=0.14)
+        self.assertAlmostEqual(estimate[3], pose[3], delta=math.radians(4))
 
     def test_automatic_planar_estimate_rejects_weak_3d_overlap(self):
         rng = np.random.default_rng(18)
         volume = rng.uniform((-2.0, -2.0, 0.0), (2.0, 2.0, 4.0), size=(620, 3))
         floor = rng.uniform((-2.0, -2.0, 0.0), (2.0, 2.0, 0.0), size=(620, 3))
 
-        self.assertIsNone(estimate_planar_frame(volume, floor))
+        self.assertEqual(estimate_planar_candidates(volume, floor), ())
 
     def test_pcd_ascii_round_trip_and_binary_is_rejected(self):
         point_map = PointCloudMap(voxel_size=None)

@@ -83,6 +83,73 @@ class MappingDialogTests(unittest.TestCase):
 
         self.assertEqual(selected, [(1.0, 0.0, 1.4)])
 
+    def test_live_point_cloud_button_previews_without_capture_and_freezes_scan(self):
+        self._add_mock_robot()
+        points = np.array([[0.0, 0.0, 0.2], [1.0, 1.0, 0.4]])
+        with patch.object(self.manager, "set_mapping_preview") as preview, \
+                patch.object(self.manager, "start_lidar_capture") as capture:
+            self.dialog._preview_btn.click()
+            preview.assert_called_once_with({"go2"})
+            self.manager.mapping_preview_cloud.emit("go2", points, "odom")
+            np.testing.assert_array_equal(self.dialog._mark_canvas._points, points)
+            self.dialog._preview_btn.click()
+            preview.assert_called_with([])
+            capture.assert_not_called()
+        self.assertEqual(self.dialog._capture_maps["go2"].coordinate_frame, "odom")
+        np.testing.assert_array_equal(self.dialog._capture_maps["go2"].snapshot(), points)
+
+    def test_repeated_clicks_replace_the_selected_marker(self):
+        self._add_mock_robot()
+        dialog = self.dialog
+        points = np.array([[0, 0, 0.1], [1, 1, 0.2], [2, 2, 0.3]])
+        dialog._capture_maps["go2"] = PointCloudMap(voxel_size=None, points=points)
+        dialog._update_mark_views()
+        canvas = dialog._mark_canvas
+        canvas.resize(320, 240)
+
+        def click(index):
+            x, y = canvas._project(points[[index]], canvas._scene_radius)[0][0]
+            QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=QPoint(round(x), round(y)))
+
+        click(0)
+        click(1)
+        self.assertEqual(dialog.manual_landmarks["go2"], ((1.0, 1.0, 0.2),))
+        dialog._mark_number.setValue(2)
+        click(2)
+        click(0)
+        expected = ((1.0, 1.0, 0.2), (0.0, 0.0, 0.1))
+        self.assertEqual(dialog.manual_landmarks["go2"], expected)
+        self.assertEqual(canvas._landmarks, list(expected))
+
+    def test_reference_is_excluded_from_current_devices_and_can_be_marked_separately(self):
+        for robot_id in ("a", "b", "c"):
+            self._add_mock_robot(robot_id, robot_id)
+            self.dialog._target_rows[robot_id][0].setChecked(True)
+        dialog = self.dialog
+        dialog._capture_maps = {rid: PointCloudMap(points=[(0, 0, 0)]) for rid in ("a", "b", "c")}
+        self.assertEqual(dialog._reference_combo.currentData(), "a")
+        self.assertEqual(dialog._mark_robot_combo.findData("a"), -1)
+        self.assertEqual(dialog._mark_robot_combo.currentData(), "b")
+
+        dialog._reference_combo.setCurrentIndex(dialog._reference_combo.findData("b"))
+        self.assertEqual(dialog._mark_robot_combo.findData("b"), -1)
+        self.assertEqual(dialog._selected_pair(), ("b", "a"))
+        dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData("c"))
+        dialog._on_landmark_clicked(1, 2, 3)
+        dialog._mark_reference_check.click()
+        self.assertEqual(dialog._mark_canvas._owner_name, "b")
+        dialog._on_landmark_clicked(4, 5, 6)
+        self.assertEqual(dialog.manual_landmarks["b"], ((4, 5, 6),))
+        self.assertEqual(dialog.manual_landmarks["c"], ((1, 2, 3),))
+        self.assertEqual(dialog._selected_pair(), ("b", "c"))
+
+        dialog._target_rows["a"][0].setChecked(False)
+        dialog._target_rows["c"][0].setChecked(False)
+        self.assertIsNone(dialog._mark_robot_combo.currentData())
+        self.assertFalse(dialog._mark_robot_combo.isEnabled())
+        self.assertEqual(dialog._mark_canvas._owner_name, "b")
+        self.assertFalse(dialog._guess_btn.isEnabled())
+
     def test_ground_cloud_canvas_renders_origin_at_center_and_supports_orbit(self):
         canvas = GroundCloudCanvas()
         canvas.resize(320, 240)
@@ -139,8 +206,10 @@ class MappingDialogTests(unittest.TestCase):
             robot_id: PointCloudMap(voxel_size=None, points=[(0, 0, 0), (1, 1, 1)])
             for robot_id in ("a", "b", "c")
         }
+        dialog._update_mark_views()
         results = [(1.0, 2.0, 0.2, math.pi / 2), (2.0, 0.0, 0.1, -math.pi / 2)]
-        with patch("mapping_dialog.estimate_planar_frame", side_effect=results) as solver:
+        with patch("mapping_dialog.estimate_planar_candidates",
+                   side_effect=[(pose,) for pose in results]) as solver:
             for target, source, pose in zip(("a", "b"), ("b", "c"), results):
                 dialog._reference_combo.setCurrentIndex(dialog._reference_combo.findData(target))
                 dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData(source))
@@ -184,8 +253,8 @@ class MappingDialogTests(unittest.TestCase):
             self.dialog._target_rows[robot_id][0].setChecked(True)
         dialog = self.dialog
         dialog._capture_maps = {rid: PointCloudMap(points=[(0, 0, 0)]) for rid in ("a", "b")}
-        dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData("b"))
-        with patch("mapping_dialog.estimate_planar_frame", return_value=None):
+        dialog._update_mark_views()
+        with patch("mapping_dialog.estimate_planar_candidates", return_value=()):
             dialog._guess_btn.click()
             dialog._alignment_future.result(timeout=3)
             dialog._poll_alignment()
@@ -193,6 +262,28 @@ class MappingDialogTests(unittest.TestCase):
         self.assertFalse(dialog._apply_alignment_btn.isEnabled())
         self.assertIn("无法可靠估算", dialog._status.text())
         self.assertEqual(dialog._comparison_canvas._origins, ())
+
+    def test_switching_alignment_alternatives_moves_the_estimated_origin(self):
+        for robot_id in ("a", "b"):
+            self._add_mock_robot(robot_id, robot_id)
+            self.dialog._target_rows[robot_id][0].setChecked(True)
+        dialog = self.dialog
+        dialog._capture_maps = {rid: PointCloudMap(points=[(0, 0, 0)]) for rid in ("a", "b")}
+        dialog._update_mark_views()
+        poses = ((1.0, 2.0, 0.0, 0.0), (2.0, 4.0, 0.0, 0.1))
+        with patch("mapping_dialog.estimate_planar_candidates", return_value=poses):
+            dialog._guess_btn.click()
+            dialog._alignment_future.result(timeout=3)
+            dialog._poll_alignment()
+        self.assertEqual(dialog._candidate_combo.count(), 2)
+        self.assertEqual(dialog._comparison_canvas._origins[1][1], poses[0][:3])
+        dialog._candidate_combo.setCurrentIndex(1)
+        self.assertEqual(dialog._comparison_canvas._origins[1][1], poses[1][:3])
+        self.assertFalse(dialog._apply_alignment_btn.isEnabled())
+        dialog._confirm_pair_btn.click()
+        dialog._alignment_future.result(timeout=3)
+        dialog._poll_alignment()
+        self.assertEqual(dialog._map_poses["b"], poses[1])
 
     def test_mouse_landmark_pairs_provide_planar_seed(self):
         source = [(0.0, 0.0, 0.1), (1.0, 0.0, 0.2), (0.0, 1.0, 0.3)]

@@ -154,6 +154,21 @@ _EN: dict[str, str] = {
     "实时三维点云": "Live 3D point cloud",
     "高度 (m)": "Height (m)",
     "当前设备": "Current robot",
+    "显示实时点云": "Show live point clouds",
+    "定格点云": "Freeze point clouds",
+    "正在等待实时点云…": "Waiting for live point clouds…",
+    "已定格 {count} 台设备的点云": "Point clouds frozen for {count} robots",
+    "已收到 {count}/{total} 台设备的实时点云": "Live point clouds received from {count}/{total} robots",
+    "{name} 暂无可用点云": "No point cloud available from {name}",
+    "标记编号": "Marker number",
+    "标记参考设备": "Mark reference robot",
+    "配准候选": "Registration candidates",
+    "候选 {n} · X {x:.2f} m · Y {y:.2f} m · {yaw:.0f}°":
+        "Candidate {n} · X {x:.2f} m · Y {y:.2f} m · {yaw:.0f}°",
+    "发现 {n} 个相近的配准候选，请对比点云后确认":
+        "{n} similar registration candidates. Inspect the overlay before confirming.",
+    "点击替换当前编号，调高编号添加对应点": "Click to replace this marker. Increase the number to add a correspondence.",
+    "{name} 已更新标记 {number}": "Updated marker {number} for {name}",
     "估算设备位置": "Estimate robot position",
     "比较参考设备和当前设备的点云，估算相对位置":
         "Compare the reference and current point clouds to estimate their relative position.",

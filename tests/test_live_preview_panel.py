@@ -138,6 +138,36 @@ def test_default_top_view_sees_higher_points_in_front():
     surface.close()
 
 
+def test_orientation_axes_follow_projection_and_hide_z_from_top_view():
+    app = QApplication.instance() or QApplication([])
+    surface = _PreviewSurface("点云")
+    surface.resize(200, 130)
+    surface.set_points(np.array([[1.0, 0.0, 0.5]]))
+    app.processEvents()
+
+    directions = surface._orientation_directions()
+    assert directions[0] == pytest.approx([1.0, 0.0, 0.0])
+    assert directions[1] == pytest.approx([0.0, -1.0, 0.0])
+    assert directions[2] == pytest.approx([0.0, 0.0, -1.0])
+    def renders_z_axis():
+        image = surface.grab().toImage()
+        return any(image.pixelColor(x, y) == QColor("#89b4fa")
+                   for x in range(116, 192) for y in range(8, 80))
+
+    assert not renders_z_axis()
+
+    surface._yaw = math.pi / 3
+    surface._pitch = math.pi / 4
+    assert renders_z_axis()
+    directions = surface._orientation_directions()
+    pixels, _, _ = surface._project(np.eye(3), radius=1.0)
+    for direction, pixel in zip(directions, pixels):
+        offset = pixel - [100, 65]
+        assert np.dot(direction[:2], offset) > 0
+        assert np.linalg.det(np.stack((direction[:2], offset))) == pytest.approx(0.0)
+    surface.close()
+
+
 def test_flat_cloud_height_scale_renders_one_color():
     app = QApplication.instance() or QApplication([])
     surface = _PreviewSurface("点云")

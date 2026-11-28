@@ -17,7 +17,7 @@ from typing import Any
 from PyQt6.QtCore import QUrl
 from PyQt6.QtGui import QDesktopServices
 from i18n import get_language, tr
-from point_cloud_colors import HEIGHT_COLORS
+from point_cloud_colors import AXIS_COLORS, HEIGHT_COLORS
 
 logger = logging.getLogger(__name__)
 _VIEWER_FILES: set[Path] = set()
@@ -90,6 +90,7 @@ def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") ->
     reset_label = "Reset view" if english else "重置视图"
     height_label = tr("高度 (m)")
     palette_json = json.dumps(HEIGHT_COLORS)
+    axes_palette_json = json.dumps(AXIS_COLORS)
     height_legend = ""
     if normalized:
         low = min(point[2] for point in normalized)
@@ -124,7 +125,7 @@ def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") ->
     html, body {{ width: 100%; height: 100%; margin: 0; overflow: hidden; background: #10151c; color: #d8e1ea; font: 13px "Segoe UI", sans-serif; }}
     #canvas {{ display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }}
     #canvas.dragging {{ cursor: grabbing; }}
-    #hud {{ position: fixed; top: 12px; left: 14px; padding: 8px 10px; background: rgba(16,21,28,.78); border: 1px solid #354454; border-radius: 4px; pointer-events: none; line-height: 1.45; }}
+    #hud {{ position: fixed; top: 12px; left: 14px; max-width: max(56px, calc(100vw - 162px)); overflow-wrap: anywhere; padding: 8px 10px; background: rgba(16,21,28,.78); border: 1px solid #354454; border-radius: 4px; pointer-events: none; line-height: 1.45; }}
     #status {{ color: #f0c674; }}
     #height-scale {{ margin-top: 6px; }}
     #height-ramp {{ display: flex; gap: 6px; margin-top: 4px; font-variant-numeric: tabular-nums; }}
@@ -132,7 +133,8 @@ def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") ->
     #height-ticks {{ display: flex; flex-direction: column; justify-content: space-between; line-height: 1; }}
     #height-ticks:has(:only-child) {{ justify-content: center; }}
     #origin-marker {{ position: fixed; top: 50%; left: 50%; width: 8px; height: 8px; box-sizing: content-box; transform: translate(-50%, -50%); border: 1px solid #e6f7ff; border-radius: 50%; background: #74c7ec; pointer-events: none; }}
-    #controls {{ position: fixed; top: 12px; right: 14px; display: flex; gap: 6px; }}
+    #orientation-axes {{ position: fixed; top: 12px; right: 14px; width: 76px; height: 72px; background: rgba(16,21,28,.9); border: 1px solid #354454; border-radius: 5px; pointer-events: none; }}
+    #controls {{ position: fixed; top: 92px; right: 14px; display: flex; gap: 6px; }}
     .control {{ width: 34px; height: 34px; padding: 0; border: 1px solid #526273; border-radius: 4px; background: #1b2733; color: #e5edf5; font: 20px "Segoe UI Symbol", sans-serif; cursor: pointer; }}
     .control:hover {{ background: #2a3948; }}
     .control:focus-visible {{ outline: 2px solid #63b3ed; outline-offset: 2px; }}
@@ -140,6 +142,7 @@ def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") ->
 </head>
 <body>
 <canvas id="canvas" aria-label="3D point cloud"></canvas>
+<canvas id="orientation-axes" width="76" height="72" aria-label="XY"></canvas>
 {"<div id='origin-marker' aria-hidden='true'></div>" if normalized else ""}
 <div id="hud"><strong id="title"></strong><br><span id="count"></span><br><span id="status" role="status" aria-live="polite"></span>{height_legend}</div>
 <div id="controls">
@@ -163,6 +166,17 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x10151c);
 const camera = new THREE.PerspectiveCamera(45, 1, 0.001, 1000);
+const axesCanvas = document.getElementById("orientation-axes");
+const axesContext = axesCanvas.getContext("2d");
+const axesColors = {axes_palette_json};
+const axesDirections = [
+  new THREE.Vector3(1, 0, 0),
+  new THREE.Vector3(0, 0, -1),
+  new THREE.Vector3(0, 1, 0)
+];
+const axesScale = Math.min(window.devicePixelRatio || 1, 2);
+axesCanvas.width = Math.round(76 * axesScale);
+axesCanvas.height = Math.round(72 * axesScale);
 const positions = new Float32Array(POINTS.length * 3);
 const colors = new Float32Array(POINTS.length * 3);
 const heightColors = {palette_json}.map(hex => {{
@@ -205,11 +219,77 @@ geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
 geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
 const material = new THREE.PointsMaterial({{size: 3, vertexColors: true, sizeAttenuation: false}});
 scene.add(new THREE.Points(geometry, material));
-scene.add(new THREE.AxesHelper(extent * 0.35));
+const sceneAxes = new THREE.AxesHelper(extent * 0.35);
+sceneAxes.rotation.x = -Math.PI / 2;
+sceneAxes.setColors(...axesColors.map(color => new THREE.Color(color)));
+scene.add(sceneAxes);
 const TOP_PITCH = Math.PI / 2;
 let yaw = 0, pitch = TOP_PITCH, distance = extent * 2.8;
 let renderPending = false;
 let fitted = false;
+function drawOrientationAxes(axisCount) {{
+  if (!axesContext) return;
+  axesCanvas.setAttribute("aria-label", axisCount === 2 ? "XY" : "XYZ");
+  const context = axesContext;
+  context.setTransform(axesCanvas.width / 76, 0, 0, axesCanvas.height / 72, 0, 0);
+  context.clearRect(0, 0, 76, 72);
+  const inverse = camera.quaternion.clone().invert();
+  const axes = axesDirections.slice(0, axisCount).map((direction, index) => {{
+    const axis = direction.clone().applyQuaternion(inverse);
+    return {{
+      x: 38 + axis.x * 20, y: 36 - axis.y * 20, depth: axis.z,
+      color: axesColors[index], label: "XYZ"[index],
+      collapsed: Math.hypot(axis.x, axis.y) < 0.12
+    }};
+  }});
+  context.lineWidth = 1.5;
+  for (const axis of [...axes].sort((a, b) => a.depth - b.depth)) {{
+    context.strokeStyle = context.fillStyle = axis.color;
+    context.beginPath();
+    if (axis.collapsed) {{
+      context.arc(38, 36, 4, 0, Math.PI * 2);
+      context.stroke();
+      context.beginPath();
+      if (axis.depth > 0) {{
+        context.arc(38, 36, 1.8, 0, Math.PI * 2);
+        context.fill();
+      }} else {{
+        context.moveTo(36, 34);
+        context.lineTo(40, 38);
+        context.moveTo(36, 38);
+        context.lineTo(40, 34);
+        context.stroke();
+      }}
+    }} else {{
+      context.moveTo(38, 36);
+      context.lineTo(axis.x, axis.y);
+      context.stroke();
+      context.beginPath();
+      context.arc(axis.x, axis.y, 2.3, 0, Math.PI * 2);
+      context.fill();
+    }}
+  }}
+  context.font = "bold 11px Segoe UI, sans-serif";
+  context.textAlign = "center";
+  context.textBaseline = "middle";
+  const placed = [];
+  for (const axis of axes) {{
+    const angle = axis.collapsed ? 3 * Math.PI / 4 : Math.atan2(axis.y - 36, axis.x - 38);
+    let x, y;
+    for (const step of [0, 1, -1, 2, -2, 3, -3, 4]) {{
+      const offset = angle + step * Math.PI / 4;
+      x = axis.x + 11 * Math.cos(offset);
+      y = axis.y + 11 * Math.sin(offset);
+      if (x < 5 || x > 71 || y < 7 || y > 65) continue;
+      if (placed.some(label => Math.abs(label.x - x) < 10 && Math.abs(label.y - y) < 14)) continue;
+      if (axes.some(tip => Math.abs(tip.x - x) < 5 && Math.abs(tip.y - y) < 7)) continue;
+      break;
+    }}
+    placed.push({{x, y}});
+    context.fillStyle = axis.color;
+    context.fillText(axis.label, x, y);
+  }}
+}}
 function render() {{
   const width = Math.max(1, canvas.clientWidth), height = Math.max(1, canvas.clientHeight);
   renderer.setSize(width, height, false); camera.aspect = width / height;
@@ -225,7 +305,12 @@ function render() {{
   const sinYaw = Math.sin(yaw), cosYaw = Math.cos(yaw);
   camera.position.set(distance * cosPitch * sinYaw, distance * sinPitch, distance * cosPitch * cosYaw);
   camera.up.set(-sinPitch * sinYaw, cosPitch, -sinPitch * cosYaw);
-  camera.lookAt(center); renderer.render(scene, camera); renderPending = false;
+  camera.lookAt(center);
+  const axisCount = pitch >= TOP_PITCH - 1e-6 ? 2 : 3;
+  sceneAxes.geometry.setDrawRange(0, axisCount * 2);
+  renderer.render(scene, camera);
+  drawOrientationAxes(axisCount);
+  renderPending = false;
 }}
 function requestRender() {{
   if (renderPending) return;

@@ -66,6 +66,17 @@ class MappingViewerTests(unittest.TestCase):
         self.assertIn("const TOP_PITCH = Math.PI / 2", html)
         self.assertIn("yaw = 0; pitch = TOP_PITCH;", html)
 
+    def test_html_contains_camera_relative_orientation_inset(self):
+        with patch("mapping_viewer._three_source", return_value=""):
+            html = build_point_cloud_html([(1, 2, 3)])
+
+        self.assertIn('id="orientation-axes"', html)
+        self.assertIn('width="76" height="72"', html)
+        self.assertIn("camera.quaternion.clone().invert()", html)
+        self.assertIn('axisCount === 2 ? "XY" : "XYZ"', html)
+        self.assertIn("sceneAxes.geometry.setDrawRange(0, axisCount * 2)", html)
+        self.assertIn("drawOrientationAxes(axisCount);", html)
+
     def test_cleanup_viewer_removes_temporary_file(self):
         with patch("mapping_viewer.QDesktopServices.openUrl", return_value=True):
             output = open_point_cloud_viewer([(0, 0, 0)])

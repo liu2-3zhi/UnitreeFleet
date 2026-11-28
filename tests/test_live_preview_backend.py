@@ -135,9 +135,9 @@ class LivePreviewTests(unittest.TestCase):
 
         asyncio.run(run())
 
-    def emit_points(self, callback):
+    def emit_points(self, callback, frame_id="odom"):
         async def emit():
-            callback({"data": {"frame_id": "odom", "data": {"points": [[0, 0, 0], [1, 0, 0]]}}})
+            callback({"data": {"frame_id": frame_id, "data": {"points": [[0, 0, 0], [1, 0, 0]]}}})
 
         self.manager._submit(emit()).result(timeout=2)
 
@@ -161,6 +161,77 @@ class LivePreviewTests(unittest.TestCase):
         self.assertIn((self.lidar_switch, "off"), self.robot.conn.calls)
         self.emit_points(callback)
         self.assertEqual(len(self.preview_clouds), 1)
+
+    def test_mapping_preview_shares_stream_with_live_preview_and_capture(self):
+        first, conn = self.robot, self.robot.conn
+        second = RobotInfo("second", "Second", ROBOT_TYPE_GO2)
+        second.status = STATUS_CONNECTED
+        second.conn = FakeConnection()
+        self.manager.robots[second.id] = second
+        mapping_frames = []
+        self.manager.mapping_preview_cloud.connect(
+            lambda rid, points, frame_id: mapping_frames.append((rid, points, frame_id)),
+            Qt.ConnectionType.DirectConnection)
+        self.manager.set_live_preview(first.id).result(timeout=2)
+
+        self.manager.set_mapping_preview([first.id, second.id]).result(timeout=2)
+        self.emit_points(conn.subscriptions[self.lidar_topic])
+        self.emit_points(second.conn.subscriptions[self.lidar_topic], "lidar")
+        self.assertEqual([(rid, frame) for rid, _points, frame in mapping_frames],
+                         [(first.id, "odom"), (second.id, "lidar")])
+        self.assertFalse(mapping_frames[0][1].flags.writeable)
+        self.assertEqual(len(self.preview_clouds), 1)
+        self.assertEqual(conn.calls.count(("subscribe", self.lidar_topic)), 1)
+        self.assertNotIn(("video", True), second.conn.calls)
+
+        self.manager.start_lidar_capture(second.id, PointCloudMap()).result(timeout=2)
+        self.manager.set_mapping_preview([]).result(timeout=2)
+        self.assertIn(self.lidar_topic, conn.subscriptions)
+        self.assertIn(self.lidar_topic, second.conn.subscriptions)
+        self.manager.set_live_preview(None).result(timeout=2)
+        self.manager.stop_lidar_capture(second.id).result(timeout=2)
+        self.assertNotIn(self.lidar_topic, conn.subscriptions)
+        self.assertNotIn(self.lidar_topic, second.conn.subscriptions)
+
+    def test_mapping_preview_survives_capture_stop_and_releases_last_consumer(self):
+        conn = self.robot.conn
+        original_decoder = conn.decoder
+        self.manager.set_mapping_preview([self.robot.id]).result(timeout=2)
+        point_map = PointCloudMap()
+        self.manager.start_lidar_capture(self.robot.id, point_map).result(timeout=2)
+        callback = conn.subscriptions[self.lidar_topic]
+        self.emit_points(callback)
+        self.assertEqual(point_map.point_count, 2)
+        self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
+        self.assertIs(conn.subscriptions[self.lidar_topic], callback)
+        self.manager.set_mapping_preview([]).result(timeout=2)
+        self.assertNotIn(self.lidar_topic, conn.subscriptions)
+        self.assertIs(conn.decoder, original_decoder)
+        self.assertEqual(conn.calls.count((self.lidar_switch, "off")), 1)
+
+    def test_stopping_pending_capture_preserves_mapping_preview_startup(self):
+        conn = self.robot.conn
+        preview_starting = threading.Event()
+        resume_preview = asyncio.Event()
+
+        async def delay_start(enabled):
+            if enabled:
+                preview_starting.set()
+                await resume_preview.wait()
+
+        with patch.object(conn, "disableTrafficSaving", side_effect=delay_start):
+            preview = self.manager.set_mapping_preview([self.robot.id])
+            self.assertTrue(preview_starting.wait(timeout=2))
+            capture = self.manager.start_lidar_capture(self.robot.id, PointCloudMap())
+            try:
+                self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
+                self.assertTrue(capture.cancelled())
+                self.assertFalse(preview.done())
+            finally:
+                self.manager._loop.call_soon_threadsafe(resume_preview.set)
+            preview.result(timeout=2)
+            self.assertIn(self.lidar_topic, conn.subscriptions)
+            self.manager.set_mapping_preview([]).result(timeout=2)
 
     def test_manager_cancels_video_channel_callback_task_when_preview_stops(self):
         conn = self.robot.conn

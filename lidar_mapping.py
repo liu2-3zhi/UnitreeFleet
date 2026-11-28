@@ -15,6 +15,7 @@ import numpy as np
 __all__ = [
     "PointCloudMap",
     "estimate_planar_frame",
+    "estimate_planar_candidates",
     "parse_native_lidar_message",
     "parse_pose_message",
     "register_planar_frame",
@@ -408,49 +409,17 @@ def _registration_occupancy(xy: np.ndarray, half_size: int, cell_size: float) ->
     return image
 
 
-def _registration_overlap(source: np.ndarray, target: np.ndarray) -> float:
+def _registration_overlap(source: np.ndarray, target: np.ndarray, distance_limit=0.25) -> float:
     # Check both directions to penalize accidental matches to small subsets.
     scores = []
     for sample, reference in ((source, target), (target, source)):
         _, squared_distances = _nearest_neighbors(sample, _neighbor_index(reference))
         distances = np.sqrt(np.maximum(squared_distances, 0.0))
-        scores.append(float(np.maximum(0.0, 1.0 - distances / 0.25).mean()))
+        scores.append(float(np.maximum(0.0, 1.0 - distances / distance_limit).mean()))
     return math.sqrt(scores[0] * scores[1])
 
 
-def estimate_planar_frame(
-    source_points: Any, target_points: Any,
-) -> tuple[float, float, float, float] | None:
-    """Find a likely source-to-target pose without manual point correspondences.
-
-    Search all headings and translations on a bounded occupancy grid, then
-    refine and verify distinct guesses using the original XYZ geometry.
-    """
-    try:
-        import cv2
-    except ImportError as exc:
-        raise RuntimeError("OpenCV is required for point-cloud registration") from exc
-
-    source = voxel_downsample(source_points, 0.10)
-    target = voxel_downsample(target_points, 0.10)
-    if min(len(source), len(target)) < 30:
-        return None
-    source = source[np.linspace(0, len(source) - 1, min(len(source), 3000), dtype=np.int64)]
-    target = target[np.linspace(0, len(target) - 1, min(len(target), 5000), dtype=np.int64)]
-    for points in (source, target):
-        spread = np.linalg.eigvalsh(np.cov(points[:, :2], rowvar=False))
-        if spread[0] < 1e-4 or spread[1] < 0.08:
-            return None
-
-    source_ground = float(np.quantile(source[:, 2], 0.10))
-    target_ground = float(np.quantile(target[:, 2], 0.10))
-    source_structure = source[source[:, 2] > source_ground + 0.16]
-    target_structure = target[target[:, 2] > target_ground + 0.16]
-    if min(len(source_structure), len(target_structure)) >= 30:
-        source_xy, target_xy = source_structure[:, :2], target_structure[:, :2]
-    else:
-        source_xy, target_xy = source[:, :2], target[:, :2]
-
+def _registration_seeds(cv2, source_xy, target_xy, limit):
     source_center = np.median(source_xy, axis=0)
     target_center = np.median(target_xy, axis=0)
     source_xy = source_xy - source_center
@@ -492,10 +461,9 @@ def estimate_planar_frame(
                for existing_yaw, existing_offset in seeds):
             continue
         seeds.append((yaw, offset))
-        if len(seeds) == 8:
+        if len(seeds) == limit:
             break
-
-    refined = []
+    poses = []
     for yaw, offset in seeds:
         cosine, sine = math.cos(yaw), math.sin(yaw)
         rotated_center = np.array([
@@ -503,29 +471,111 @@ def estimate_planar_frame(
             sine * source_center[0] + cosine * source_center[1],
         ])
         x, y = target_center + offset - rotated_center
-        pose = register_planar_frame(
-            source, target, (x, y, target_ground - source_ground, yaw),
-            max_translation_correction=max(0.60, 3 * cell_size),
-            max_yaw_correction=math.radians(16),
-        )
-        if pose is None:
-            continue
-        score = _registration_overlap(_transform_points(source, pose), target)
-        if score >= 0.23:
-            refined.append((score, pose))
+        poses.append((x, y, yaw))
+    return poses, max(0.60, 3 * cell_size)
+
+
+def _registration_sample(points, limit):
+    if len(points) <= limit:
+        return points
+    return points[np.linspace(0, len(points) - 1, limit, dtype=np.int64)]
+
+
+def estimate_planar_frame(
+    source_points: Any, target_points: Any,
+) -> tuple[float, float, float, float] | None:
+    """Return a source-to-target pose only when the strongest match is unique."""
+    candidates = estimate_planar_candidates(source_points, target_points)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def estimate_planar_candidates(
+    source_points: Any, target_points: Any,
+) -> tuple[tuple[float, float, float, float], ...]:
+    """Return up to four plausible source-to-target poses ordered by match score.
+
+    Coarse searches use several height bands so a dense floor or taller objects
+    seen by only one device cannot suppress lower shared features.
+    Multiple poses represent distinct matches with similar geometric support.
+    """
+    try:
+        import cv2
+    except ImportError as exc:
+        raise RuntimeError("OpenCV is required for point-cloud registration") from exc
+
+    source = voxel_downsample(source_points, 0.10)
+    target = voxel_downsample(target_points, 0.10)
+    if min(len(source), len(target)) < 30:
+        return ()
+    for points in (source, target):
+        spread = np.linalg.eigvalsh(np.cov(points[:, :2], rowvar=False))
+        if spread[0] < 1e-4 or spread[1] < 0.08:
+            return ()
+
+    source_ground = float(np.quantile(source[:, 2], 0.10))
+    target_ground = float(np.quantile(target[:, 2], 0.10))
+    dz = target_ground - source_ground
+    source = _registration_sample(source, 4500)
+    target = _registration_sample(target, 6500)
+    # Sample each band independently to retain sparse edges and obstacles.
+    source_bands = voxel_downsample(source_points, 0.08)
+    target_bands = voxel_downsample(target_points, 0.08)
+    source_heights = source_bands[:, 2] - source_ground
+    target_heights = target_bands[:, 2] - target_ground
+    bands = []
+    for low, high in ((0.055, 0.30), (0.30, math.inf)):
+        source_band = source_bands[(source_heights >= low) & (source_heights < high)]
+        target_band = target_bands[(target_heights >= low) & (target_heights < high)]
+        if min(len(source_band), len(target_band)) >= 30:
+            bands.append((_registration_sample(source_band, 2400),
+                          _registration_sample(target_band, 3500)))
+
+    searches = [*bands, (source, target)]
+    source_center = np.median(source[:, :2], axis=0)
+    refined = []
+    for search_source, search_target in searches:
+        seeds, translation_limit = _registration_seeds(
+            cv2, search_source[:, :2], search_target[:, :2], limit=6)
+        for x, y, yaw in seeds:
+            pose = register_planar_frame(
+                search_source, search_target, (x, y, dz, yaw),
+                max_translation_correction=translation_limit,
+                max_yaw_correction=math.radians(16),
+            )
+            if pose is None:
+                continue
+            overlap = _registration_overlap(_transform_points(source, pose), target)
+            feature_overlap = max(
+                (_registration_overlap(_transform_points(a, pose), b, distance_limit=0.18)
+                 for a, b in bands),
+                default=0.0,
+            )
+            if overlap >= 0.23 or (overlap >= 0.12 and feature_overlap >= 0.38):
+                refined.append((overlap, feature_overlap, pose))
 
     if not refined:
-        return None
-    best_score, best_pose = max(refined)
-    best_center = _transform_points(np.array([[*source_center, 0.0]]), best_pose)[0, :2]
-    for score, pose in refined:
+        return ()
+    # Overlap across different views of a floor can favor the wrong crop.
+    # Give a strong shared feature match more weight than coverage of the floor.
+    feature_weight = 1.5 if max(features for _, features, _ in refined) >= 0.38 else 0.0
+    ranked = sorted(((overlap + feature_weight * features, pose)
+                     for overlap, features, pose in refined), reverse=True)
+    best_score = ranked[0][0]
+    source_anchor = np.array([[*source_center, 0.0]])
+    distinct = []
+    for score, pose in ranked:
         if score < best_score * 0.92:
+            break
+        center = _transform_points(source_anchor, pose)[0, :2]
+        yaw = math.remainder(pose[3], math.tau)
+        if any(np.linalg.norm(center - other_center) <= 0.40
+               and abs(math.remainder(yaw - other_pose[3], math.tau)) <= math.radians(12)
+               for other_center, other_pose in distinct):
             continue
-        center = _transform_points(np.array([[*source_center, 0.0]]), pose)[0, :2]
-        if (np.linalg.norm(center - best_center) > 0.40
-                or abs(math.remainder(pose[3] - best_pose[3], math.tau)) > math.radians(12)):
-            return None
-    return (*best_pose[:3], math.remainder(best_pose[3], math.tau))
+        distinct.append((center, (*pose[:3], yaw)))
+        if len(distinct) == 4:
+            break
+    return tuple(pose for _, pose in distinct)
 
 
 def _read_pcd_source(source: os.PathLike[str] | str) -> str:

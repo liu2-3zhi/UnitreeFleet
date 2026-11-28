@@ -3,12 +3,12 @@
 import math
 
 import numpy as np
-from PyQt6.QtCore import QPoint, QPointF, QRect, Qt
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
 from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPen
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from i18n import tr
-from point_cloud_colors import HEIGHT_COLORS
+from point_cloud_colors import AXIS_COLORS, HEIGHT_COLORS
 
 
 _TOP_PITCH = math.pi / 2
@@ -136,6 +136,7 @@ class _PreviewSurface(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor("#74c7ec"), 1))
         painter.drawEllipse(QPoint(ox, oy), 9, 9)
+        self._draw_orientation_axes(painter)
 
     @staticmethod
     def _height_range(*clouds):
@@ -208,20 +209,77 @@ class _PreviewSurface(QWidget):
         values = np.asarray(points, dtype=np.float64).reshape(-1, 3)
         if radius is None:
             radius = max(float(np.linalg.norm(values, axis=1).max(initial=0.0)), 0.5)
+        directions = self._camera_directions(values)
+        depth = np.maximum(self._zoom * radius + directions[:, 2], radius * 0.08)
+        focal = max(1.0, min(self.width(), self.height()) * 0.82)
+        pixels = [self.width() * 0.5, self.height() * 0.5] + directions[:, :2] * (focal / depth[:, None])
+        return pixels, depth, radius
+
+    def _camera_directions(self, values):
         yaw, pitch = self._yaw, self._pitch
         cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
         horizontal = values[:, 0] * cos_yaw - values[:, 1] * sin_yaw
         forward = values[:, 0] * sin_yaw + values[:, 1] * cos_yaw
         cos_pitch, sin_pitch = math.cos(pitch), math.sin(pitch)
         vertical = values[:, 2] * cos_pitch + forward * sin_pitch
-        depth = self._zoom * radius + forward * cos_pitch - values[:, 2] * sin_pitch
-        depth = np.maximum(depth, radius * 0.08)
-        focal = max(1.0, min(self.width(), self.height()) * 0.82)
-        pixels = np.column_stack((
-            self.width() * 0.5 + horizontal * focal / depth,
-            self.height() * 0.5 - vertical * focal / depth,
-        ))
-        return pixels, depth, radius
+        depth = forward * cos_pitch - values[:, 2] * sin_pitch
+        return np.column_stack((horizontal, -vertical, depth))
+
+    def _orientation_directions(self):
+        return self._camera_directions(np.eye(3))
+
+    def _draw_orientation_axes(self, painter):
+        bounds = QRectF(self.width() - 84, 8, 76, 72)
+        origin = bounds.center()
+        axis_count = 2 if self._pitch >= _TOP_PITCH - 1e-6 else 3
+        directions = self._orientation_directions()[:axis_count]
+        tips = [origin + QPointF(x * 20, y * 20) for x, y, _ in directions]
+        colors = [QColor(color) for color in AXIS_COLORS[:axis_count]]
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor("#313244"), 1))
+        painter.setBrush(QColor(17, 17, 27, 230))
+        painter.drawRoundedRect(bounds, 5, 5)
+
+        for index in np.argsort(directions[:, 2])[::-1]:
+            tip, color = tips[index], colors[index]
+            x, y, depth = directions[index]
+            painter.setPen(QPen(color, 1.5))
+            painter.setBrush(color)
+            if math.hypot(x, y) < 0.12:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(origin, 4, 4)
+                if depth < 0:
+                    painter.setBrush(color)
+                    painter.drawEllipse(origin, 1.8, 1.8)
+                else:
+                    for sign in (-1, 1):
+                        painter.drawLine(origin + QPointF(-2, -2 * sign),
+                                         origin + QPointF(2, 2 * sign))
+            else:
+                painter.drawLine(origin, tip)
+                painter.drawEllipse(tip, 2.3, 2.3)
+
+        font = painter.font()
+        font.setPixelSize(11)
+        font.setBold(True)
+        painter.setFont(font)
+        used = []
+        for index, (tip, color) in enumerate(zip(tips, colors)):
+            dx, dy, _ = directions[index]
+            angle = math.atan2(dy, dx) if math.hypot(dx, dy) >= 0.12 else 3 * math.pi / 4
+            for step in (0, 1, -1, 2, -2, 3, -3, 4):
+                offset = angle + step * math.pi / 4
+                center = tip + QPointF(11 * math.cos(offset), 11 * math.sin(offset))
+                label = QRectF(center.x() - 5, center.y() - 7, 10, 14)
+                if (bounds.contains(label)
+                        and not any(label.intersects(previous) for previous in used)
+                        and not any(label.contains(other) for other in tips)):
+                    break
+            used.append(label)
+            painter.setPen(color)
+            painter.drawText(label, int(Qt.AlignmentFlag.AlignCenter), "XYZ"[index])
+        painter.restore()
 
     def _draw_grid(self, painter, radius):
         grid_radius = max(radius, 0.5)
@@ -235,7 +293,7 @@ class _PreviewSurface(QWidget):
             ):
                 projected, _depth, _ = self._project(line, grid_radius)
                 painter.drawLine(QPointF(*projected[0]), QPointF(*projected[1]))
-        for axis, color in (((1.0, 0.0, 0.0), "#f38ba8"), ((0.0, 1.0, 0.0), "#a6e3a1")):
+        for axis, color in zip(((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), AXIS_COLORS):
             line = np.array([[0.0, 0.0, 0.0], [axis[0] * grid_radius, axis[1] * grid_radius, 0.0]])
             projected, _depth, _ = self._project(line, grid_radius)
             painter.setPen(QPen(QColor(color), 1))
