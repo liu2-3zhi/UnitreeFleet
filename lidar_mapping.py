@@ -23,6 +23,7 @@ __all__ = [
     "PointCloudMap",
     "estimate_planar_frame",
     "estimate_planar_candidates",
+    "localize_planar_candidates",
     "parse_native_lidar_message",
     "parse_pose_message",
     "refine_planar_alignment",
@@ -663,6 +664,97 @@ def _registration_sample(points, limit):
     if len(points) <= limit:
         return points
     return points[np.linspace(0, len(points) - 1, limit, dtype=np.int64)]
+
+
+def _new_localization_structure(before, after):
+    ground = float(np.quantile(before[:, 2], 0.10))
+    elevated = after[after[:, 2] > ground + 0.10]
+    if not len(elevated):
+        return elevated
+    _, distance_squared = _nearest_neighbors(elevated, _neighbor_index(before))
+    # Keep only surfaces separated from the previous scan, including its sampling noise.
+    new_points = elevated[distance_squared >= 0.16 ** 2]
+    return voxel_downsample(new_points, 0.075)
+
+
+def localize_planar_candidates(
+    source_before: Any,
+    target_before: Any,
+    source_after: Any,
+    target_after: Any,
+    candidates: Sequence[Sequence[float]],
+) -> tuple[float, float, float, float] | None:
+    """Resolve a source-to-target pose using shared structure revealed by movement.
+
+    The before and after scans must use the same registered frame per device.
+    The motion changes coverage, while the transform between registered frames
+    remains fixed. Return None without enough new evidence to pick a candidate.
+    """
+    started = time.perf_counter()
+    attempt = registration_attempt.get()
+
+    def finish(reason, result=None, **details):
+        logger.info(
+            "点云移动定位 attempt=%s outcome=%s reason=%s elapsed_ms=%.1f details=%s",
+            attempt, "accepted" if result is not None else "rejected", reason,
+            (time.perf_counter() - started) * 1000, details,
+        )
+        return result
+
+    if len(candidates) < 2:
+        return finish("insufficient_candidates")
+    before_source, before_target, after_source, after_target = (
+        _registration_sample(voxel_downsample(points, 0.05), 12_000)
+        for points in (source_before, target_before, source_after, target_after)
+    )
+    if min(map(len, (before_source, before_target, after_source, after_target))) < 30:
+        return finish("insufficient_input_points")
+
+    new_source = _new_localization_structure(before_source, after_source)
+    new_target = _new_localization_structure(before_target, after_target)
+    evidence = []
+    for points, reference, reverse in ((new_source, after_target, False),
+                                       (new_target, after_source, True)):
+        if len(points) >= 30:
+            evidence.append((points, _neighbor_index(reference), reverse))
+    if not evidence:
+        return finish("no_new_structure", source_points=len(new_source), target_points=len(new_target))
+
+    def support(pose):
+        x, y, z, yaw = pose
+        cosine, sine = math.cos(yaw), math.sin(yaw)
+        inverse = (-cosine * x - sine * y, sine * x - cosine * y, -z, -yaw)
+        scores, supported = [], 0
+        for points, index, reverse in evidence:
+            moved = _transform_points(points, inverse if reverse else pose)
+            _, squared = _nearest_neighbors(moved, index)
+            distances = np.sqrt(np.maximum(squared, 0.0))
+            scores.append(float(np.maximum(0.0, 1.0 - distances / 0.18).mean()))
+            # Count occupied ground cells so a narrow vertical column cannot
+            # decide the pose merely by supplying many Z samples.
+            inliers = points[distances <= 0.10, :2]
+            supported += len(np.unique(np.floor(inliers / 0.15), axis=0))
+        return sum(scores) / len(scores), supported
+
+    ranked = []
+    for number, seed in enumerate(candidates[:4], 1):
+        refined = refine_planar_alignment(after_source, after_target, seed)
+        score, cells = support(refined if refined is not None else seed)
+        logger.debug(
+            "点云移动定位候选 attempt=%s candidate=%d score=%.3f supported_cells=%d refined=%s",
+            attempt, number, score, cells, refined is not None,
+        )
+        ranked.append((score, cells, refined))
+    ranked.sort(reverse=True, key=lambda item: item[0])
+    (score, cells, pose), (runner_up, _, _) = ranked[:2]
+    if score < 0.35 or cells < 4:
+        return finish("weak_new_structure", score=round(score, 3), supported_cells=cells)
+    if score - runner_up < max(0.12, score * 0.15):
+        return finish("ambiguous_new_structure", score=round(score, 3), runner_up=round(runner_up, 3))
+    if pose is None:
+        return finish("refinement_failed", score=round(score, 3))
+    return finish("new_structure", pose, score=round(score, 3), runner_up=round(runner_up, 3),
+                  supported_cells=cells, pose=pose)
 
 
 def estimate_planar_frame(

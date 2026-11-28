@@ -14,7 +14,7 @@ from typing import Optional
 from uuid import uuid4
 
 import numpy as np
-from PyQt6.QtCore import QPoint, QTimer, Qt, pyqtSignal
+from PyQt6.QtCore import QPoint, QSettings, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -36,12 +36,13 @@ from PyQt6.QtWidgets import (
 
 from i18n import tr
 from lidar_mapping import (
-    PointCloudMap, estimate_planar_candidates, refine_planar_alignment,
+    PointCloudMap, estimate_planar_candidates, localize_planar_candidates, refine_planar_alignment,
     registration_attempt, synthetic_demo, transform_points,
 )
 from live_preview_panel import _PreviewSurface
 from mapping_viewer import open_point_cloud_viewer
 from pointcloud_archive import PointCloudArchive
+from precision_motion import PRECISION_MIN_SPEED_MPS
 from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED
 
 
@@ -55,6 +56,24 @@ class _ScanAlignment:
     reference: str
     poses: dict
     frames: dict
+
+
+@dataclass
+class _MotionLocalization:
+    pair: tuple[str, str]
+    frames: dict
+    distance: float
+    attempt: str
+    deadline: float
+    stage: str = "before"
+    future: Optional[Future] = None
+    before: Optional[dict] = None
+    collect_after: float = 0.0
+
+
+_MOTION_DISTANCE_KEY = "mapping/motionLocalizationDistanceCm"
+_MOTION_FRAME_COUNT = 4
+_MOTION_SCAN_TIMEOUT = 8.0
 
 
 def _compose_pose(parent, child):
@@ -241,6 +260,9 @@ class MappingDialog(QDialog):
         self._preview_ids = set()
         self._preview_frames = {}
         self._preview_history = {}
+        self._calibration_connections = {}
+        self._motion: Optional[_MotionLocalization] = None
+        self._motion_settings = QSettings("Unitree", "Unitree Fleet")
         self._alignment_future = None
         self._alignment_job = None
         self._merged_attempt = None
@@ -250,6 +272,7 @@ class MappingDialog(QDialog):
         self._pair_options = ()
         self._pair_attempt = None
         self._pair_refined = False
+        self._pair_from_motion = False
         self._merged_map: Optional[PointCloudMap] = None
         self._alignment_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pointcloud-align")
         self._active_robot_id: Optional[str] = None
@@ -358,6 +381,37 @@ class MappingDialog(QDialog):
         alignment_row.addWidget(self._apply_alignment_btn)
         alignment_row.addStretch()
         root.addLayout(alignment_row)
+
+        motion_row = QHBoxLayout()
+        self._allow_motion = QCheckBox(tr("允许移动定位"))
+        self._allow_motion.toggled.connect(self._update_mark_views)
+        motion_row.addWidget(self._allow_motion)
+        self._motion_direction = QComboBox()
+        self._motion_direction.addItem(tr("前进"), 1)
+        self._motion_direction.addItem(tr("后退"), -1)
+        motion_row.addWidget(self._motion_direction)
+        self._motion_distance = QSpinBox()
+        self._motion_distance.setRange(5, 100)
+        self._motion_distance.setSuffix(" cm")
+        try:
+            distance = self._motion_settings.value(_MOTION_DISTANCE_KEY, 25, type=int)
+        except (TypeError, ValueError):
+            distance = 25
+        self._motion_distance.setValue(distance)
+        motion_row.addWidget(self._motion_distance)
+        self._save_motion_default = QPushButton(tr("设为默认距离"))
+        self._save_motion_default.clicked.connect(self._save_motion_distance)
+        motion_row.addWidget(self._save_motion_default)
+        self._localize_btn = QPushButton(tr("移动定位"))
+        self._localize_btn.setToolTip(tr("移动当前设备，参考设备保持原位"))
+        self._localize_btn.clicked.connect(self._start_motion_localization)
+        motion_row.addWidget(self._localize_btn)
+        self._cancel_localize_btn = QPushButton(tr("取消定位"))
+        self._cancel_localize_btn.clicked.connect(self._request_motion_stop)
+        self._cancel_localize_btn.hide()
+        motion_row.addWidget(self._cancel_localize_btn)
+        motion_row.addStretch()
+        root.addLayout(motion_row)
 
         canvases = QHBoxLayout()
         mark_column = QVBoxLayout()
@@ -533,7 +587,7 @@ class MappingDialog(QDialog):
         self._mark_robot_combo.setCurrentIndex(index if index >= 0 else (0 if candidates else -1))
         self._mark_robot_combo.blockSignals(False)
         self._mark_robot_id = self._mark_robot_combo.currentData()
-        if self._preview_ids:
+        if self._preview_ids and self._motion is None:
             self._sync_preview_devices()
         self._update_mark_views()
 
@@ -553,6 +607,8 @@ class MappingDialog(QDialog):
         return self._mark_robot_id
 
     def _invalidate_alignment(self):
+        if self._motion is not None:
+            self._request_motion_stop()
         if self._alignment_job is not None and self._alignment_job[0] != "scan_merge":
             self._cancel_alignment("inputs_changed")
         self._confirmed_alignment = None
@@ -590,8 +646,14 @@ class MappingDialog(QDialog):
             self._mark_canvas.set_cloud(points, landmarks=marks)
             self._mark_number.setMaximum(len(marks) + 1)
         self._update_comparison_view()
-        ready = self._alignment_future is None and not self._active_robot_ids
-        self._mark_robot_combo.setEnabled(not self._active_robot_ids and bool(self._mark_robot_id))
+        motion_active = self._motion is not None
+        ready = self._alignment_future is None and not self._active_robot_ids and not motion_active
+        self._mark_robot_combo.setEnabled(not self._active_robot_ids and not motion_active
+                                          and bool(self._mark_robot_id))
+        self._reference_combo.setEnabled(not self._active_robot_ids and not motion_active)
+        self._target_table.setEnabled(not self._active_robot_ids and not motion_active)
+        self._demo_btn.setEnabled(not self._active_robot_ids and not motion_active)
+        self._import_btn.setEnabled(not self._active_robot_ids and not motion_active)
         self._mark_reference_check.setEnabled(
             ready and self._reference_combo.currentData() in self._selected_robot_ids
             and self._mark_robot_id in self._selected_robot_ids)
@@ -618,6 +680,16 @@ class MappingDialog(QDialog):
         self._mark_canvas.set_marking(ready and bool(len(points)))
         self._preview_btn.setEnabled(ready and bool(self._selected_robot_ids or self._preview_ids))
         self._compare_btn.setEnabled(ready and not self._preview_ids and pair is not None)
+        self._allow_motion.setEnabled(ready and not self._preview_ids)
+        motion_enabled = ready and self._allow_motion.isChecked() and not self._preview_ids
+        self._motion_direction.setEnabled(motion_enabled)
+        self._motion_distance.setEnabled(motion_enabled)
+        self._save_motion_default.setEnabled(motion_enabled)
+        self._localize_btn.setEnabled(
+            motion_enabled and bool(pair) and len(self._pair_options) > 1
+            and self._pair_candidate is not None and self._pair_candidate[:2] == pair)
+        self._cancel_localize_btn.setVisible(motion_active)
+        self._cancel_localize_btn.setEnabled(motion_active and self._motion.stage != "stopping")
 
     def _robot_name(self, robot_id):
         return getattr(self._mgr.robots.get(robot_id), "display_name", robot_id)
@@ -661,8 +733,8 @@ class MappingDialog(QDialog):
             self._status.setText(tr("正在等待实时点云…"))
             self._update_mark_views()
 
-    def _sync_preview_devices(self):
-        selected = self._selected_robot_ids.copy()
+    def _sync_preview_devices(self, robot_ids=None):
+        selected = set(self._selected_robot_ids if robot_ids is None else robot_ids)
         if selected == self._preview_ids:
             return
         self._preview_ids = selected
@@ -687,6 +759,8 @@ class MappingDialog(QDialog):
         self._preview_btn.setText(tr("显示实时点云"))
         if freeze and frames:
             self._capture_maps = {}
+            self._calibration_connections = {
+                rid: getattr(self._mgr.get_robot(rid), "conn", None) for rid in frames}
             for rid, (points, frame_id) in frames.items():
                 recent = history.get(rid)
                 if recent and len(recent) > 1:
@@ -715,6 +789,13 @@ class MappingDialog(QDialog):
     def _on_preview_cloud(self, robot_id, points, frame_id):
         if robot_id not in self._preview_ids or not len(points):
             return
+        motion = self._motion
+        if motion is not None:
+            if motion.stage not in ("before", "after") or monotonic() < motion.collect_after:
+                return
+            if motion.frames[robot_id] != frame_id:
+                self._finish_motion(tr("移动定位中断：设备坐标系已变化"))
+                return
         first_scan = robot_id not in self._preview_frames
         previous = self._preview_frames.get(robot_id)
         if previous is not None and previous[1] != frame_id:
@@ -727,14 +808,139 @@ class MappingDialog(QDialog):
         if first_scan:
             logger.info("pointcloud_preview_first_frame device=%s name=%r points=%d frame=%r",
                         robot_id, self._robot_name(robot_id), len(points), frame_id)
-            self._status.setText(tr("已收到 {count}/{total} 台设备的实时点云",
-                                    count=len(self._preview_frames), total=len(self._preview_ids)))
+            if motion is None:
+                self._status.setText(tr("已收到 {count}/{total} 台设备的实时点云",
+                                        count=len(self._preview_frames), total=len(self._preview_ids)))
 
     def _on_preview_status(self, robot_id, status):
         if robot_id in self._preview_ids and status in ("no_data", "error"):
             logger.warning("pointcloud_preview_unavailable device=%s name=%r status=%s",
                            robot_id, self._robot_name(robot_id), status)
-            self._status.setText(tr("{name} 暂无可用点云", name=self._robot_name(robot_id)))
+            if self._motion is None:
+                self._status.setText(tr("{name} 暂无可用点云", name=self._robot_name(robot_id)))
+
+    def _save_motion_distance(self):
+        self._motion_settings.setValue(_MOTION_DISTANCE_KEY, self._motion_distance.value())
+        self._motion_settings.sync()
+
+    def _motion_pair_connected(self, pair):
+        for rid in pair:
+            robot = self._mgr.get_robot(rid)
+            conn = getattr(robot, "conn", None)
+            if (robot is None or not conn or robot.status != STATUS_CONNECTED
+                    or conn is not self._calibration_connections.get(rid)):
+                return False
+        return True
+
+    def _start_motion_localization(self):
+        if not self._localize_btn.isEnabled():
+            return
+        pair = self._selected_pair()
+        frames = {rid: getattr(self._capture_maps[rid], "coordinate_frame", None) for rid in pair}
+        if (any(frame not in _REGISTERED_FRAMES for frame in frames.values())
+                or not self._motion_pair_connected(pair)):
+            self._status.setText(tr("请在当前连接中重新定格两台设备的点云并估算位置"))
+            return
+        distance = self._motion_direction.currentData() * self._motion_distance.value() / 100
+        self._motion = _MotionLocalization(
+            pair, frames, distance, self._pair_attempt or uuid4().hex[:8],
+            monotonic() + _MOTION_SCAN_TIMEOUT)
+        self._sync_preview_devices(pair)
+        self._status.setText(tr("正在获取移动前点云…"))
+        self._update_mark_views()
+        self._operation_timer.start()
+
+    def _motion_snapshots(self, motion):
+        maps = {}
+        for rid in motion.pair:
+            cloud = PointCloudMap(voxel_size=0.05, points=np.concatenate(self._preview_history[rid]))
+            cloud.coordinate_frame = motion.frames[rid]
+            maps[rid] = cloud
+        return maps
+
+    def _poll_motion_localization(self):
+        motion = self._motion
+        if motion is None:
+            return
+        if motion.stage == "stopping":
+            if motion.future.done():
+                try:
+                    motion.future.result()
+                except Exception:
+                    logger.exception("pointcloud_motion_stop_failed attempt=%s", motion.attempt)
+                    self._finish_motion(tr("移动停止确认失败"))
+                else:
+                    self._finish_motion(tr("移动定位已取消"))
+            return
+        if not self._motion_pair_connected(motion.pair):
+            self._request_motion_stop()
+            return
+        if motion.stage == "moving":
+            if not motion.future.done():
+                return
+            try:
+                motion.future.result()
+            except Exception as exc:
+                logger.warning("pointcloud_motion_failed attempt=%s", motion.attempt, exc_info=True)
+                self._finish_motion(tr("移动定位失败：{msg}", msg=str(exc)))
+                return
+            self._preview_history.clear()
+            self._preview_frames.clear()
+            motion.stage = "after"
+            motion.collect_after = monotonic() + 0.35
+            motion.deadline = motion.collect_after + _MOTION_SCAN_TIMEOUT
+            self._status.setText(tr("正在获取移动后点云…"))
+            return
+        if any(len(self._preview_history.get(rid, ())) < _MOTION_FRAME_COUNT for rid in motion.pair):
+            if monotonic() >= motion.deadline:
+                self._finish_motion(tr("移动定位超时：未收到两台设备的点云"))
+            return
+        maps = self._motion_snapshots(motion)
+        target, source = motion.pair
+        if motion.stage == "before":
+            if any(cloud.point_count < 30 for cloud in maps.values()):
+                self._finish_motion(tr("移动定位需要两台设备都有足够的点云"))
+                return
+            motion.before = maps
+            motion.stage = "moving"
+            logger.info("pointcloud_motion_requested attempt=%s pair=%r distance_m=%.2f",
+                        motion.attempt, motion.pair, motion.distance)
+            motion.future = self._mgr.start_precision_move(
+                source, motion.distance, 0, speed_mps=PRECISION_MIN_SPEED_MPS)
+            self._status.setText(tr("{name} 正在移动…", name=self._robot_name(source)))
+            return
+        self._motion = None
+        self._stop_preview()
+        self._status.setText(tr("正在比较移动前后的点云…"))
+        self._submit_alignment(
+            "motion", (motion.pair, maps, motion.attempt), maps, localize_planar_candidates,
+            motion.before[source].snapshot(), motion.before[target].snapshot(),
+            maps[source].snapshot(), maps[target].snapshot(), self._pair_options)
+        self._get_calibration_archive().submit(
+            f"motion-{self._alignment_job[2]}",
+            {**{f"before-{rid}": cloud for rid, cloud in motion.before.items()},
+             **{f"after-{rid}": cloud for rid, cloud in maps.items()}},
+            dict(reference=target, source=source, estimate=motion.attempt,
+                 distance_m=motion.distance, candidates=self._pair_options))
+
+    def _request_motion_stop(self):
+        motion = self._motion
+        if motion is None or motion.stage == "stopping":
+            return
+        if motion.stage == "moving" and not motion.future.done():
+            motion.stage = "stopping"
+            motion.future = self._mgr.cancel_precision_move(motion.pair[1])
+            self._status.setText(tr("正在停止定位移动…"))
+            self._update_mark_views()
+            return
+        self._finish_motion(tr("移动定位已取消"))
+
+    def _finish_motion(self, message):
+        motion, self._motion = self._motion, None
+        self._stop_preview()
+        self._status.setText(message)
+        logger.info("pointcloud_motion_finished attempt=%s stage=%s status=%r",
+                    motion.attempt, motion.stage, message)
 
     def _on_landmark_clicked(self, x, y, z):
         robot_id = self._marking_robot_id()
@@ -811,13 +1017,17 @@ class MappingDialog(QDialog):
                 float(np.mean(target[:, 2] - source[:, 2])), yaw)
 
     def _compare_clouds(self):
-        if self._alignment_future is not None or self._active_robot_ids:
+        if self._alignment_future is not None or self._active_robot_ids or self._motion is not None:
             return
         pair = self._selected_pair()
         if pair is None:
             return
         source_marks = self._landmarks.get(pair[1], ())
         target_marks = self._landmarks.get(pair[0], ())
+        candidate = self._pair_candidate
+        if self._pair_from_motion and candidate is not None and candidate[:2] == pair:
+            self._start_pair_alignment(pair, candidate[2], seed_kind="motion")
+            return
         try:
             initial = self._initial_pose(source_marks, target_marks)
         except ValueError as exc:
@@ -833,6 +1043,8 @@ class MappingDialog(QDialog):
             self._start_pair_alignment(pair, initial, seed_kind="markers")
 
     def _guess_pair(self):
+        if self._motion is not None or self._alignment_future is not None or self._active_robot_ids:
+            return
         pair = self._selected_pair(live=bool(self._preview_ids))
         if pair is not None:
             self._stop_preview(freeze=True)
@@ -843,7 +1055,7 @@ class MappingDialog(QDialog):
                         self._cloud_summary(self._selected_robot_ids))
 
     def _start_pair_alignment(self, pair, initial=None, *, seed_kind=None):
-        if self._alignment_future is not None or self._active_robot_ids:
+        if self._alignment_future is not None or self._active_robot_ids or self._motion is not None:
             return
         sample_limit = 30000 if initial is None else None
         target, source = (self._capture_maps[rid].snapshot(max_points=sample_limit) for rid in pair)
@@ -863,12 +1075,13 @@ class MappingDialog(QDialog):
     def _submit_alignment(self, kind, context, clouds, worker, *args, seed=None, seed_kind=None):
         attempt = uuid4().hex[:8]
         started = monotonic()
-        scan = kind == "scan_merge"
-        counts = {rid: cloud.point_count if scan else len(cloud) for rid, cloud in clouds.items()}
+        maps = self._scan_maps if kind == "scan_merge" else clouds if kind == "motion" else None
+        counts = {rid: cloud.point_count if maps is not None else len(cloud)
+                  for rid, cloud in clouds.items()}
+        log_context = context[0] if kind == "motion" else context
         logger.info("pointcloud_alignment_started attempt=%s kind=%s context=%r devices=%r "
                     "input_points=%r seed_kind=%s seed=%r",
-                    attempt, kind, context,
-                    self._cloud_summary(clouds, maps=self._scan_maps if scan else None), counts,
+                    attempt, kind, log_context, self._cloud_summary(clouds, maps=maps), counts,
                     seed_kind, seed)
         worker_context = copy_context()
         worker_context.run(registration_attempt.set, attempt)
@@ -888,7 +1101,7 @@ class MappingDialog(QDialog):
     def _confirm_pair(self):
         candidate = self._pair_candidate
         if (not self._pair_refined or candidate is None or candidate[:2] != self._selected_pair()
-                or self._alignment_future is not None or self._active_robot_ids):
+                or self._alignment_future is not None or self._active_robot_ids or self._motion is not None):
             return
         target, source, pose = candidate
         edges = dict(self._pair_edges)
@@ -928,11 +1141,12 @@ class MappingDialog(QDialog):
         self._status.setText(tr("已放弃本组估算"))
         self._update_mark_views()
 
-    def _set_pair_options(self, pair=None, poses=(), attempt=None, *, refined=False):
+    def _set_pair_options(self, pair=None, poses=(), attempt=None, *, refined=False, from_motion=False):
         self._pair_options = poses
         self._pair_candidate = (*pair, poses[0]) if poses else None
         self._pair_attempt = attempt if poses else None
         self._pair_refined = refined
+        self._pair_from_motion = from_motion
         self._candidate_combo.blockSignals(True)
         self._candidate_combo.clear()
         if len(poses) > 1:
@@ -982,6 +1196,24 @@ class MappingDialog(QDialog):
                             "{name} 的估算位置 X {x:.2f} m，Y {y:.2f} m，Z {z:.2f} m，航向 {yaw:.1f}°",
                             name=self._robot_name(context[1]), x=pose[0], y=pose[1],
                             z=pose[2], yaw=math.degrees(pose[3])))
+            elif kind == "motion":
+                pair, maps, estimate_attempt = context
+                if not self._motion_pair_connected(pair):
+                    self._status.setText(tr("请在当前连接中重新定格两台设备的点云并估算位置"))
+                    logger.info("pointcloud_motion_discarded attempt=%s reason=connection_changed", attempt)
+                    self._update_mark_views()
+                    return True
+                logger.info("pointcloud_motion_resolved attempt=%s estimate=%s pair=%r pose=%r",
+                            attempt, estimate_attempt, pair, result)
+                self._get_calibration_archive().submit(
+                    f"motion-result-{attempt}", {},
+                    dict(pair=pair, estimate=estimate_attempt, pose=result))
+                if result is None:
+                    self._status.setText(tr("移动后仍无法区分候选，可手动选择或补充标记"))
+                else:
+                    self._capture_maps.update(maps)
+                    self._set_pair_options(pair, (result,), attempt, from_motion=True)
+                    self._status.setText(tr("已自动选定移动定位结果，请进行精配准"))
             else:
                 self._merged_map = result
                 self._merged_attempt = attempt
@@ -1072,7 +1304,7 @@ class MappingDialog(QDialog):
 
     def _apply_alignment(self):
         if (self._pair_candidate is not None or self._preview_ids
-                or self._alignment_future is not None or self._active_robot_ids):
+                or self._alignment_future is not None or self._active_robot_ids or self._motion is not None):
             return
         confirmed = self._pending_alignment()
         if confirmed is None:
@@ -1107,7 +1339,7 @@ class MappingDialog(QDialog):
                 and self._confirmed_alignment.poses.keys() == self._selected_robot_ids)
 
     def _start_capture(self):
-        if self._active_robot_ids or self._alignment_future is not None:
+        if self._active_robot_ids or self._alignment_future is not None or self._motion is not None:
             return
         if not self._can_start_capture():
             self._status.setText(tr("请先完成并确认联合配准"))
@@ -1209,10 +1441,11 @@ class MappingDialog(QDialog):
         self._operation_timer.start()
 
     def _poll_operation(self):
+        self._poll_motion_localization()
         if self._alignment_future is not None:
             self._poll_alignment()
         if not self._operations:
-            if self._alignment_future is None:
+            if self._alignment_future is None and self._motion is None:
                 self._operation_timer.stop()
             return
         completed = []
@@ -1443,6 +1676,7 @@ class MappingDialog(QDialog):
         )
 
     def done(self, result: int):
+        self._request_motion_stop()
         self._stop_preview()
         self._cancel_alignment("dialog_closed")
         if self._alignment_executor is not None:

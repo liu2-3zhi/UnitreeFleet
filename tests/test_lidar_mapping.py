@@ -100,6 +100,78 @@ class LidarMappingTests(unittest.TestCase):
 
         self.assertIsNone(refine_planar_alignment(source, target, (0, 0, 0, 0)))
 
+    @staticmethod
+    def _localization_fixture():
+        rng = np.random.default_rng(77)
+        floor = rng.uniform((-3, -3, -0.007), (3, 3, 0.007), (3000, 3))
+        corner = np.concatenate((
+            rng.uniform((0.8, 1.47, 0.12), (2.8, 1.48, 1.8), (600, 3)),
+            rng.uniform((2.8, 0.25, 0.12), (2.81, 1.47, 1.8), (450, 3)),
+        ))
+        common = np.concatenate((floor, corner, corner * (-1, -1, 1)))
+        hidden = rng.uniform((0.35, -1.05, 0.34), (1.24, -1.04, 1.78), (420, 3))
+        return common, hidden
+
+    def test_moved_view_resolves_rotation_using_new_structure(self):
+        from lidar_mapping import localize_planar_candidates
+
+        common, hidden = self._localization_fixture()
+        pose = (1.33, -0.64, 0.08, math.radians(17))
+        candidates = ((1.31, -0.66, 0.07, math.radians(198)),
+                      (1.36, -0.60, 0.08, math.radians(16)))
+        source_after = np.concatenate((common, hidden))
+        target = transform_points(source_after, pose)
+
+        estimate = localize_planar_candidates(common, target, source_after, target, candidates)
+
+        self.assertIsNotNone(estimate)
+        np.testing.assert_allclose(estimate, pose, atol=0.025)
+
+    def test_moved_view_preserves_tied_candidates(self):
+        from lidar_mapping import localize_planar_candidates
+
+        common, hidden = self._localization_fixture()
+        symmetric = np.concatenate((common, hidden, hidden * (-1, -1, 1)))
+        with self.assertLogs("unitree.mapping.solver", level="INFO") as logs:
+            estimate = localize_planar_candidates(
+                common, symmetric, symmetric, symmetric,
+                ((0, 0, 0, 0), (0, 0, 0, math.pi)),
+            )
+
+        self.assertIsNone(estimate)
+        self.assertIn("reason=ambiguous_new_structure", "\n".join(logs.output))
+
+    def test_moved_view_ignores_new_floor_and_unchanged_structure(self):
+        from lidar_mapping import localize_planar_candidates
+
+        common, _ = self._localization_fixture()
+        rng = np.random.default_rng(12)
+        new_floor = rng.uniform((4, -3, -0.007), (6, 3, 0.007), (1500, 3))
+        changed = np.concatenate((common, new_floor))
+        with self.assertLogs("unitree.mapping.solver", level="INFO") as logs:
+            estimate = localize_planar_candidates(
+                common, common, changed, common,
+                ((0, 0, 0, 0), (0, 0, 0, math.pi)),
+            )
+
+        self.assertIsNone(estimate)
+        self.assertIn("reason=no_new_structure", "\n".join(logs.output))
+
+    def test_moved_view_does_not_select_unshared_new_structure(self):
+        from lidar_mapping import localize_planar_candidates
+
+        common, hidden = self._localization_fixture()
+        source_after = np.concatenate((common, hidden))
+
+        with self.assertLogs("unitree.mapping.solver", level="INFO") as logs:
+            estimate = localize_planar_candidates(
+                common, common, source_after, common,
+                ((0, 0, 0, 0), (0, 0, 0, math.pi)),
+            )
+
+        self.assertIsNone(estimate)
+        self.assertIn("reason=weak_new_structure", "\n".join(logs.output))
+
     def test_estimate_logs_sparse_cloud_rejection_with_attempt(self):
         token = registration_attempt.set("test-pair")
         try:

@@ -365,6 +365,84 @@ class MappingDialogTests(unittest.TestCase):
         self.assertIn("无法可靠估算", dialog._status.text())
         self.assertEqual(dialog._comparison_canvas._origins, ())
 
+    def _prepare_motion_candidates(self):
+        dialog = self.dialog
+        for rid in ("a", "b"):
+            self._add_mock_robot(rid, rid)
+            self.manager.robots[rid].conn = object()
+            dialog._target_rows[rid][0].setChecked(True)
+            dialog._capture_maps[rid] = PointCloudMap(points=[(0, 0, 0)])
+            dialog._capture_maps[rid].coordinate_frame = "odom"
+            dialog._calibration_connections[rid] = self.manager.robots[rid].conn
+            self.addCleanup(setattr, self.manager.robots[rid], "conn", None)
+        poses = ((0.0, 0.0, 0.0, 0.0), (2.0, 1.0, 0.0, 0.1))
+        dialog._set_pair_options(("a", "b"), poses, "initial")
+        dialog._update_mark_views()
+        return poses
+
+    def _feed_motion_frames(self, point):
+        cloud = np.repeat(np.array([point]), 40, axis=0)
+        cloud[:, 1] += np.arange(40) * 0.1
+        for _ in range(4):
+            for rid in ("a", "b"):
+                self.dialog._on_preview_cloud(rid, cloud, "odom")
+
+    def test_move_localization_reads_both_samples_and_selects_a_pose_automatically(self):
+        poses = self._prepare_motion_candidates()
+        dialog = self.dialog
+        moved = Future()
+        self.assertFalse(dialog._localize_btn.isEnabled())
+        with patch.object(self.manager, "set_mapping_preview") as preview, \
+                patch.object(self.manager, "start_precision_move", return_value=moved) as move, \
+                patch("mapping_dialog.localize_planar_candidates", return_value=poses[1]) as solve:
+            dialog._localize_btn.click()
+            move.assert_not_called()
+            preview.assert_not_called()
+            dialog._allow_motion.click()
+            dialog._motion_distance.setValue(40)
+            dialog._motion_direction.setCurrentIndex(1)
+            dialog._localize_btn.click()
+            preview.assert_called_once_with({"a", "b"})
+            move.assert_not_called()
+            self._feed_motion_frames((1.0, 0.0, 0.0))
+            dialog._poll_operation()
+            self.assertEqual(move.call_args.args, ("b", -0.4, 0))
+            self._feed_motion_frames((9.0, 0.0, 0.0))
+            moved.set_result(None)
+            dialog._poll_operation()
+            dialog._motion.collect_after = 0
+            self._feed_motion_frames((2.0, 0.0, 0.0))
+            dialog._poll_operation()
+            if dialog._alignment_future is not None:
+                dialog._alignment_future.result(timeout=3)
+                dialog._poll_operation()
+            preview.assert_called_with([])
+        self.assertEqual(dialog._pair_options, (poses[1],))
+        self.assertFalse(dialog._confirm_pair_btn.isEnabled())
+        self.assertTrue(dialog._compare_btn.isEnabled())
+        self.assertEqual(solve.call_args.args[-1], poses)
+        np.testing.assert_array_equal(solve.call_args.args[0][:, 0], np.full(40, 1))
+        np.testing.assert_array_equal(solve.call_args.args[2][:, 0], np.full(40, 2))
+
+    def test_cancel_motion_localization_stops_the_current_device(self):
+        poses = self._prepare_motion_candidates()
+        dialog = self.dialog
+        dialog._allow_motion.click()
+        with patch.object(self.manager, "set_mapping_preview") as preview, \
+                patch.object(self.manager, "start_precision_move", return_value=Future()), \
+                patch.object(self.manager, "cancel_precision_move", return_value=Future()) as cancel:
+            dialog._localize_btn.click()
+            self._feed_motion_frames((1.0, 0.0, 0.0))
+            dialog._poll_operation()
+            dialog._cancel_localize_btn.click()
+            cancel.assert_called_once_with("b")
+            cancel.return_value.set_result(None)
+            dialog._poll_operation()
+            preview.assert_called_with([])
+        self.assertIsNone(dialog._motion)
+        self.assertEqual(dialog._pair_options, poses)
+        self.assertTrue(dialog._localize_btn.isEnabled())
+
     def test_switching_alignment_alternatives_moves_the_estimated_origin(self):
         for robot_id in ("a", "b"):
             self._add_mock_robot(robot_id, robot_id)
