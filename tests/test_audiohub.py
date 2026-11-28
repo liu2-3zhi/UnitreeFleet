@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -259,6 +259,27 @@ class AudioHubTests(unittest.TestCase):
             {"audio_uuid": "intro-1", "audio_name": "Intro", "audio_mode": "sync", "audio_limit_ms": 1000},
         ])
 
+    def test_editor_can_save_optional_computer_audio_path(self):
+        editor = ChoreoEditorDialog(self.manager, ordered_robots=[self.robot])
+        self.addCleanup(lambda: (setattr(editor, "_is_dirty", False), editor.close()))
+        self.pub_sub.publish_request_new.return_value = robot_reply({
+            "audio_list": [{"CUSTOM_NAME": "Intro", "UNIQUE_ID": "intro-1"}]
+        })
+        with patch.object(self.manager, "_submit", side_effect=asyncio.run):
+            editor._action_tabs.setCurrentWidget(editor._audio_tab)
+        with TemporaryDirectory() as temp_dir:
+            local_path = Path(temp_dir) / "computer.wav"
+            local_path.write_bytes(b"RIFF")
+            editor._local_audio_check.setChecked(True)
+            editor._local_audio_path.setText(str(local_path))
+            editor._audio_add_btn.click()
+            step = editor._script.tracks[0].steps[0]
+            self.assertEqual(step.parameters["local_audio_path"], str(local_path.resolve()))
+
+            editor._local_audio_check.setChecked(False)
+            editor._audio_add_btn.click()
+            self.assertNotIn("local_audio_path", editor._script.tracks[0].steps[1].parameters)
+
     def test_async_audio_delay_runs_from_turn_start_and_stop_clears_pending_audio(self):
         self.pub_sub.publish_request_new.return_value = robot_reply({
             "audio_list": [{"CUSTOM_NAME": "Intro", "UNIQUE_ID": "intro-1"}]
@@ -370,6 +391,37 @@ class AudioHubTests(unittest.TestCase):
         self.assertEqual(json.loads(calls[1].args[1]["parameter"]), {"unique_id": "this-go2"})
         sport.assert_not_called()
         stop_motion.assert_not_called()
+
+    def test_local_audio_path_is_saved_and_played_with_robot_audio(self):
+        with TemporaryDirectory() as temp_dir:
+            local_path = Path(temp_dir) / "computer.wav"
+            local_path.write_bytes(b"RIFF")
+            script = ChoreoScript("With computer audio")
+            step = ChoreoStep("audio", 0, "Intro", 0, {
+                "audio_uuid": "clip-1", "audio_name": "Intro", "audio_mode": "async",
+                "local_audio_path": str(local_path),
+            })
+            script.tracks.append(ChoreoTrack("#1 Go2", ROBOT_TYPE_GO2, [step]))
+            player = ChoreoPlayerDialog(script, self.manager, [self.robot])
+            self.addCleanup(player.close)
+            player._audio_catalogs[self.robot.id] = [{"uuid": "clip-1", "name": "Intro"}]
+
+            local_player = MagicMock()
+            local_player.errorOccurred = MagicMock()
+            local_player.mediaStatusChanged = MagicMock()
+            local_output = MagicMock()
+            with patch.object(choreography, "QMediaPlayer", return_value=local_player), \
+                    patch.object(choreography, "QAudioOutput", return_value=local_output), \
+                    patch.object(self.manager, "play_audio") as play_audio:
+                player._track_playback = [choreography._TrackPlayback()]
+                player._play_audio_step(0, self.robot, step)
+                play_audio.assert_called_once_with([self.robot.id], "clip-1", "Intro")
+                local_player.setSource.assert_called_once()
+                local_player.play.assert_called_once_with()
+                self.assertIn(0, player._local_audio_players)
+                player._on_stop()
+                local_player.stop.assert_called_once_with()
+                self.assertNotIn(0, player._local_audio_players)
 
     def make_audio_channel(self):
         commands = []

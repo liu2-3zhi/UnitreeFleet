@@ -29,6 +29,7 @@ hidden_imports = [
     'backend',
     'main_window',
     'choreography',
+    'PyQt6.QtMultimedia',
     'lidar_mapping',
     'mapping_dialog',
     'mapping_viewer',

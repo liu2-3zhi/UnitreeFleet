@@ -46,12 +46,13 @@ def _choreo_root() -> str:
 CHOREO_AUTO_DIR = os.path.join(_choreo_root(), "choreo_auto")
 os.makedirs(CHOREO_AUTO_DIR, exist_ok=True)
 
-from PyQt6.QtCore import Qt, QTimer, QRect, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, QRect, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen, QFont
+from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QDialog, QFileDialog, QGroupBox,
     QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMessageBox, QProgressBar,
+    QListWidget, QListWidgetItem, QMessageBox, QProgressBar, QCheckBox,
     QPushButton, QScrollArea, QSizePolicy, QSlider, QDoubleSpinBox, QSpinBox, QStyle,
     QSplitter, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
     QComboBox,
@@ -1066,6 +1067,28 @@ class ChoreoEditorDialog(QDialog):
         options.setColumnStretch(2, 1)
         layout.addLayout(options)
 
+        local_audio = QGroupBox(tr("电脑同步播放"))
+        local_layout = QVBoxLayout(local_audio)
+        local_layout.setContentsMargins(6, 8, 6, 6)
+        self._local_audio_check = QCheckBox(tr("启用电脑本地播放"))
+        self._local_audio_check.setToolTip(tr(
+            "编排触发机器人音频时，同时播放电脑上的本地文件。"))
+        self._local_audio_check.toggled.connect(self._update_local_audio_widgets)
+        local_layout.addWidget(self._local_audio_check)
+        path_row = QHBoxLayout()
+        self._local_audio_path = QLineEdit()
+        self._local_audio_path.setPlaceholderText(tr("选择电脑本地音频文件"))
+        self._local_audio_path.setClearButtonEnabled(True)
+        browse = QPushButton(tr("浏览"))
+        browse.setStyleSheet(_BTN)
+        browse.setToolTip(tr("选择电脑本地音频文件"))
+        browse.clicked.connect(self._browse_local_audio)
+        path_row.addWidget(self._local_audio_path, 1)
+        path_row.addWidget(browse)
+        local_layout.addLayout(path_row)
+        layout.addWidget(local_audio)
+        self._update_local_audio_widgets()
+
         self._audio_add_btn = QPushButton(tr("添加音频播放"))
         self._audio_add_btn.setStyleSheet(_PRIMARY + "QPushButton { font-size: 12px; }")
         self._audio_add_btn.setEnabled(False)
@@ -1119,16 +1142,40 @@ class ChoreoEditorDialog(QDialog):
     def _update_audio_add_button(self):
         self._audio_add_btn.setEnabled(self._audio_picker.currentData() is not None)
 
+    def _update_local_audio_widgets(self):
+        enabled = self._local_audio_check.isChecked()
+        self._local_audio_path.setEnabled(enabled)
+
+    def _browse_local_audio(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("选择电脑本地音频文件"), "",
+            tr("本地音频 (*.mp3 *.wav *.m4a *.flac *.ogg *.aac);;所有文件 (*)"))
+        if path:
+            self._local_audio_path.setText(os.path.abspath(path))
+
+    def _read_local_audio_path(self) -> Optional[str]:
+        if not self._local_audio_check.isChecked():
+            return ""
+        path = os.path.abspath(os.path.expanduser(self._local_audio_path.text().strip()))
+        if not path or not Path(path).is_file():
+            QMessageBox.warning(self, tr("音频文件无效"), tr(
+                "请先选择存在的电脑本地音频文件。"))
+            return None
+        return path
+
     def _add_audio_step(self):
         audio = self._audio_picker.currentData()
         if audio is None:
             return
+        local_path = self._read_local_audio_path()
+        if local_path is None:
+            return
         name = audio["name"]
         step = ChoreoStep("audio", 0, name, 0, {"audio_uuid": audio["uuid"], "audio_name": name})
-        self._set_audio_step_options(step)
+        self._set_audio_step_options(step, local_path)
         self._add_step(step)
 
-    def _set_audio_step_options(self, step: ChoreoStep):
+    def _set_audio_step_options(self, step: ChoreoStep, local_path: Optional[str] = None):
         step.duration_ms = 0
         step.parameters = dict(step.parameters or {})
         step.parameters["audio_mode"] = "sync" if self._audio_sync_btn.isChecked() else "async"
@@ -1138,12 +1185,21 @@ class ChoreoEditorDialog(QDialog):
             step.parameters["audio_delay_ms"] = round(self._audio_delay_spin.value() * 1000)
         if self._audio_limit_spin.value() > 0:
             step.parameters["audio_limit_ms"] = round(self._audio_limit_spin.value() * 1000)
+        step.parameters.pop("local_audio_path", None)
+        if local_path is None:
+            local_path = self._read_local_audio_path()
+        if local_path:
+            step.parameters["local_audio_path"] = local_path
+        return True
 
     def _update_audio_step(self):
         step = self._selected_step()
         if step is None or step.action_type != "audio":
             return
-        self._set_audio_step_options(step)
+        local_path = self._read_local_audio_path()
+        if local_path is None:
+            return
+        self._set_audio_step_options(step, local_path)
         self._is_dirty = True
         self._refresh_step_list()
         self._timeline.refresh()
@@ -1624,6 +1680,10 @@ class ChoreoEditorDialog(QDialog):
             if step.audio_limit_ms:
                 limit = tr("最多 {s} 秒", s=f"{step.audio_limit_ms / 1000:.1f}")
                 detail = f"{detail} · {limit}" if detail else limit
+            if step.action_type == "audio" and isinstance(step.parameters, dict):
+                if step.parameters.get("local_audio_path"):
+                    local = tr("电脑同步")
+                    detail = f"{detail} · {local}" if detail else local
             suffix = f"  ({detail})" if detail else ""
             self._step_list.addItem(f"{i + 1}. [{action}] {step.label}{suffix}")
         if 0 <= prev < self._step_list.count():
@@ -1652,6 +1712,13 @@ class ChoreoEditorDialog(QDialog):
             mode_btn.setChecked(True)
             self._audio_delay_spin.setValue(step.audio_delay_ms / 1000.0)
             self._audio_limit_spin.setValue(step.audio_limit_ms / 1000.0)
+            params = step.parameters if isinstance(step.parameters, dict) else {}
+            local_path = params.get("local_audio_path", "")
+            self._local_audio_path.setText(local_path if isinstance(local_path, str) else "")
+            self._local_audio_check.setChecked(bool(local_path))
+        else:
+            self._local_audio_check.setChecked(False)
+            self._local_audio_path.clear()
         if step is not None and step.action_type == "precision":
             params = step.parameters if isinstance(step.parameters, dict) else {}
             distance = params.get("distance_m", 0)
@@ -1960,6 +2027,11 @@ class ChoreoPlayerDialog(QDialog):
         self._audio_requests: Dict[str, int] = {}
         self._audio_catalogs: Dict[str, list] = {}
         self._audio_started: Dict[str, str] = {}
+        # 电脑端音频播放器按轨道保存，避免同一轨道的新步骤覆盖旧播放器的状态。
+        self._local_audio_players: Dict[int, QMediaPlayer] = {}
+        self._local_audio_outputs: Dict[int, QAudioOutput] = {}
+        self._local_audio_timers: Dict[int, QTimer] = {}
+        self._local_audio_started: Dict[int, str] = {}
 
         self._timer = QTimer(self)
         self._timer.setInterval(20)   # 20ms tick，提高播放时间精度
@@ -2161,15 +2233,18 @@ class ChoreoPlayerDialog(QDialog):
         self._timer.start()
 
     def _on_stop(self):
-        if not self._playing and not self._audio_requests:
+        if (not self._playing and not self._audio_requests
+                and not self._local_audio_players and not self._audio_started):
             return
         self._audio_requests.clear()
         if self._playing:
             self._playing = False
             self._timer.stop()
             self._stop_all_moves()
-            self._pause_choreo_audio()
             self._stop_sport_commands()
+            self._pause_choreo_audio()
+        else:
+            self._pause_choreo_audio()
 
         self._play_btn.setEnabled(self._compat_ok)
         self._stop_btn.setEnabled(False)
@@ -2184,7 +2259,8 @@ class ChoreoPlayerDialog(QDialog):
     def _motion_robot_ids(self) -> List[str]:
         return [robot_id for track, robot_id in zip(self._script.tracks, self._role_robot_ids)
                 if robot_id is not None and any(
-                    step.action_type in ("move", "sport", "arm", "g1_mode") for step in track.steps)]
+                    step.action_type in ("move", "precision", "sport", "arm", "g1_mode")
+                    for step in track.steps)]
 
     def _stop_sport_commands(self) -> bool:
         """编排结束/停止时的收尾指令：StopMove + 切 normal + RecoveryStand，
@@ -2207,10 +2283,12 @@ class ChoreoPlayerDialog(QDialog):
         Go2 不是一个量级，弹二次确认，用户确认后才对 G1 发（不能像以前那样一个
         emergency_stop_all 把两种机器人混在一起无脑发出去）。
         """
-        if self._playing or self._audio_requests:
+        if (self._playing or self._audio_requests or self._local_audio_players
+                or self._audio_started):
             self._audio_requests.clear()
-            self._playing = False
-            self._timer.stop()
+            if self._playing:
+                self._playing = False
+                self._timer.stop()
             self._stop_all_moves()
             self._pause_choreo_audio()
             self._play_btn.setEnabled(self._compat_ok)
@@ -2323,6 +2401,7 @@ class ChoreoPlayerDialog(QDialog):
             state.audio_wait = None
             state.next_ms = elapsed_ms
             self._audio_started.pop(self._role_robot_ids[ti], None)
+            self._stop_local_audio(ti)
             try:
                 future.result()
             except Exception as e:
@@ -2467,6 +2546,71 @@ class ChoreoPlayerDialog(QDialog):
         else:
             self._mgr.play_audio([robot.id], audio["uuid"], audio["name"])
         self._audio_started[robot.id] = step.audio_mode
+        params = step.parameters if isinstance(step.parameters, dict) else {}
+        local_path = params.get("local_audio_path")
+        if isinstance(local_path, str) and local_path.strip():
+            self._play_local_audio(track_idx, local_path, step.audio_limit_ms, step.audio_mode)
+
+    def _play_local_audio(self, track_idx: int, path: str,
+                          limit_ms: int, mode: str) -> bool:
+        path = os.path.abspath(os.path.expanduser(path.strip()))
+        if not Path(path).is_file():
+            self._log(tr("电脑本地音频不存在：{path}", path=path), "#f9e2af")
+            return False
+
+        self._stop_local_audio(track_idx)
+        player = QMediaPlayer(self)
+        output = QAudioOutput(self)
+        player.setAudioOutput(output)
+        player.errorOccurred.connect(
+            lambda _error, error_string, ti=track_idx, p=player:
+            self._on_local_audio_error(ti, p, error_string))
+        player.mediaStatusChanged.connect(
+            lambda status, ti=track_idx, p=player:
+            self._on_local_audio_status(ti, p, status))
+        self._local_audio_players[track_idx] = player
+        self._local_audio_outputs[track_idx] = output
+        self._local_audio_started[track_idx] = mode
+        player.setSource(QUrl.fromLocalFile(path))
+        if self._local_audio_players.get(track_idx) is not player:
+            return False
+        if limit_ms > 0:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda ti=track_idx, p=player: self._stop_local_audio(ti, p))
+            self._local_audio_timers[track_idx] = timer
+            timer.start(limit_ms)
+        player.play()
+        return True
+
+    def _on_local_audio_error(self, track_idx: int, player: QMediaPlayer,
+                              error_string: str):
+        if self._local_audio_players.get(track_idx) is not player:
+            return
+        self._log(tr("电脑本地音频播放失败：{err}", err=error_string or tr("未知错误")),
+                  "#f9e2af")
+        self._stop_local_audio(track_idx, player)
+
+    def _on_local_audio_status(self, track_idx: int, player: QMediaPlayer, status):
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self._stop_local_audio(track_idx, player)
+
+    def _stop_local_audio(self, track_idx: int, player: Optional[QMediaPlayer] = None):
+        current = self._local_audio_players.get(track_idx)
+        if current is None or (player is not None and current is not player):
+            return
+        timer = self._local_audio_timers.pop(track_idx, None)
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+        self._local_audio_players.pop(track_idx, None)
+        output = self._local_audio_outputs.pop(track_idx, None)
+        self._local_audio_started.pop(track_idx, None)
+        current.stop()
+        current.setSource(QUrl())
+        current.deleteLater()
+        if output is not None:
+            output.deleteLater()
 
     def _pause_choreo_audio(self, *, completed: bool = False):
         self._delayed_audio.clear()
@@ -2477,7 +2621,16 @@ class ChoreoPlayerDialog(QDialog):
         robot_ids = sorted(rid for rid, mode in self._audio_started.items() if not completed or mode != "async")
         if robot_ids:
             self._mgr.pause_audio(robot_ids)
-        self._audio_started.clear()
+        if completed:
+            self._audio_started = {
+                rid: mode for rid, mode in self._audio_started.items()
+                if mode == "async"
+            }
+        else:
+            self._audio_started.clear()
+        for track_idx, mode in list(self._local_audio_started.items()):
+            if not completed or mode != "async":
+                self._stop_local_audio(track_idx)
 
     def _schedule_sport_cmd(self, robot_id: str, step: ChoreoStep, delay_ms: int):
         """发送 sport 指令，可选延迟。使用 fire-and-forget 不等待回复。

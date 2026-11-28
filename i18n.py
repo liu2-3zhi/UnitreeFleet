@@ -546,6 +546,21 @@ _EN: dict[str, str] = {
         "After a turn step, the delay starts when the turn command is sent. Otherwise it starts at this step.",
     "同步播放会等当前音频结束，再执行本轨道的下一步。":
         "Sync playback waits for this audio to finish before advancing this track.",
+    "电脑同步播放": "Computer playback",
+    "电脑同步": "Computer sync",
+    "启用电脑本地播放": "Play a local file on the computer",
+    "编排触发机器人音频时，同时播放电脑上的本地文件。":
+        "Play a local file on the computer when the choreography triggers robot audio.",
+    "选择电脑本地音频文件": "Choose a local audio file",
+    "浏览": "Browse",
+    "本地音频 (*.mp3 *.wav *.m4a *.flac *.ogg *.aac);;所有文件 (*)":
+        "Local audio (*.mp3 *.wav *.m4a *.flac *.ogg *.aac);;All files (*)",
+    "音频文件无效": "Invalid audio file",
+    "请先选择存在的电脑本地音频文件。":
+        "Choose an existing local audio file first.",
+    "电脑本地音频不存在：{path}": "Local audio file does not exist: {path}",
+    "电脑本地音频播放失败：{err}": "Local audio playback failed: {err}",
+    "未知错误": "Unknown error",
     "更新所选音频步骤": "Update Step",
     "等待音频播放结束 · {s}": "Waiting for audio · {s}",
     "等待精细移动到位 · {s}": "Waiting for precision movement · {s}",
