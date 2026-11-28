@@ -229,6 +229,86 @@ class AddByIPDialog(QDialog):
         self.accept()
 
 
+class EditRobotDialog(QDialog):
+    """Edit the operator-facing name and network address of one robot."""
+
+    def __init__(self, robot, parent=None, config: Optional[ConfigManager] = None):
+        super().__init__(parent)
+        self.setWindowTitle(tr("编辑机器人"))
+        self.setStyleSheet(_DIALOG_STYLE)
+        self.setMinimumWidth(420)
+        self.robot = robot
+        self._config = config
+        self.result: Optional[dict] = None
+
+        root = QVBoxLayout(self)
+        form = QFormLayout()
+        self._name_edit = QLineEdit(robot.name or "")
+        self._name_edit.setPlaceholderText(tr("机器人名称"))
+        self._ip_edit = QLineEdit(robot.ip or "")
+        self._ip_edit.setPlaceholderText(tr("192.168.88.10"))
+        self._sn_edit = QLineEdit(robot.sn or "")
+        self._token_edit = QLineEdit(robot.token or "")
+        self._token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        aes_row = QHBoxLayout()
+        self._aes_edit = QLineEdit(robot.aes_128_key or "")
+        self._aes_edit.setPlaceholderText(tr("32 位十六进制密钥"))
+        aes_row.addWidget(self._aes_edit, 1)
+        fetch = QPushButton(tr("☁ 获取"))
+        fetch.clicked.connect(self._on_fetch_aes)
+        aes_row.addWidget(fetch)
+        form.addRow(tr("名称："), self._name_edit)
+        form.addRow(tr("IP 地址："), self._ip_edit)
+        form.addRow(tr("SN："), self._sn_edit)
+        form.addRow(tr("Token："), self._token_edit)
+        form.addRow(tr("AES 密钥："), aes_row)
+        root.addLayout(form)
+
+        hint = QLabel(tr("名称立即更新。IP 变更会重新建立连接。"))
+        hint.setStyleSheet("color:#a6adc8; font-size:11px;")
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = _make_button(tr("取消"))
+        save = _make_button(tr("保存"), primary=True)
+        cancel.clicked.connect(self.reject)
+        save.clicked.connect(self._on_save)
+        buttons.addWidget(cancel)
+        buttons.addWidget(save)
+        root.addLayout(buttons)
+
+    def _on_save(self):
+        name = self._name_edit.text().strip()
+        ip = self._ip_edit.text().strip()
+        if not name:
+            QMessageBox.warning(self, tr("缺少名称"), tr("请输入机器人名称。"))
+            return
+        sn = self._sn_edit.text().strip()
+        if not ip and not sn:
+            QMessageBox.warning(self, tr("缺少地址"), tr("请输入 IP 地址。"))
+            return
+        self.result = {
+            "name": name,
+            "ip": ip or None,
+            "sn": sn or None,
+            "token": self._token_edit.text().strip(),
+            "aes_128_key": self._aes_edit.text().strip(),
+        }
+        self.accept()
+
+    def _on_fetch_aes(self):
+        sn = self._sn_edit.text().strip()
+        robot_type = self.robot.robot_type
+        dlg = UnitreeCloudLoginDialog(sn=sn, robot_type=robot_type,
+                                      config=self._config, parent=self)
+        if dlg.exec() and dlg.fetched_key:
+            self._aes_edit.setText(dlg.fetched_key)
+            if dlg.fetched_sn:
+                self._sn_edit.setText(dlg.fetched_sn)
+
+
 # ──────────────────────────────────────────────────────────
 # AutoAddDialog — 填写多个 SN，自动扫描并添加
 # ──────────────────────────────────────────────────────────

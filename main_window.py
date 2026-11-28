@@ -18,7 +18,9 @@ import time
 from concurrent.futures import CancelledError, Future
 from typing import Dict, List, Optional
 
-from PyQt6.QtCore import Qt, QSize, QTimer, pyqtSignal, QPoint
+from PyQt6.QtCore import (Qt, QSize, QTimer, pyqtSignal, QPoint, QModelIndex,
+                          QSignalBlocker,
+                          QItemSelection, QItemSelectionModel)
 from PyQt6.QtGui import QColor, QPainter, QPixmap, QTextCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QDialog,
@@ -42,7 +44,7 @@ from backend import (
 from joystick import MovementButtonPanel, KeyboardMoveFilter
 from i18n import tr, get_language, set_language
 from precision_controls import PrecisionMoveInputs
-from dialogs import AddByIPDialog, AutoAddDialog, ConfirmDeleteDialog
+from dialogs import AddByIPDialog, AutoAddDialog, ConfirmDeleteDialog, EditRobotDialog
 from mapping_dialog import MappingDialog
 from choreography import (ChoreoEditorDialog, ChoreoLibraryDialog,
                           ChoreoScript, RecordingSession, CHOREO_AUTO_DIR,
@@ -188,6 +190,8 @@ def _make_status_dot(status: str, size: int = 10) -> QPixmap:
 # ──────────────────────────────────────────────────────────
 class RobotListItemWidget(QWidget):
     reconnectRequested = pyqtSignal(str)   # robot_id
+    rowClicked = pyqtSignal(str, object)
+    selectionToggled = pyqtSignal(str, bool)
 
     def __init__(self, robot: RobotInfo, parent=None):
         super().__init__(parent)
@@ -199,6 +203,13 @@ class RobotListItemWidget(QWidget):
         row.setContentsMargins(8, 4, 4, 4)
         row.setSpacing(6)
 
+        self._select_cb = QCheckBox()
+        self._select_cb.setFixedWidth(18)
+        self._select_cb.setToolTip(tr("加入多选操作"))
+        self._select_cb.toggled.connect(
+            lambda checked: self.selectionToggled.emit(self._robot_id, checked))
+        row.addWidget(self._select_cb)
+
         icon_lbl = QLabel("🐕" if robot.is_go2 else "🤖")
         icon_lbl.setFixedWidth(22)
         row.addWidget(icon_lbl)
@@ -209,10 +220,11 @@ class RobotListItemWidget(QWidget):
         row.addWidget(self._name_lbl)
 
         addr = robot.ip or robot.sn or ""
-        addr_lbl = QLabel(addr[:16] + ("…" if len(addr) > 16 else ""))
-        addr_lbl.setStyleSheet("color:#585b70; font-size:10px;")
-        addr_lbl.setFixedWidth(100)
-        row.addWidget(addr_lbl)
+        self._addr_lbl = QLabel()
+        self._addr_lbl.setStyleSheet("color:#585b70; font-size:10px;")
+        self._addr_lbl.setFixedWidth(100)
+        row.addWidget(self._addr_lbl)
+        self.update_robot(robot)
 
         self._bat_lbl = QLabel("")
         self._bat_lbl.setStyleSheet("color:#a6adc8; font-size:11px;")
@@ -266,6 +278,21 @@ class RobotListItemWidget(QWidget):
         color = "#a6e3a1" if pct > 20 else "#f9e2af" if pct > 10 else "#f38ba8"
         self._bat_lbl.setText(f"{pct}%")
         self._bat_lbl.setStyleSheet(f"color:{color}; font-size:11px;")
+
+    def update_robot(self, robot: RobotInfo):
+        self._name_lbl.setText(robot.name)
+        address = robot.ip or robot.sn or ""
+        self._addr_lbl.setText(address[:16] + ("…" if len(address) > 16 else ""))
+        self._addr_lbl.setToolTip(address)
+
+    def set_selected(self, selected: bool):
+        with QSignalBlocker(self._select_cb):
+            self._select_cb.setChecked(selected)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.rowClicked.emit(self._robot_id, event.modifiers())
+        super().mousePressEvent(event)
 
     @property
     def robot_id(self) -> str:
@@ -570,101 +597,29 @@ class ConfigPickerDialog(QDialog):
 
 
 # ──────────────────────────────────────────────────────────
-# _ToggleListWidget — 单击即 toggle，无需 Ctrl
+# _ToggleListWidget — 普通点击单选，Shift 扩展选择
 # ──────────────────────────────────────────────────────────
 class _ToggleListWidget(QListWidget):
-    """
-    点击行为：
-      • 轻按未选中的行 → 加入选中集合（不清除其他已选行）
-      • 轻按已选中的行 → 从选中集合移除
-      • **长按 ≥ 400ms** → 进入拖拽模式，可上下拖动换位（InternalMove）
-
-    设计要点：
-      - selectionMode = MultiSelection，super 在 press 时会 toggle 一次。
-      - 我们在 press 记录 "toggle 前" 的选中状态并调用 super（让 Qt 记下
-        pressedIndex，长按拖拽才能正确启动）。
-      - 长按计时器到点后还原 super 做的那次 toggle（长按是为了拖拽，不是选中），
-        再打开 dragEnabled，Qt 会在接下来的移动中触发拖拽。
-      - 位置直接映射到编排轨道（#N），所以拖拽换位 = 编排位置换位。
-    """
+    """List with ordinary single-selection and explicit Shift multi-selection."""
     orderChanged = pyqtSignal()   # 拖拽完成后发出
-    LONG_PRESS_MS = 400
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ContiguousSelection)
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
-        self.setDragEnabled(False)   # 默认关闭；长按后再打开
-
-        self._press_timer = QTimer(self)
-        self._press_timer.setSingleShot(True)
-        self._press_timer.setInterval(self.LONG_PRESS_MS)
-        self._press_timer.timeout.connect(self._on_long_press_fired)
-
-        self._press_item: Optional[QListWidgetItem] = None
-        self._press_pos: Optional[QPoint] = None
-        self._press_prev_selected: bool = False
-        self._drag_armed = False
-
-    def _on_long_press_fired(self):
-        """长按到点：撤销 press 时 super 做的 toggle，进入拖拽模式。"""
-        if (QApplication.mouseButtons() & Qt.MouseButton.LeftButton) == 0:
-            return
-        if self._press_item is None:
-            return
-        # 撤销 super 在 press 时做的 toggle —— 长按是为了拖拽
-        self._press_item.setSelected(self._press_prev_selected)
-        self._drag_armed = True
         self.setDragEnabled(True)
-        self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
-    def mousePressEvent(self, event):
-        if event.button() != Qt.MouseButton.LeftButton:
-            super().mousePressEvent(event)
-            return
-
-        item = self.itemAt(event.position().toPoint())
-        self._press_item = item
-        self._press_pos = event.position().toPoint()
-        self._press_prev_selected = bool(item and item.isSelected())
-        self._drag_armed = False
-        self.setDragEnabled(False)
-
-        # 让 super 处理（MultiSelection 下会自动 toggle；同时记下 pressedIndex，
-        # 拖拽起点依赖这个）
-        super().mousePressEvent(event)
-
-        if item is not None:
-            self._press_timer.start()
-
-    def mouseMoveEvent(self, event):
-        if self._drag_armed:
-            super().mouseMoveEvent(event)
-            return
-        # 未进入拖拽：鼠标走出 startDragDistance 就取消长按（避免滚动时误触发）
-        if self._press_pos is not None:
-            delta = (event.position().toPoint() - self._press_pos).manhattanLength()
-            if delta > QApplication.startDragDistance():
-                self._press_timer.stop()
-        # 不调用 super，避免在轻按期间 Qt 做区间选择之类的副作用
-
-    def mouseReleaseEvent(self, event):
-        was_armed = self._drag_armed
-        self._press_timer.stop()
-        self._drag_armed = False
-        self.setDragEnabled(False)
-        self.unsetCursor()
-
-        # super 统一处理（无论拖拽或轻按）；MultiSelection 模式下，轻按的
-        # toggle 已经在 press 时完成，这里只负责清 Qt 的内部 pressed 状态。
-        super().mouseReleaseEvent(event)
-
-        self._press_item = None
-        self._press_pos = None
+    def selectionCommand(self, index, event=None):
+        flags = super().selectionCommand(index, event)
+        if event is not None and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            if not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                flags &= ~QItemSelectionModel.SelectionFlag.Toggle
+                flags |= QItemSelectionModel.SelectionFlag.ClearAndSelect
+        return flags
 
     def dropEvent(self, event):
         super().dropEvent(event)
-        # Qt 的 InternalMove 会把 setItemWidget 清掉，通知外部重绑
         self.orderChanged.emit()
 
 
@@ -765,7 +720,21 @@ class RobotListPanel(QWidget):
         btn_grid.addWidget(self._sel_all_btn,  1, 1)
         btn_grid.addWidget(self._del_btn,      1, 2)
 
-        # ── 第 3 行：编排 / 编排库 / 录制 ──
+        # ── 第 3 行：编辑 / 上移 / 下移 ──
+        self._edit_btn = QPushButton(tr("✎ 编辑"))
+        self._up_btn = QPushButton(tr("↑ 上移"))
+        self._down_btn = QPushButton(tr("↓ 下移"))
+        for b in (self._edit_btn, self._up_btn, self._down_btn):
+            b.setStyleSheet(_LIST_BTN)
+            b.setFixedHeight(_BTN_H)
+        self._edit_btn.setEnabled(False)
+        self._up_btn.setEnabled(False)
+        self._down_btn.setEnabled(False)
+        btn_grid.addWidget(self._edit_btn, 2, 0)
+        btn_grid.addWidget(self._up_btn, 2, 1)
+        btn_grid.addWidget(self._down_btn, 2, 2)
+
+        # ── 第 4 行：编排 / 编排库 / 录制 ──
         _CHOREO_STYLE = """
             QPushButton {
                 background: #2d1e4a; color: #cba6f7;
@@ -812,9 +781,9 @@ class RobotListPanel(QWidget):
 
         for b in (self._choreo_btn, self._lib_btn, self._rec_btn):
             b.setFixedHeight(_BTN_H)
-        btn_grid.addWidget(self._choreo_btn, 2, 0)
-        btn_grid.addWidget(self._lib_btn,    2, 1)
-        btn_grid.addWidget(self._rec_btn,    2, 2)
+        btn_grid.addWidget(self._choreo_btn, 3, 0)
+        btn_grid.addWidget(self._lib_btn,    3, 1)
+        btn_grid.addWidget(self._rec_btn,    3, 2)
 
         root.addWidget(btn_bar)
 
@@ -828,7 +797,7 @@ class RobotListPanel(QWidget):
         self._sel_count_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         root.addWidget(self._sel_count_lbl)
 
-        # ── 列表（自定义点击：单击 toggle，再次单击取消）──
+        # ── 列表（普通点击单选，Shift 或行复选框多选）──
         self._list = _ToggleListWidget()
         self._list.setStyleSheet("""
             QListWidget { background: #181825; border: none; outline: none; }
@@ -836,9 +805,6 @@ class RobotListPanel(QWidget):
             QListWidget::item:selected { background: #2a2a4e; }
             QListWidget::item:hover:!selected { background: #252535; }
         """)
-        # NoSelection：完全由我们的 mousePressEvent 控制选中状态
-        self._list.setSelectionMode(
-            QAbstractItemView.SelectionMode.MultiSelection)
         self._list.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._list.itemSelectionChanged.connect(self._on_selection_changed)
@@ -853,6 +819,9 @@ class RobotListPanel(QWidget):
         self._saved_btn.clicked.connect(self._on_config_connect)
         self._sel_all_btn.clicked.connect(self._on_select_all)
         self._del_btn.clicked.connect(self._on_delete)
+        self._edit_btn.clicked.connect(self._on_edit)
+        self._up_btn.clicked.connect(lambda: self._move_selected(-1))
+        self._down_btn.clicked.connect(lambda: self._move_selected(1))
         self._choreo_btn.clicked.connect(self._on_open_choreo)
         self._lib_btn.clicked.connect(self._on_open_choreo_lib)
         self._rec_btn.clicked.connect(self._on_record_toggle)
@@ -962,6 +931,9 @@ class RobotListPanel(QWidget):
         m = self._mgr
         m.robot_added.connect(self._on_robot_added)
         m.robot_removed.connect(self._on_robot_removed)
+        updated_signal = getattr(m, "robot_updated", None)
+        if updated_signal is not None:
+            updated_signal.connect(self._on_robot_updated)
         m.robot_status_changed.connect(self._on_status_changed)
         m.robot_battery_updated.connect(self._on_battery_updated)
         m.scan_progress.connect(self._on_scan_progress)
@@ -974,6 +946,8 @@ class RobotListPanel(QWidget):
         item   = QListWidgetItem()
         widget = RobotListItemWidget(robot)
         widget.reconnectRequested.connect(self._on_item_reconnect)
+        widget.rowClicked.connect(self._on_row_clicked)
+        widget.selectionToggled.connect(self._on_checkbox_selection)
         item.setSizeHint(QSize(0, 50))
         item.setData(Qt.ItemDataRole.UserRole, robot_id)
         self._list.addItem(item)
@@ -981,6 +955,46 @@ class RobotListPanel(QWidget):
         self._item_map[robot_id] = item
         self._widget_map[robot_id] = widget
         self._update_sel_all_btn()
+
+    def _on_robot_updated(self, robot_id: str):
+        item = self._item_map.get(robot_id)
+        robot = self._mgr.get_robot(robot_id)
+        if not item or not robot:
+            return
+        widget = self._widget_map.get(robot_id)
+        if widget:
+            widget.update_robot(robot)
+
+    def _on_row_clicked(self, robot_id: str, modifiers):
+        item = self._item_map.get(robot_id)
+        if item is None:
+            return
+        row = self._list.row(item)
+        if modifiers & Qt.KeyboardModifier.ShiftModifier:
+            anchor = self._list.currentRow()
+            if anchor < 0:
+                anchor = row
+            start, end = sorted((anchor, row))
+            selection = QItemSelection(
+                self._list.model().index(start, 0),
+                self._list.model().index(end, 0))
+            self._list.selectionModel().select(
+                selection, QItemSelectionModel.SelectionFlag.ClearAndSelect
+                | QItemSelectionModel.SelectionFlag.Rows)
+        else:
+            self._list.setCurrentItem(item,
+                QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
+    def _on_checkbox_selection(self, robot_id: str, checked: bool):
+        item = self._item_map.get(robot_id)
+        if item is None:
+            return
+        if checked:
+            item.setSelected(True)
+            self._list.setCurrentItem(item,
+                QItemSelectionModel.SelectionFlag.NoUpdate)
+        else:
+            item.setSelected(False)
 
     def _on_order_changed(self):
         """拖拽排序后 Qt 会清掉 setItemWidget，重新绑定所有条目的 widget。
@@ -994,6 +1008,22 @@ class RobotListPanel(QWidget):
             if rid and rid in self._widget_map:
                 self._item_map[rid] = item          # 刷新引用
                 self._list.setItemWidget(item, self._widget_map[rid])
+        self._on_selection_changed()
+
+    def _move_selected(self, direction: int):
+        selected = self._list.selectedItems()
+        if len(selected) != 1:
+            return
+        source = self._list.row(selected[0])
+        target = source + direction
+        if target < 0 or target >= self._list.count():
+            return
+        destination = target if direction < 0 else target + 1
+        if self._list.model().moveRows(QModelIndex(), source, 1,
+                                       QModelIndex(), destination):
+            self._on_order_changed()
+            self._list.setCurrentRow(target,
+                QItemSelectionModel.SelectionFlag.ClearAndSelect)
 
     def get_ordered_robot_ids(self) -> List[str]:
         """返回按列表视觉顺序排列的 robot_id 列表。"""
@@ -1028,7 +1058,7 @@ class RobotListPanel(QWidget):
         if item:
             self._list.takeItem(self._list.row(item))
         self._update_sel_all_btn()
-        self._emit_selection()
+        self._on_selection_changed()
 
     def _on_status_changed(self, robot_id: str, status: str, error_msg: str):
         item = self._item_map.get(robot_id)
@@ -1063,6 +1093,16 @@ class RobotListPanel(QWidget):
             self._sel_count_lbl.setText(tr("已选 {n} / {t}", n=len(sel), t=total))
         else:
             self._sel_count_lbl.setText("")
+        for rid, item in self._item_map.items():
+            widget = self._widget_map.get(rid)
+            if widget:
+                widget.set_selected(item.isSelected())
+        selected_rows = [self._list.row(item) for item in sel]
+        selected_row = selected_rows[0] if len(sel) == 1 else -1
+        self._edit_btn.setEnabled(len(sel) == 1)
+        self._up_btn.setEnabled(len(sel) == 1 and selected_row > 0)
+        self._down_btn.setEnabled(
+            len(sel) == 1 and selected_row >= 0 and selected_row < total - 1)
         self._emit_selection()
 
     def _update_sel_all_btn(self):
@@ -1088,10 +1128,12 @@ class RobotListPanel(QWidget):
 
     def _selected_ids(self) -> List[str]:
         ids = []
-        for item in self._list.selectedItems():
-            w = self._list.itemWidget(item)
-            if isinstance(w, RobotListItemWidget):
-                ids.append(w.robot_id)
+        for index in range(self._list.count()):
+            item = self._list.item(index)
+            if item.isSelected():
+                rid = item.data(Qt.ItemDataRole.UserRole)
+                if rid:
+                    ids.append(rid)
         return ids
 
     def _on_select_all(self):
@@ -1234,10 +1276,23 @@ class RobotListPanel(QWidget):
             return
 
         menu = QMenu(self)
-        edit_aes = menu.addAction(tr("🔑 编辑 AES 密钥（新固件）…"))
+        edit = menu.addAction(tr("✎ 编辑机器人…"))
         chosen = menu.exec(self._list.viewport().mapToGlobal(pos))
-        if chosen is edit_aes:
-            self._edit_aes_key(robot)
+        if chosen is edit:
+            self._on_edit(robot)
+
+    def _on_edit(self, robot: Optional[RobotInfo] = None):
+        if robot is None:
+            ids = self._selected_ids()
+            robot = self._mgr.get_robot(ids[0]) if len(ids) == 1 else None
+        if not robot:
+            return
+        dlg = EditRobotDialog(robot, self, config=self._config)
+        if not dlg.exec() or not dlg.result:
+            return
+        values = dlg.result
+        self._mgr.update_robot(robot.id, **values)
+        logger.info("[用户操作] 编辑机器人 [%s]", robot.name)
 
     def _edit_aes_key(self, robot: RobotInfo):
         from dialogs import UnitreeCloudLoginDialog
@@ -1844,12 +1899,16 @@ class ControlPanel(QWidget):
         root.addWidget(self._stack, 1)
 
     def _open_mapping_dialog(self):
-        selected = self._precision_target()
-        selected_id = selected.id if selected else None
+        selected_ids = [
+            rid for rid in self._robot_ids
+            if (robot := self._mgr.get_robot(rid))
+            and robot.is_go2 and robot.status == STATUS_CONNECTED
+        ]
         if self._mapping_dialog is None:
-            self._mapping_dialog = MappingDialog(self._mgr, selected_id, self)
+            self._mapping_dialog = MappingDialog(
+                self._mgr, selected_robot_ids=selected_ids, parent=self)
         else:
-            self._mapping_dialog.select_robot(selected_id)
+            self._mapping_dialog.select_robots(selected_ids)
         self._mapping_dialog.show()
         self._mapping_dialog.raise_()
         self._mapping_dialog.activateWindow()

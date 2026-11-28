@@ -547,6 +547,7 @@ class RobotManager(QObject):
     # ── Qt 信号 ──
     robot_added           = pyqtSignal(str)           # robot_id
     robot_removed         = pyqtSignal(str)           # robot_id
+    robot_updated         = pyqtSignal(str)           # robot_id
     robot_status_changed  = pyqtSignal(str, str, str) # id, status, error_msg
     robot_battery_updated = pyqtSignal(str, int)      # id, battery_%
     scan_progress         = pyqtSignal(str)           # 进度文字
@@ -604,6 +605,7 @@ class RobotManager(QObject):
         self._pending_cleanup: Dict[str, object] = {}
         # 看门狗代际编号：每次新建看门狗时递增，旧看门狗检测到不匹配后自动退出
         self._watchdog_gen: Dict[str, int] = {}
+        self._connection_gen: Dict[str, int] = {}
         self._audio_playback_tasks: Dict[str, asyncio.Task] = {}
         self._precision_move_tasks: Dict[str, asyncio.Task] = {}
         # 仅在后台事件循环访问；None 表示取消中，仍占用该机器人的上传位置。
@@ -701,11 +703,62 @@ class RobotManager(QObject):
         robot.cfg_id = cfg_id
         with self._lock:
             self._robots[robot_id] = robot
+            self._connection_gen[robot_id] = 1
         logger.info("添加机器人：name=%s type=%s ip=%s sn=%s robot_id=%s",
                     name, robot_type, ip, sn, robot_id)
         self.robot_added.emit(robot_id)
         self._submit(self._connect_robot(robot_id))
         return robot_id
+
+    def update_robot(self, robot_id: str, *, name: str, ip: Optional[str],
+                     sn: Optional[str] = None, token: Optional[str] = None,
+                     aes_128_key: Optional[str] = None) -> Future:
+        """Update editable robot fields and reconnect when its address changes."""
+        return self._submit(self._update_robot_async(
+            robot_id, name.strip(), ip.strip() if ip else None,
+            sn.strip() if sn else None, token, aes_128_key))
+
+    async def _update_robot_async(self, robot_id: str, name: str,
+                                  ip: Optional[str], sn: Optional[str],
+                                  token: Optional[str], aes_128_key: Optional[str]):
+        robot = self._robots.get(robot_id)
+        if not robot:
+            raise RuntimeError("机器人不存在")
+        if not name:
+            raise ValueError("机器人名称不能为空")
+        if not ip and not sn:
+            raise ValueError("没有提供 IP 或 SN")
+        old_ip = robot.ip
+        old_sn = robot.sn
+        old_conn = robot.conn
+        robot.name = name
+        address_changed = ip != old_ip or sn != old_sn
+        robot.sn = sn
+        if token is not None:
+            robot.token = token
+        if aes_128_key is not None:
+            robot.aes_128_key = aes_128_key
+        if address_changed:
+            robot.ip = ip
+            self._connection_gen[robot_id] = self._connection_gen.get(robot_id, 0) + 1
+            self._watchdog_gen[robot_id] = self._watchdog_gen.get(robot_id, 0) + 1
+            robot.status = STATUS_CONNECTING
+            robot.error_msg = ""
+        self.robot_updated.emit(robot_id)
+        if not address_changed:
+            self.robot_status_changed.emit(robot_id, robot.status, robot.error_msg)
+            return
+
+        if old_conn is not None:
+            cleanup_key = old_ip or old_sn or robot_id
+            self._pending_cleanup[cleanup_key] = old_conn
+            await self._cleanup_conn_async(robot_id, cleanup_key, old_conn)
+        robot = self._robots.get(robot_id)
+        if not robot:
+            return
+        robot.conn = None
+        self.robot_status_changed.emit(robot_id, STATUS_CONNECTING, "")
+        await self._connect_robot(robot_id)
 
     def remove_robot(self, robot_id: str):
         with self._lock:
@@ -714,6 +767,7 @@ class RobotManager(QObject):
             logger.info("删除机器人：%s (robot_id=%s)", robot.name, robot_id)
             # 使旧看门狗失效
             self._watchdog_gen.pop(robot_id, None)
+            self._connection_gen.pop(robot_id, None)
             if robot.conn:
                 # 按 IP/SN 登记"清理中"，让后续同 IP 连接等待清理完成
                 cleanup_key = robot.ip or robot.sn or robot_id
@@ -784,18 +838,20 @@ class RobotManager(QObject):
     def cancel_precision_move(self, robot_id: str) -> Future:
         return self._submit(self._cancel_precision_move_async(robot_id))
 
-    def start_lidar_capture(self, robot_id: str, map_obj=None) -> Future:
+    def start_lidar_capture(self, robot_id: str, map_obj=None,
+                            map_pose=None) -> Future:
         """Start a manual LiDAR capture session for one connected Go2.
 
         The caller remains responsible for driving the robot around the scene.  Frames are
         decoded and accumulated on the asyncio thread so the Qt thread is never blocked.
         """
-        return self._submit(self._start_lidar_capture_async(robot_id, map_obj))
+        return self._submit(self._start_lidar_capture_async(robot_id, map_obj, map_pose))
 
     def stop_lidar_capture(self, robot_id: str) -> Future:
         return self._submit(self._stop_lidar_capture_async(robot_id))
 
-    async def _start_lidar_capture_async(self, robot_id: str, map_obj=None):
+    async def _start_lidar_capture_async(self, robot_id: str, map_obj=None,
+                                         map_pose=None):
         from lidar_mapping import PointCloudMap, parse_native_lidar_message
 
         robot = self._robots.get(robot_id)
@@ -816,6 +872,7 @@ class RobotManager(QObject):
             "datachannel": datachannel,
             "pub": pub,
             "map": map_obj if map_obj is not None else PointCloudMap(voxel_size=0.05),
+            "map_pose": tuple(map_pose) if map_pose is not None else None,
             "frames": 0,
             "points": 0,
             "last_emit": 0.0,
@@ -853,7 +910,7 @@ class RobotManager(QObject):
                             robot_id, session["map"], True,
                             _t("坐标帧发生变化，已跳过：{frame}", frame=frame_id))
                     return
-                session["map"].add_frame(points)
+                session["map"].add_frame(points, pose=session["map_pose"])
                 session["frames"] += 1
                 session["points"] += len(points)
                 if session["frames"] == 1 and session["discarded_frames"]:
@@ -1100,6 +1157,7 @@ class RobotManager(QObject):
         robot = self._robots.get(robot_id)
         if not robot:
             return
+        connection_gen = self._connection_gen.get(robot_id, 0)
         addr = robot.ip or robot.sn or "?"
 
         # 等待同 IP/SN 的旧连接清理完成，避免端口冲突（最多等 5 秒）
@@ -1135,11 +1193,27 @@ class RobotManager(QObject):
                 conn.token = robot.token
 
             await asyncio.wait_for(conn.connect(), timeout=15.0)
+            if (self._robots.get(robot_id) is not robot
+                    or self._connection_gen.get(robot_id, 0) != connection_gen):
+                try:
+                    await conn.disconnect()
+                except Exception:
+                    pass
+                return
             robot.conn = conn
 
             # 等待数据通道就绪
             await asyncio.sleep(1.2)
 
+            if (self._robots.get(robot_id) is not robot
+                    or self._connection_gen.get(robot_id, 0) != connection_gen):
+                try:
+                    await conn.disconnect()
+                except Exception:
+                    pass
+                if robot.conn is conn:
+                    robot.conn = None
+                return
             robot.status    = STATUS_CONNECTED
             robot.error_msg = ""
             self._log(f"✅ [{robot.name}] 连接成功！"
@@ -1158,43 +1232,45 @@ class RobotManager(QObject):
         except asyncio.TimeoutError:
             msg = _t("连接超时（15 秒），请检查 {addr} 是否在线", addr=addr)
             self._log(f"❌ [{robot.name}] {msg}", "error")
-            self._set_error(robot_id, msg)
+            self._set_error(robot_id, msg, connection_gen)
         except AesKeyRequiredError:
             msg = _t("此机器人为新固件 (data2=3)，需要 AES-128 密钥。"
-                     "请右键机器人 → 编辑 AES 密钥，从云端拉取。")
+                     "请打开机器人编辑，从云端拉取 AES 密钥。")
             self._log(f"❌ [{robot.name}] {msg}", "error")
-            self._set_error(robot_id, msg)
+            self._set_error(robot_id, msg, connection_gen)
         except AesKeyRejectedError as e:
             msg = _t("AES 密钥不匹配（机器人重置/重置 SN 后会重新分配）。"
                      "请重新从云端拉取。详情：{err}", err=e)
             self._log(f"❌ [{robot.name}] {msg}", "error")
-            self._set_error(robot_id, msg)
+            self._set_error(robot_id, msg, connection_gen)
         except LocalSignalingPortError as e:
             msg = _t("无法连接机器人 9991/8081 端口，请检查电源 / 网络（{err}）", err=e)
             self._log(f"❌ [{robot.name}] {msg}", "error")
-            self._set_error(robot_id, msg)
+            self._set_error(robot_id, msg, connection_gen)
         except RobotBusyError:
             msg = _t("机器人已被其它客户端占用（手机 APP 等），请断开后重试")
             self._log(f"❌ [{robot.name}] {msg}", "error")
-            self._set_error(robot_id, msg)
+            self._set_error(robot_id, msg, connection_gen)
         except (NoSdpAnswerError, DataChannelTimeoutError) as e:
             msg = _t("握手超时，机器人可能掉线：{err}", err=e)
             self._log(f"❌ [{robot.name}] {msg}", "error")
-            self._set_error(robot_id, msg)
+            self._set_error(robot_id, msg, connection_gen)
         except ConnectionError as e:
             # 库返回的明确连接错误（旧 API / 兜底）
             self._log(f"❌ [{robot.name}] {e}", "error")
-            self._set_error(robot_id, str(e))
+            self._set_error(robot_id, str(e), connection_gen)
         except ValueError as e:
             self._log(f"❌ [{robot.name}] 配置错误：{e}", "error")
-            self._set_error(robot_id, str(e))
+            self._set_error(robot_id, str(e), connection_gen)
         except Exception as e:
             logger.exception("[%s] 连接异常详情", robot.name)
             self._log(f"❌ [{robot.name}] 连接异常：{type(e).__name__}: {e}", "error")
-            self._set_error(robot_id, _t("连接失败：{err}", err=e))
+            self._set_error(robot_id, _t("连接失败：{err}", err=e), connection_gen)
 
-    def _set_error(self, robot_id: str, msg: str):
+    def _set_error(self, robot_id: str, msg: str, connection_gen: Optional[int] = None):
         robot = self._robots.get(robot_id)
+        if connection_gen is not None and self._connection_gen.get(robot_id, 0) != connection_gen:
+            return
         if robot:
             robot.status    = STATUS_ERROR
             robot.error_msg = msg
