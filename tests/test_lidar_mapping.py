@@ -244,6 +244,31 @@ class LidarMappingTests(unittest.TestCase):
         np.testing.assert_allclose(estimate[:3], pose[:3], atol=0.14)
         self.assertAlmostEqual(estimate[3], pose[3], delta=math.radians(4))
 
+    def test_automatic_planar_estimate_matches_walls_observed_at_different_heights(self):
+        rng = np.random.default_rng(212)
+
+        def scan(floor_low, floor_high, wall_low, wall_high):
+            floor = rng.uniform((*floor_low, -0.009), (*floor_high, 0.009), (7000, 3))
+            walls = [
+                rng.uniform((x0, y0, wall_low), (x1, y1, wall_high), (450, 3))
+                for x0, y0, x1, y1 in (
+                    (-2.8, 1.1, 2.1, 1.115),
+                    (2.1, -0.8, 2.115, 1.1),
+                    (-1.2, -1.9, 0.4, -1.885),
+                )
+            ]
+            return np.concatenate((floor, *walls))
+
+        pose = (1.8, -0.63, 0.11, math.radians(19))
+        source = scan((-5.1, -3.8), (3.7, 3.3), 0.08, 0.24)
+        target = transform_points(scan((-2.6, -4.0), (5.3, 2.8), 0.59, 1.12), pose)
+
+        estimate = estimate_planar_frame(source, target)
+
+        self.assertIsNotNone(estimate)
+        np.testing.assert_allclose(estimate[:3], pose[:3], atol=0.12)
+        self.assertAlmostEqual(estimate[3], pose[3], delta=math.radians(2))
+
     def test_automatic_planar_estimate_rejects_weak_3d_overlap(self):
         rng = np.random.default_rng(18)
         volume = rng.uniform((-2.0, -2.0, 0.0), (2.0, 2.0, 4.0), size=(620, 3))

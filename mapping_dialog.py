@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import math
 from pathlib import Path
@@ -49,6 +49,8 @@ from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED
 _IDENTITY_POSE = (0.0, 0.0, 0.0, 0.0)
 logger = logging.getLogger("unitree.mapping")
 _REGISTERED_FRAMES = {"odom", "map", "world"}
+_CYCLE_TRANSLATION_TOLERANCE_M = 0.15
+_CYCLE_HEADING_TOLERANCE_DEG = 5.0
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,7 @@ class _MotionLocalization:
     future: Optional[Future] = None
     before: Optional[dict] = None
     collect_after: float = 0.0
+    latest: dict = field(default_factory=dict)
 
 
 _MOTION_DISTANCE_KEY = "mapping/motionLocalizationDistanceCm"
@@ -258,6 +261,7 @@ class MappingDialog(QDialog):
         self._landmarks: dict[str, list[tuple[float, float, float]]] = {}
         self._mark_robot_id: Optional[str] = None
         self._preview_ids = set()
+        self._preview_started = {}
         self._preview_frames = {}
         self._preview_history = {}
         self._calibration_connections = {}
@@ -699,14 +703,30 @@ class MappingDialog(QDialog):
         summary = []
         for robot_id in sorted(robot_ids):
             cloud = maps.get(robot_id)
-            summary.append(dict(
+            details = dict(
                 id=robot_id,
                 name=self._robot_name(robot_id),
                 points=cloud.point_count if cloud is not None else 0,
                 frame=getattr(cloud, "coordinate_frame", None),
                 markers=len(self._landmarks.get(robot_id, ())),
-            ))
+            )
+            if capture_metadata := getattr(cloud, "capture_metadata", None):
+                details["capture_metadata"] = capture_metadata
+            summary.append(details)
         return summary
+
+    @staticmethod
+    def _snapshot_preview(latest, history):
+        samples = list(history or [latest])
+        points, frame = latest
+        if len(samples) > 1:
+            cloud = PointCloudMap(voxel_size=0.05,
+                                  points=np.concatenate([points for points, _ in samples]))
+        else:
+            cloud = PointCloudMap(voxel_size=None, points=points)
+        cloud.coordinate_frame = frame.frame_id or None
+        cloud.capture_metadata = {"frames": [metadata.diagnostics() for _, metadata in samples]}
+        return cloud
 
     def _get_calibration_archive(self):
         if self._calibration_archive is None:
@@ -737,6 +757,8 @@ class MappingDialog(QDialog):
         selected = set(self._selected_robot_ids if robot_ids is None else robot_ids)
         if selected == self._preview_ids:
             return
+        started = monotonic()
+        self._preview_started = {rid: self._preview_started.get(rid, started) for rid in selected}
         self._preview_ids = selected
         self._preview_frames = {rid: frame for rid, frame in self._preview_frames.items()
                                 if rid in selected}
@@ -749,26 +771,21 @@ class MappingDialog(QDialog):
     def _stop_preview(self, *, freeze=False):
         if not self._preview_ids:
             return
-        frames = self._preview_frames
+        frames = {rid: sample for rid, sample in self._preview_frames.items()
+                  if sample[1].connection is getattr(self._mgr.get_robot(rid), "conn", None)}
         history = self._preview_history
         missing = sorted(self._preview_ids - frames.keys())
         self._preview_ids = set()
+        self._preview_started = {}
         self._preview_frames = {}
         self._preview_history = {}
         self._mgr.set_mapping_preview([])
         self._preview_btn.setText(tr("显示实时点云"))
         if freeze and frames:
             self._capture_maps = {}
-            self._calibration_connections = {
-                rid: getattr(self._mgr.get_robot(rid), "conn", None) for rid in frames}
-            for rid, (points, frame_id) in frames.items():
-                recent = history.get(rid)
-                if recent and len(recent) > 1:
-                    cloud = PointCloudMap(voxel_size=0.05, points=np.concatenate(recent))
-                else:
-                    cloud = PointCloudMap(voxel_size=None, points=points)
-                cloud.coordinate_frame = frame_id or None
-                self._capture_maps[rid] = cloud
+            self._calibration_connections = {rid: frame.connection for rid, (_, frame) in frames.items()}
+            self._capture_maps = {
+                rid: self._snapshot_preview(latest, history.get(rid)) for rid, latest in frames.items()}
             self._landmarks.clear()
             self._invalidate_alignment()
             self._calibration_archive = PointCloudArchive()
@@ -786,23 +803,39 @@ class MappingDialog(QDialog):
                         freeze, len(frames), missing)
         self._update_mark_views()
 
-    def _on_preview_cloud(self, robot_id, points, frame_id):
-        if robot_id not in self._preview_ids or not len(points):
+    def _on_preview_cloud(self, robot_id, points, frame):
+        if (robot_id not in self._preview_ids or not len(points)
+                or frame.received_monotonic < self._preview_started[robot_id]
+                or frame.connection is not getattr(self._mgr.get_robot(robot_id), "conn", None)):
             return
+        frame_id = frame.frame_id
         motion = self._motion
         if motion is not None:
-            if motion.stage not in ("before", "after") or monotonic() < motion.collect_after:
+            if (motion.stage not in ("before", "after") or frame.source_ns is None
+                    or frame.captured_monotonic is None
+                    or frame.captured_monotonic < motion.collect_after):
                 return
             if motion.frames[robot_id] != frame_id:
                 self._finish_motion(tr("移动定位中断：设备坐标系已变化"))
                 return
+            last = motion.latest.get(robot_id)
+            if last is not None:
+                if last.clock != frame.clock:
+                    self._finish_motion(tr("移动定位中断：设备采集时间基准已变化"))
+                    return
+                if frame.source_ns <= last.source_ns:
+                    return
+            motion.latest[robot_id] = frame
         first_scan = robot_id not in self._preview_frames
         previous = self._preview_frames.get(robot_id)
-        if previous is not None and previous[1] != frame_id:
-            self._preview_history.pop(robot_id, None)
-        if frame_id in ("odom", "map", "world"):
-            self._preview_history.setdefault(robot_id, deque(maxlen=10)).append(points)
-        self._preview_frames[robot_id] = (points, frame_id)
+        if previous is not None:
+            prior_frame = previous[1]
+            if (prior_frame.frame_id != frame_id or prior_frame.clock != frame.clock
+                    or prior_frame.connection is not frame.connection):
+                self._preview_history.pop(robot_id, None)
+        if frame_id in _REGISTERED_FRAMES:
+            self._preview_history.setdefault(robot_id, deque(maxlen=10)).append((points, frame))
+        self._preview_frames[robot_id] = (points, frame)
         if robot_id == self._marking_robot_id() or first_scan:
             self._update_mark_views()
         if first_scan:
@@ -832,6 +865,16 @@ class MappingDialog(QDialog):
                 return False
         return True
 
+    def _calibration_connection_changed(self, robot_ids):
+        for rid in robot_ids:
+            if rid not in self._calibration_connections:
+                continue
+            robot = self._mgr.get_robot(rid)
+            if (robot is None or robot.status != STATUS_CONNECTED
+                    or getattr(robot, "conn", None) is not self._calibration_connections[rid]):
+                return True
+        return False
+
     def _start_motion_localization(self):
         if not self._localize_btn.isEnabled():
             return
@@ -842,21 +885,20 @@ class MappingDialog(QDialog):
             self._status.setText(tr("请在当前连接中重新定格两台设备的点云并估算位置"))
             return
         distance = self._motion_direction.currentData() * self._motion_distance.value() / 100
+        started = monotonic()
         self._motion = _MotionLocalization(
             pair, frames, distance, self._pair_attempt or uuid4().hex[:8],
-            monotonic() + _MOTION_SCAN_TIMEOUT)
+            started + _MOTION_SCAN_TIMEOUT, collect_after=started)
+        self._preview_history.clear()
+        self._preview_frames.clear()
         self._sync_preview_devices(pair)
         self._status.setText(tr("正在获取移动前点云…"))
         self._update_mark_views()
         self._operation_timer.start()
 
     def _motion_snapshots(self, motion):
-        maps = {}
-        for rid in motion.pair:
-            cloud = PointCloudMap(voxel_size=0.05, points=np.concatenate(self._preview_history[rid]))
-            cloud.coordinate_frame = motion.frames[rid]
-            maps[rid] = cloud
-        return maps
+        return {rid: self._snapshot_preview(self._preview_frames[rid], self._preview_history[rid])
+                for rid in motion.pair}
 
     def _poll_motion_localization(self):
         motion = self._motion
@@ -921,7 +963,9 @@ class MappingDialog(QDialog):
             {**{f"before-{rid}": cloud for rid, cloud in motion.before.items()},
              **{f"after-{rid}": cloud for rid, cloud in maps.items()}},
             dict(reference=target, source=source, estimate=motion.attempt,
-                 distance_m=motion.distance, candidates=self._pair_options))
+                 distance_m=motion.distance, candidates=self._pair_options,
+                 before=self._cloud_summary(motion.pair, maps=motion.before),
+                 after=self._cloud_summary(motion.pair, maps=maps)))
 
     def _request_motion_stop(self):
         motion = self._motion
@@ -1055,6 +1099,9 @@ class MappingDialog(QDialog):
                         self._cloud_summary(self._selected_robot_ids))
 
     def _start_pair_alignment(self, pair, initial=None, *, seed_kind=None):
+        if self._calibration_connection_changed(pair):
+            self._status.setText(tr("设备连接已变化，请重新预览并配准"))
+            return
         if self._alignment_future is not None or self._active_robot_ids or self._motion is not None:
             return
         sample_limit = 30000 if initial is None else None
@@ -1104,13 +1151,35 @@ class MappingDialog(QDialog):
                 or self._alignment_future is not None or self._active_robot_ids or self._motion is not None):
             return
         target, source, pose = candidate
+        if self._calibration_connection_changed((target, source)):
+            self._status.setText(tr("设备连接已变化，请重新预览并配准"))
+            return
         edges = dict(self._pair_edges)
         edges.pop((target, source), None)
         edges.pop((source, target), None)
-        if source in _connected_poses(edges, target):
-            logger.info("pointcloud_pair_blocked attempt=%s reason=already_linked reference=%s current=%s",
-                        self._pair_attempt, target, source)
-            self._status.setText(tr("两台设备已经通过其他配准组关联"))
+        alternate = _connected_poses(edges, target).get(source)
+        if alternate is not None:
+            residual = _compose_pose(_inverse_pose(alternate), pose)
+            translation = math.hypot(*residual[:3])
+            heading = abs(math.degrees(residual[3]))
+            consistent = (translation <= _CYCLE_TRANSLATION_TOLERANCE_M
+                          and heading <= _CYCLE_HEADING_TOLERANCE_DEG)
+            logger.info("pointcloud_cycle_checked attempt=%s reference=%s current=%s "
+                        "consistent=%s translation_m=%.3f heading_deg=%.2f",
+                        self._pair_attempt, target, source, consistent, translation, heading)
+            self._get_calibration_archive().submit(
+                f"cycle-{uuid4().hex[:8]}", {},
+                dict(attempt=self._pair_attempt, reference=target, source=source,
+                     candidate=pose, alternate=alternate, translation_m=translation,
+                     heading_deg=heading, consistent=consistent))
+            if consistent:
+                self._set_pair_options()
+                self._status.setText(tr("闭环校验通过，偏差 {distance:.2f} m、{angle:.1f}°",
+                                        distance=translation, angle=heading))
+            else:
+                self._status.setText(tr("闭环偏差过大（{distance:.2f} m、{angle:.1f}°），请检查本组和已有配准",
+                                        distance=translation, angle=heading))
+            self._update_mark_views()
             return
         edges[target, source] = pose
         root = self._pair_root or target
@@ -1176,6 +1245,13 @@ class MappingDialog(QDialog):
             if kind in ("pair", "refine"):
                 poses = result if kind == "pair" else ((result,) if result is not None else ())
                 self._archive_pair_attempt(kind, context, attempt, seed, seed_kind, poses)
+                if self._calibration_connection_changed(context):
+                    self._set_pair_options()
+                    self._status.setText(tr("设备连接已变化，请重新预览并配准"))
+                    logger.info("pointcloud_alignment_discarded attempt=%s kind=%s reason=connection_changed",
+                                attempt, kind)
+                    self._update_mark_views()
+                    return True
                 if kind == "pair" or poses:
                     self._set_pair_options(context, poses, attempt, refined=kind == "refine")
                 logger.info("pointcloud_alignment_finished attempt=%s kind=%s candidates=%d elapsed_s=%.2f",
@@ -1296,6 +1372,8 @@ class MappingDialog(QDialog):
         poses = _connected_poses(self._pair_edges, self._pair_root)
         if len(poses) < 2 or poses.keys() != self._selected_robot_ids:
             return None
+        if self._calibration_connection_changed(poses):
+            return None
         frames = {rid: getattr(self._capture_maps.get(rid), "coordinate_frame", None)
                   for rid in poses}
         if any(frame not in _REGISTERED_FRAMES for frame in frames.values()):
@@ -1309,12 +1387,17 @@ class MappingDialog(QDialog):
         confirmed = self._pending_alignment()
         if confirmed is None:
             return
+        setter = getattr(self._mgr, "set_ground_alignment", None)
+        if callable(setter):
+            connections = {rid: self._calibration_connections[rid] for rid in confirmed.poses
+                           if rid in self._calibration_connections}
+            if setter(confirmed.reference, dict(confirmed.poses), dict(confirmed.frames),
+                      connections=connections) is False:
+                self._status.setText(tr("设备连接已变化，请重新预览并配准"))
+                return
         self._confirmed_alignment = confirmed
         self.alignment_confirmed.emit(confirmed.reference, None,
                                       dict(confirmed.poses), dict(confirmed.frames))
-        setter = getattr(self._mgr, "set_ground_alignment", None)
-        if callable(setter):
-            setter(confirmed.reference, dict(confirmed.poses), dict(confirmed.frames))
         self._get_calibration_archive().submit(
             f"alignment-{uuid4().hex[:8]}", {},
             dict(reference=confirmed.reference, poses=confirmed.poses, frames=confirmed.frames))
@@ -1336,6 +1419,7 @@ class MappingDialog(QDialog):
             return True
         return (not self._preview_ids and self._pair_candidate is None
                 and self._confirmed_alignment is not None
+                and not self._calibration_connection_changed(self._selected_robot_ids)
                 and self._confirmed_alignment.poses.keys() == self._selected_robot_ids)
 
     def _start_capture(self):

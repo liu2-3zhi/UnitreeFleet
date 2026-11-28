@@ -138,6 +138,44 @@ class LidarCaptureTests(unittest.TestCase):
         self.assertEqual(point_map.point_count, 2)
         self.assertEqual(point_map.snapshot().tolist(), [[4.0, 5.0, 6.0], [7.0, 8.0, 9.0]])
 
+    def test_capture_drops_replayed_frames_until_connection_changes(self):
+        topic = "rt/utlidar/voxel_map_compressed"
+
+        def packet(z, sec, nanosec=0):
+            return {"data": {"header": {"frame_id": "odom", "stamp": {"sec": sec, "nanosec": nanosec}},
+                             "pose": {"position": {"x": 1, "y": 2, "z": 3}, "yaw": 0.2},
+                             "data": {"points": [[1, 2, z]]}}}
+
+        first = PointCloudMap(voxel_size=None)
+        self.manager.start_lidar_capture(self.robot.id, first, map_pose=(2, 0, 0, 0)).result(timeout=2)
+        callback = self.robot.conn.datachannel.pub_sub.subscriptions[topic]
+        callback(packet(1, 12, 100))
+        callback(packet(2, 12, 100))
+        callback(packet(3, 11))
+        callback(packet(4, 12, 200))
+        self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
+        self.assertEqual(first.snapshot().tolist(), [[3.0, 2.0, 1.0], [3.0, 2.0, 4.0]])
+        self.assertEqual(first.capture_metadata["source_frames"], 2)
+        self.assertEqual(first.capture_metadata["first"]["stamp"], {"sec": 12, "nanosec": 100})
+        self.assertEqual(first.capture_metadata["last"]["source_ns"], 12_000_000_200)
+        self.assertEqual(first.capture_metadata["last"]["pose"], (1.0, 2.0, 3.0, 0.2))
+
+        second = PointCloudMap(voxel_size=None)
+        self.manager.start_lidar_capture(self.robot.id, second).result(timeout=2)
+        next_callback = self.robot.conn.datachannel.pub_sub.subscriptions[topic]
+        next_callback(packet(5, 12, 200))
+        next_callback(packet(6, 13))
+        self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
+        self.assertEqual(second.snapshot().tolist(), [[1.0, 2.0, 6.0]])
+
+        self.robot.conn = _FakeConnection()
+        restarted = PointCloudMap(voxel_size=None)
+        self.manager.start_lidar_capture(self.robot.id, restarted).result(timeout=2)
+        next_callback(packet(7, 20))
+        self.robot.conn.datachannel.pub_sub.subscriptions[topic](packet(8, 1))
+        self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
+        self.assertEqual(restarted.snapshot().tolist(), [[1.0, 2.0, 8.0]])
+
     def test_stop_during_start_cancels_partial_capture_setup(self):
         self.robot.conn = _DelayedConnection()
         previous_decoder = self.robot.conn.datachannel.decoder

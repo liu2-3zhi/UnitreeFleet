@@ -1795,6 +1795,7 @@ class ControlPanel(QWidget):
         self._precision_robot_id: Optional[str] = None
         self._precision_stopping = False
         self._mapping_dialog: Optional[MappingDialog] = None
+        self._manual_hold_future: Optional[Future] = None
 
         # 100ms 定时器持续推送摇杆
         self._joystick_timer = QTimer(self)
@@ -1885,13 +1886,12 @@ class ControlPanel(QWidget):
         self._mapping_dialog.activateWindow()
 
     def _on_ground_alignment_confirmed(self, reference_id, _merged_map,
-                                       transforms, frames):
-        self._mgr.set_ground_alignment(reference_id, transforms, frames)
+                                       transforms, _frames):
         reference = self._mgr.get_robot(reference_id)
         name = reference.name if reference else reference_id
         logger.info("[三维建图] 已确认点云配准，参考设备=%s，设备数=%d",
                     name, len(transforms))
-        self._log.append(tr("已保存点云配准，可在编排中使用；鼠标标记仅作为粗略初始值。"))
+        self._log.append(tr("已确认点云校准，可用于主界面多机控制和编排。"))
 
     def _make_movement_panel(self, tag: str) -> MovementButtonPanel:
         panel = MovementButtonPanel()
@@ -1911,6 +1911,26 @@ class ControlPanel(QWidget):
         mg_v.setContentsMargins(4, 8, 4, 4)
         panel = self._make_movement_panel(robot_type)
         mg_v.addWidget(panel)
+        if robot_type == "go2":
+            hold_row = QHBoxLayout()
+            self._manual_hold_check = QCheckBox(tr("保持相对位置"))
+            self._manual_hold_check.toggled.connect(self._toggle_manual_hold)
+            hold_row.addWidget(self._manual_hold_check)
+            self._manual_calibrate_btn = QPushButton(tr("点云校准"))
+            self._manual_calibrate_btn.setStyleSheet(_ACTION_BTN)
+            self._manual_calibrate_btn.clicked.connect(self._open_mapping_dialog)
+            hold_row.addWidget(self._manual_calibrate_btn)
+            self._manual_hold_stop_btn = QPushButton(tr("停止移动"))
+            self._manual_hold_stop_btn.setStyleSheet(_ACTION_BTN)
+            self._manual_hold_stop_btn.clicked.connect(self._stop_manual_hold_movement)
+            hold_row.addWidget(self._manual_hold_stop_btn)
+            hold_row.addStretch()
+            mg_v.addLayout(hold_row)
+            self._manual_hold_status = QLabel()
+            self._manual_hold_status.setTextFormat(Qt.TextFormat.PlainText)
+            self._manual_hold_status.setWordWrap(True)
+            mg_v.addWidget(self._manual_hold_status)
+            self._update_manual_hold_controls()
         v.addWidget(move_group)
 
         scroll = QScrollArea()
@@ -2034,6 +2054,57 @@ class ControlPanel(QWidget):
     def _connect_signals(self):
         self._mgr.robot_status_changed.connect(self._on_any_status_changed)
         self._mgr.command_result.connect(self._on_command_result)
+        self._mgr.ground_alignment_changed.connect(self._on_manual_calibration_changed)
+        self._mgr.relative_position_status.connect(self._on_manual_hold_status)
+        self._mgr.relative_position_failed.connect(self._on_manual_hold_failed)
+
+    def _update_manual_hold_controls(self):
+        robots = [self._mgr.get_robot(rid) for rid in self._robot_ids]
+        multi_go2 = len(robots) >= 2 and all(robot and robot.is_go2 for robot in robots)
+        connected = multi_go2 and all(robot.status == STATUS_CONNECTED for robot in robots)
+        calibrated = connected and self._mgr.can_hold_manual_relative_position(self._robot_ids)
+        self._manual_hold_check.setVisible(multi_go2)
+        self._manual_calibrate_btn.setVisible(multi_go2)
+        self._manual_hold_stop_btn.setVisible(multi_go2)
+        self._manual_hold_status.setVisible(multi_go2)
+        self._manual_hold_check.setEnabled(calibrated)
+        self._manual_calibrate_btn.setEnabled(connected)
+        self._manual_hold_stop_btn.setEnabled(self._manual_hold_check.isChecked())
+        if not self._manual_hold_check.isChecked():
+            self._manual_hold_status.setText(tr(
+                "已校准" if calibrated else
+                "请先校准当前选中的所有 Go2" if connected else
+                "相对位置保持需要所有设备已连接"))
+
+    def _toggle_manual_hold(self, enabled):
+        self._stop_manual_hold_movement()
+        if enabled:
+            self._manual_hold_future = self._mgr.start_manual_relative_position_hold(self._robot_ids)
+            self._manual_hold_status.setText(tr("正在等待所有 Go2 的有效位姿反馈…"))
+        else:
+            self._mgr.cancel_relative_position_hold("manual")
+            self._manual_hold_future = None
+        self._update_manual_hold_controls()
+
+    def _stop_manual_hold_movement(self):
+        panel = self.get_active_panel()
+        if panel:
+            panel.release_all()
+        if any((self._lx, self._ly, self._rx, self._ry)):
+            self._on_joystick_changed(0.0, 0.0, 0.0, 0.0)
+
+    def _on_manual_calibration_changed(self):
+        self._manual_hold_check.setChecked(False)
+        self._update_manual_hold_controls()
+
+    def _on_manual_hold_status(self, hold_id, message):
+        if hold_id == "manual" and self._manual_hold_check.isChecked():
+            self._manual_hold_status.setText(message)
+
+    def _on_manual_hold_failed(self, hold_id, error):
+        if hold_id == "manual" and self._manual_hold_check.isChecked():
+            self._manual_hold_check.setChecked(False)
+            self._manual_hold_status.setText(tr("保持相对位置已停止：{error}", error=error))
 
     # ── 公开 API ──
 
@@ -2043,7 +2114,11 @@ class ControlPanel(QWidget):
         if old_panel:
             old_panel.release_all()
 
+        selection_changed = self._robot_ids != robot_ids
+        if selection_changed:
+            self._manual_hold_check.setChecked(False)
         self._robot_ids = robot_ids
+        self._update_manual_hold_controls()
         self._update_live_preview()
         if self._precision_robot_id is not None and robot_ids != [self._precision_robot_id]:
             self._cancel_precision_move()
@@ -2106,6 +2181,9 @@ class ControlPanel(QWidget):
 
     def _on_joystick_changed(self, lx: float, ly: float, rx: float, ry: float):
         self._lx, self._ly, self._rx, self._ry = lx, ly, rx, ry
+        if (self._manual_hold_check.isChecked() and self._manual_hold_future is None
+                and not any((lx, ly, rx))):
+            self._mgr.update_manual_relative_position_input(self._robot_ids, 0.0, 0.0, 0.0)
         if lx != 0.0 or ly != 0.0 or rx != 0.0 or ry != 0.0:
             self._zero_send_count = 0
             if self._precision_robot_id in self._robot_ids:
@@ -2114,6 +2192,25 @@ class ControlPanel(QWidget):
     def _tick_joystick(self):
         if self._precision_future is not None and self._precision_future.done():
             self._finish_precision_move()
+
+        if self._manual_hold_check.isChecked():
+            if self._manual_hold_future is not None:
+                if not self._manual_hold_future.done():
+                    return
+                try:
+                    self._manual_hold_future.result()
+                except CancelledError:
+                    self._manual_hold_check.setChecked(False)
+                    return
+                except Exception as exc:
+                    self._on_manual_hold_failed("manual", str(exc))
+                    return
+                self._manual_hold_future = None
+                # Require a fresh press after the initial telemetry handshake.
+                self._stop_manual_hold_movement()
+            self._mgr.update_manual_relative_position_input(
+                self._robot_ids, self._lx, self._ly, self._rx)
+            return
 
         if not self._robot_ids:
             if self._precision_future is None:
@@ -2140,6 +2237,7 @@ class ControlPanel(QWidget):
         """
         self._lx = self._ly = self._rx = self._ry = 0.0
         self._zero_send_count = 0
+        self._manual_hold_check.setChecked(False)
         self._cancel_precision_move()
         connected = [rid for rid in self._robot_ids
                      if self._mgr.get_robot(rid) and
@@ -2169,6 +2267,9 @@ class ControlPanel(QWidget):
         if robot_id not in self._robot_ids:
             return
         self._update_live_preview()
+        if not self._mgr.can_hold_manual_relative_position(self._robot_ids):
+            self._manual_hold_check.setChecked(False)
+        self._update_manual_hold_controls()
         if robot_id == self._precision_robot_id and status != STATUS_CONNECTED:
             self._cancel_precision_move()
         self._update_precision_controls()

@@ -41,6 +41,7 @@ from unitree_webrtc_connect.constants import RTC_TOPIC, SPORT_CMD, VUI_COLOR, AU
 from unitree_webrtc_connect.util import get_nested_field
 
 from i18n import tr as _t
+from lidar_frames import LidarSourceClock
 from log_archive import LOG_DIR
 from precision_motion import (
     PRECISION_MAX_ANGLE_DEG, PRECISION_MAX_DISTANCE_M, PRECISION_MAX_SPEED_MPS,
@@ -49,6 +50,7 @@ from precision_motion import (
 )
 
 _PRECISION_TELEMETRY_TIMEOUT = 0.75
+_GO2_LIDAR_FORWARD_OFFSET_M = 0.28945
 _precision_request_ids = count(1)
 
 # 新版库的结构化异常（旧版没有，导入失败说明库还是旧的）
@@ -553,10 +555,11 @@ class RobotManager(QObject):
     live_preview_frame    = pyqtSignal(str, object)  # robot_id, QImage
     live_preview_cloud    = pyqtSignal(str, object)  # robot_id, Nx3 ndarray
     live_preview_status   = pyqtSignal(str, str, str)  # robot_id, channel, status
-    mapping_preview_cloud = pyqtSignal(str, object, str)  # robot_id, Nx3 ndarray, frame_id
+    mapping_preview_cloud = pyqtSignal(str, object, object)  # robot_id, Nx3 ndarray, LidarFrameMetadata
     mapping_preview_status = pyqtSignal(str, str)  # robot_id, status
     relative_position_status = pyqtSignal(str, str)  # hold_id, message
     relative_position_failed = pyqtSignal(str, str)  # hold_id, error
+    ground_alignment_changed = pyqtSignal()
 
     # 执行后会脱离行走模式的 sport 指令 api_id 集合。
     # 发送这些指令后，需要在下次摇杆移动前先发 RecoveryStand 恢复行走。
@@ -610,6 +613,7 @@ class RobotManager(QObject):
         self._relative_position_hold_tasks: Dict[str, asyncio.Task] = {}
         self._relative_position_hold_robots: Dict[str, tuple[str, ...]] = {}
         self._relative_position_hold_paused: Dict[str, set[str]] = {}
+        self._manual_hold_state = None
         self._managed_topic_subscriptions: Dict[tuple[int, str], dict] = {}
         # 仅在后台事件循环访问；None 表示取消中，仍占用该机器人的上传位置。
         self._audio_uploads: Dict[str, Optional[asyncio.Task]] = {}
@@ -618,6 +622,7 @@ class RobotManager(QObject):
         self._lidar_starting: Dict[str, asyncio.Task] = {}
         self._lidar_stopping: Dict[str, asyncio.Task] = {}
         self._lidar_capture_requests: Dict[str, asyncio.Task] = {}
+        self._lidar_clocks: Dict[str, tuple[object, LidarSourceClock]] = {}
         self._live_preview: Dict[str, dict] = {}
         self._mapping_preview: Dict[str, dict] = {}
         self._live_preview_lock = asyncio.Lock()
@@ -625,6 +630,7 @@ class RobotManager(QObject):
         # Kept as a snapshot so choreography can use it without sharing mutable
         # point-cloud objects across the Qt and asyncio threads.
         self._ground_alignment = None
+        self._ground_alignment_connections = {}
         # 录制钩子：(event, robot_ids, **kw) 可选回调
         self._rec_hook = None
 
@@ -722,15 +728,42 @@ class RobotManager(QObject):
             return (reference_id, dict(transforms), dict(frames))
 
     def set_ground_alignment(self, reference_id: str, transforms: dict,
-                             frames: Optional[dict] = None):
-        """Store an accepted mapping alignment for subsequent choreography."""
+                             frames: Optional[dict] = None, *, connections=None):
+        """Store the accepted transforms and the connections that produced them."""
         with self._lock:
+            current = {
+                rid: robot.conn for rid in transforms
+                if (robot := self._robots.get(rid)) is not None
+            }
+            if connections is not None and any(
+                    current.get(rid) is not conn for rid, conn in connections.items()):
+                return False
             self._ground_alignment = (
                 str(reference_id), dict(transforms), dict(frames or {}))
+            self._ground_alignment_connections = current
+        self.ground_alignment_changed.emit()
+        return True
 
     def clear_ground_alignment(self):
         with self._lock:
             self._ground_alignment = None
+            self._ground_alignment_connections = {}
+        self.ground_alignment_changed.emit()
+
+    def _manual_hold_calibration(self, robot_ids):
+        with self._lock:
+            alignment = self._ground_alignment
+            if (alignment is None or len(robot_ids) < 2 or
+                    any(rid not in alignment[1] or alignment[2].get(rid) not in {"odom", "map", "world"}
+                        or (robot := self._robots.get(rid)) is None
+                        or not robot.is_go2 or robot.status != STATUS_CONNECTED or not robot.conn
+                        or self._ground_alignment_connections.get(rid) is not robot.conn
+                        for rid in robot_ids)):
+                return None
+            return alignment
+
+    def can_hold_manual_relative_position(self, robot_ids):
+        return self._manual_hold_calibration(tuple(dict.fromkeys(robot_ids))) is not None
 
     def add_robot(self, name: str, robot_type: str,
                   ip: Optional[str] = None,
@@ -833,6 +866,8 @@ class RobotManager(QObject):
             logger.debug("旧连接清理异常 [%s]: %s", cleanup_key, e)
         finally:
             self._pending_cleanup.pop(cleanup_key, None)
+            if self._lidar_clocks.get(robot_id, (None,))[0] is conn:
+                self._lidar_clocks.pop(robot_id, None)
 
     async def _stop_robot_sensor_sessions_async(self, robot_id: str):
         async with self._live_preview_lock:
@@ -897,6 +932,36 @@ class RobotManager(QObject):
 
     def cancel_relative_position_hold(self, hold_id: str = "choreography") -> Future:
         return self._submit(self._stop_relative_position_hold_async(hold_id))
+
+    def start_manual_relative_position_hold(self, robot_ids, reference_id=None):
+        return self._submit(self._start_manual_relative_position_hold_async(
+            list(dict.fromkeys(robot_ids)), reference_id))
+
+    async def _start_manual_relative_position_hold_async(self, robot_ids, reference_id):
+        calibration = self._manual_hold_calibration(robot_ids)
+        if calibration is None:
+            raise RuntimeError(_t("请先校准当前选中的所有 Go2"))
+        calibrated_reference, transforms, _frames = calibration
+        if reference_id is None:
+            reference_id = calibrated_reference if calibrated_reference in robot_ids else robot_ids[0]
+        return await self._prepare_relative_position_hold(
+            robot_ids, transforms, reference_id, "manual", calibration=calibration)
+
+    def update_manual_relative_position_input(self, robot_ids, lx, ly, rx):
+        if self._rec_hook:
+            self._rec_hook("joystick", list(robot_ids), lx=lx, ly=ly, rx=rx, ry=0.0)
+        return self._submit(self._update_manual_hold_input(
+            tuple(robot_ids), (lx, ly, rx), time.monotonic()))
+
+    async def _update_manual_hold_input(self, robot_ids, axes, received):
+        state = self._manual_hold_state
+        if state is None or tuple(state["robot_ids"]) != robot_ids:
+            return
+        if any(axes) and all(math.isfinite(value) and abs(value) <= 1.0 for value in axes):
+            state["input"] = (received, *axes)
+        else:
+            state["input"] = None
+            self._stop_manual_hold_group(state)
 
     def set_relative_position_hold_paused(self, hold_id: str, robot_id: str,
                                           paused: bool):
@@ -997,7 +1062,7 @@ class RobotManager(QObject):
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _prepare_relative_position_hold(self, robot_ids: List[str], ground_markers: dict,
-                                              reference_id: str, hold_id: str):
+                                              reference_id: str, hold_id: str, *, calibration=None):
         if (hold_id in self._relative_position_hold_start_tasks
                 or hold_id in self._relative_position_hold_tasks):
             raise RuntimeError(_t("相对位置保持已在执行"))
@@ -1028,7 +1093,8 @@ class RobotManager(QObject):
             RTC_TOPIC["ROBOTODOM"],
             RTC_TOPIC["LF_SPORT_MOD_STATE"],
         )
-        pose_priority = {topic: index for index, topic in enumerate(pose_topics)}
+        if calibration is not None:
+            pose_topics = (RTC_TOPIC["ROBOTODOM"], *pose_topics[:2])
         queues = {robot_id: asyncio.Queue(maxsize=1) for robot_id in unique_ids}
         callbacks = {robot_id: {} for robot_id in unique_ids}
         initial_poses = {}
@@ -1071,8 +1137,22 @@ class RobotManager(QObject):
                         parsed = parse_pose_message(message)
                         if parsed is None:
                             return
+                        if calibration is not None:
+                            payload = message.get("data", message)
+                            header = payload.get("header", {})
+                            frame = payload.get("frame_id") or (header or {}).get("frame_id")
+                            # The native LiDAR pose and cloud streams share odom.
+                            if not frame and topic == RTC_TOPIC["ROBOTODOM"]:
+                                frame = "odom"
+                            if str(frame or "").strip().lower() != calibration[2][robot_id]:
+                                return
                         pose = (parsed[0], parsed[1], parsed[3])
-                except (KeyError, TypeError, ValueError, IndexError, OverflowError):
+                        if calibration is not None and topic == RTC_TOPIC["ROBOTODOM"]:
+                            x, y, yaw = pose
+                            # Convert the tracked LiDAR origin to the body origin.
+                            pose = (x - _GO2_LIDAR_FORWARD_OFFSET_M * math.cos(yaw),
+                                    y - _GO2_LIDAR_FORWARD_OFFSET_M * math.sin(yaw), yaw)
+                except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
                     return
                 loop.call_soon_threadsafe(update_pose, pose)
             return on_pose
@@ -1105,7 +1185,7 @@ class RobotManager(QObject):
                     return_when=asyncio.ALL_COMPLETED,
                 )
                 if pending:
-                    raise asyncio.TimeoutError
+                    raise RuntimeError(_t("相对位置保持缺少位姿反馈"))
                 first_poses = [pose_tasks[robot_id].result() for robot_id in unique_ids]
             except BaseException:
                 for task in pose_tasks.values():
@@ -1113,28 +1193,32 @@ class RobotManager(QObject):
                         task.cancel()
                 await asyncio.gather(*pose_tasks.values(), return_exceptions=True)
                 raise
-            # Give a faster sport-state stream a short window to be joined by
-            # the preferred U-SLAM stream before choosing each robot's source.
+            # Allow each robot's preferred pose stream to arrive before
+            # fixing the odometry source for this session.
             await asyncio.sleep(0.15)
             now = loop.time()
+            if calibration is not None and self._manual_hold_calibration(unique_ids) is not calibration:
+                raise RuntimeError(_t("请先校准当前选中的所有 Go2"))
             for robot_id, fallback_pose in zip(unique_ids, first_poses):
                 candidates = {
                     topic: sample
                     for topic, sample in latest_by_topic[robot_id].items()
                     if now - sample[0] <= _PRECISION_TELEMETRY_TIMEOUT
                 }
+                if calibration is not None and not candidates:
+                    raise RuntimeError(_t("相对位置保持缺少位姿反馈"))
                 selected = min(
                     candidates,
-                    key=lambda topic: pose_priority[topic],
+                    key=pose_topics.index,
                     default=RTC_TOPIC["LF_SPORT_MOD_STATE"],
                 )
                 selected_topics[robot_id] = selected
                 if selected in candidates:
-                    _stamp, selected_pose = candidates[selected]
+                    stamp, selected_pose = candidates[selected]
                     latest_poses[robot_id] = selected_pose
+                    pose_times[robot_id] = stamp
                 else:
                     latest_poses[robot_id] = fallback_pose
-                pose_times[robot_id] = loop.time()
                 initial_poses[robot_id] = latest_poses[robot_id]
             state = {
                 "robot_ids": unique_ids,
@@ -1149,7 +1233,11 @@ class RobotManager(QObject):
                 "selected_topics": selected_topics,
                 "pubs": pubs,
                 "paused": self._relative_position_hold_paused[hold_id],
+                "calibration": calibration,
             }
+            if calibration is not None:
+                state.update(input=None, moving=False)
+                self._manual_hold_state = state
             task = asyncio.create_task(self._run_relative_position_hold(hold_id, state))
             self._relative_position_hold_tasks[hold_id] = task
             self._relative_position_hold_start_tasks.pop(hold_id, None)
@@ -1184,6 +1272,9 @@ class RobotManager(QObject):
 
         correcting = set()
         try:
+            if state["calibration"] is not None:
+                await self._run_manual_relative_position_hold(state)
+                return
             while True:
                 await asyncio.sleep(0.08)
                 now = asyncio.get_running_loop().time()
@@ -1237,6 +1328,9 @@ class RobotManager(QObject):
             self.relative_position_status.emit(
                 hold_id, _t("相对位置保持已停止：{error}", error=str(exc)))
         finally:
+            if state["calibration"] is not None:
+                self._stop_manual_hold_group(state)
+                self._manual_hold_state = None
             self._relative_position_hold_tasks.pop(hold_id, None)
             self._relative_position_hold_robots.pop(hold_id, None)
             self._relative_position_hold_paused.pop(hold_id, None)
@@ -1252,6 +1346,80 @@ class RobotManager(QObject):
                     except Exception:
                         pass
             self.relative_position_status.emit(hold_id, _t("相对位置保持已停止"))
+
+    def _stop_manual_hold_group(self, state):
+        if not state["moving"]:
+            return
+        state["moving"] = False
+        for pub in state["pubs"].values():
+            if pub.channel.readyState == "open":
+                try:
+                    self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
+                except Exception:
+                    logger.debug("多机停止指令发送失败", exc_info=True)
+
+    async def _run_manual_relative_position_hold(self, state):
+        from relative_position import estimate_ground_pose, formation_drive_velocity, formation_target_pose
+
+        ids = state["robot_ids"]
+        leader = state["reference_id"]
+        pubs = state["pubs"]
+        calibration = state["calibration"]
+        max_speed = PRECISION_MAX_SPEED_MPS
+
+        def map_poses(odometry):
+            return {
+                rid: estimate_ground_pose(calibration[1][rid], (0, 0, 0), odometry[rid])
+                for rid in ids
+            }
+
+        offsets = {rid: (*pose[:2], 0.0, pose[2])
+                   for rid, pose in map_poses(state["initial_poses"]).items()}
+        radius = max(math.hypot(offsets[rid][0] - offsets[leader][0],
+                                offsets[rid][1] - offsets[leader][1]) for rid in ids)
+        recover_until = 0.0
+        loop = asyncio.get_running_loop()
+
+        while True:
+            await asyncio.sleep(0.08)
+            now = loop.time()
+            if (self._manual_hold_calibration(ids) is not calibration
+                    or any(pub.channel.readyState != "open" for pub in pubs.values())):
+                raise RuntimeError(_t("相对位置保持设备连接已变化"))
+            if any(now - state["pose_times"][rid] > _PRECISION_TELEMETRY_TIMEOUT for rid in ids):
+                raise RuntimeError(_t("相对位置保持缺少位姿反馈"))
+            control = state["input"]
+            if control is None or time.monotonic() - control[0] > 0.35:
+                self._stop_manual_hold_group(state)
+                continue
+
+            recovery = [robot for robot in state["robots"] if robot.needs_recovery]
+            if recovery:
+                self._stop_manual_hold_group(state)
+                for robot in recovery:
+                    self._send_precision_command(pubs[robot.id], SPORT_CMD["RecoveryStand"], {})
+                    robot.needs_recovery = False
+                recover_until = now + 0.6
+            if now < recover_until:
+                continue
+
+            poses = map_poses(state["latest_poses"])
+            _, lx, ly, rx = control
+            linear_scale = max_speed / max(1.0, math.hypot(lx, ly))
+            drive = (ly * linear_scale, -lx * linear_scale, -rx * 0.45)
+            # Leave room for feedback and limit the feedforward speed of the
+            # outermost robot while turning.
+            speed_bound = math.hypot(*drive[:2]) + abs(drive[2]) * radius
+            scale = max(1.0, speed_bound / (max_speed * 0.8))
+            drive = tuple(component / scale for component in drive)
+            state["moving"] = True
+            for rid in ids:
+                command = drive
+                if rid != leader:
+                    target = formation_target_pose(poses[leader], offsets[leader], offsets[rid])
+                    command = formation_drive_velocity(poses[rid], target, poses[leader], drive, max_speed)
+                self._send_precision_command(pubs[rid], SPORT_CMD["Move"],
+                                             dict(zip(("x", "y", "z"), command)))
 
     def start_lidar_capture(self, robot_id: str, map_obj=None,
                             map_pose=None) -> Future:
@@ -1321,7 +1489,7 @@ class RobotManager(QObject):
             if self._mapping_preview.get(robot_id) is state and not state["received"]:
                 self.mapping_preview_status.emit(robot_id, "no_data")
 
-        def on_cloud(points, frame_id):
+        def on_cloud(points, metadata):
             if self._mapping_preview.get(robot_id) is not state:
                 return
             if not state["received"]:
@@ -1329,7 +1497,7 @@ class RobotManager(QObject):
                 if state["timeout"] is not None:
                     state["timeout"].cancel()
                 self.mapping_preview_status.emit(robot_id, "ready")
-            self.mapping_preview_cloud.emit(robot_id, points, frame_id)
+            self.mapping_preview_cloud.emit(robot_id, points, metadata)
 
         state["callback"] = on_cloud
         try:
@@ -1428,7 +1596,7 @@ class RobotManager(QObject):
                 else:
                     self.live_preview_status.emit(robot_id, "camera", "no_data")
 
-            def cloud_callback(points, _frame_id):
+            def cloud_callback(points, _metadata):
                 if self._live_preview.get(robot_id) is state:
                     self.live_preview_cloud.emit(robot_id, points[::max(1, (len(points) + 4999) // 5000)])
 
@@ -1498,6 +1666,10 @@ class RobotManager(QObject):
                 existing["capture"] = True
                 existing["map"] = map_obj if map_obj is not None else existing["map"]
                 existing["map_pose"] = tuple(map_pose) if map_pose is not None else None
+                existing["frame_id"] = None
+                existing["frames"] = existing["points"] = existing["discarded_frames"] = 0
+                existing["frame_change_reported"] = False
+                existing["capture_started"] = time.monotonic()
                 self.lidar_capture_status.emit(robot_id, existing["map"], True,
                                                _t("已开始采集，请手动绕场移动机器人"))
                 return
@@ -1511,6 +1683,10 @@ class RobotManager(QObject):
         pub = conn.datachannel.pub_sub
         datachannel = conn.datachannel
         lidar_topic = RTC_TOPIC["ULIDAR_ARRAY"]
+        clock_connection, clock = self._lidar_clocks.get(robot_id, (None, None))
+        if clock_connection is not conn:
+            clock = LidarSourceClock()
+            self._lidar_clocks[robot_id] = conn, clock
         session = {
             "conn": conn,
             "datachannel": datachannel,
@@ -1530,17 +1706,27 @@ class RobotManager(QObject):
             "capture": not _preview_only,
             "preview_callbacks": set(),
             "last_preview_emit": 0.0,
+            "capture_started": time.monotonic(),
         }
 
         def on_lidar(message):
-            if self._lidar_sessions.get(robot_id) is not session:
+            if (self._lidar_sessions.get(robot_id) is not session
+                    or self._robots.get(robot_id) is not robot or robot.conn is not conn):
                 return
+            now = time.monotonic()
             try:
-                points, metadata = parse_native_lidar_message(message)
+                points, parsed = parse_native_lidar_message(message)
                 if points is None or len(points) == 0:
                     return
-                frame_id = str(metadata.get("frame_id") or "").lower()
-                now = time.monotonic()
+                source_frame_id = parsed.get("frame_id")
+                frame_id = str(source_frame_id or "").strip().lower()
+                metadata = clock.observe(
+                    frame_id=frame_id, source_frame_id=source_frame_id,
+                    stamp=parsed.get("stamp"), pose=parsed.get("pose"),
+                    received=now, connection=conn)
+                if metadata is None:
+                    logger.debug("[%s] Dropped replayed LiDAR stamp %r", robot.name, parsed.get("stamp"))
+                    return
                 if session["preview_callbacks"] and now - session["last_preview_emit"] >= 0.25:
                     session["last_preview_emit"] = now
                     step = max(1, (len(points) + 19999) // 20000)
@@ -1548,12 +1734,15 @@ class RobotManager(QObject):
                     preview_points.setflags(write=False)
                     for preview_callback in tuple(session["preview_callbacks"]):
                         try:
-                            preview_callback(preview_points, frame_id)
+                            preview_callback(preview_points, metadata)
                         except Exception:
                             logger.debug("[%s] 点云预览回调失败", robot.name, exc_info=True)
                 if session["preview_only"]:
                     session["frames"] += 1
                     session["points"] += len(points)
+                    return
+                if (metadata.captured_monotonic is not None
+                        and metadata.captured_monotonic < session["capture_started"]):
                     return
                 world_frame = frame_id in {"odom", "map", "world"}
                 if not world_frame:
@@ -1576,6 +1765,13 @@ class RobotManager(QObject):
                 if getattr(session["map"], "coordinate_frame", None) is None:
                     session["map"].coordinate_frame = frame_id
                 session["map"].add_frame(points, pose=session["map_pose"])
+                diagnostics = metadata.diagnostics()
+                previous_capture = getattr(session["map"], "capture_metadata", {})
+                session["map"].capture_metadata = {
+                    "first": previous_capture.get("first", diagnostics),
+                    "last": diagnostics,
+                    "source_frames": session["frames"] + 1,
+                }
                 session["frames"] += 1
                 session["points"] += len(points)
                 if session["frames"] == 1 and session["discarded_frames"]:
@@ -2361,6 +2557,10 @@ class RobotManager(QObject):
         if not go2_robots:
             return
 
+        if set(robot_ids).intersection(self._relative_position_hold_robots.get("manual", ())):
+            await self._stop_relative_position_hold_async("manual")
+            self.relative_position_failed.emit("manual", _t("已停止移动"))
+
         names = [r.name for r in go2_robots]
         self._log(f"停止动作 → {', '.join(names)}")
 
@@ -2429,6 +2629,8 @@ class RobotManager(QObject):
             raise RuntimeError(_t("未连接"))
         if robot_id in self._precision_move_tasks:
             raise RuntimeError(_t("该机器人已有精细移动在执行"))
+        if robot_id in self._relative_position_hold_robots.get("manual", ()):
+            raise RuntimeError(_t("设备已参与其他相对位置保持"))
 
         conn = robot.conn
         pub = conn.datachannel.pub_sub
@@ -2521,7 +2723,8 @@ class RobotManager(QObject):
 
     async def _send_joystick_async(self, robot_ids: List[str],
                                    lx: float, ly: float, rx: float, ry: float):
-        robot_ids = [rid for rid in robot_ids if rid not in self._precision_move_tasks]
+        reserved = self._relative_position_hold_robots.get("manual", ())
+        robot_ids = [rid for rid in robot_ids if rid not in self._precision_move_tasks and rid not in reserved]
         is_moving = (abs(lx) > 0.01 or abs(ly) > 0.01 or abs(rx) > 0.01)
         # 如果有 Go2 需要恢复行走姿态，先批量发 RecoveryStand
         if is_moving:
@@ -2546,7 +2749,8 @@ class RobotManager(QObject):
 
         payload = {"lx": lx, "ly": ly, "rx": rx, "ry": ry, "keys": 0}
         for robot_id in robot_ids:
-            if robot_id in self._precision_move_tasks:
+            if (robot_id in self._precision_move_tasks or
+                    robot_id in self._relative_position_hold_robots.get("manual", ())):
                 continue
             robot = self._robots.get(robot_id)
             if not robot or robot.status != STATUS_CONNECTED or not robot.conn:

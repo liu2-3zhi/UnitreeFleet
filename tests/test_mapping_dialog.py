@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from concurrent.futures import Future
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotManager
+from lidar_frames import LidarFrameMetadata
 from lidar_mapping import PointCloudMap
 from mapping_dialog import GroundCloudCanvas, MappingDialog
 
@@ -27,6 +29,7 @@ class MappingDialogTests(unittest.TestCase):
 
     def setUp(self):
         self.manager = RobotManager()
+        self._test_source_ns = 0
         self.archive = self.enterContext(patch("mapping_dialog.PointCloudArchive", autospec=True)).return_value
         self.dialog = MappingDialog(self.manager)
 
@@ -62,6 +65,7 @@ class MappingDialogTests(unittest.TestCase):
     def _add_mock_robot(self, robot_id="go2", name="Go2"):
         self.manager.robots[robot_id] = SimpleNamespace(
             id=robot_id, display_name=name, robot_type=ROBOT_TYPE_GO2, status=STATUS_CONNECTED,
+            conn=None,
         )
         self.addCleanup(self.manager.robots.pop, robot_id)
         self.dialog._refresh_targets()
@@ -183,7 +187,7 @@ class MappingDialogTests(unittest.TestCase):
                 patch.object(self.manager, "start_lidar_capture") as capture:
             self.dialog._preview_btn.click()
             preview.assert_called_once_with({"go2"})
-            self.manager.mapping_preview_cloud.emit("go2", points, "odom")
+            self.manager.mapping_preview_cloud.emit("go2", points, self._frame("go2"))
             np.testing.assert_array_equal(self.dialog._mark_canvas._points, points)
             self.dialog._preview_btn.click()
             preview.assert_called_with([])
@@ -331,6 +335,20 @@ class MappingDialogTests(unittest.TestCase):
         np.testing.assert_allclose(poses["b"], results[0], atol=1e-9)
         np.testing.assert_allclose(poses["c"], (1, 4, 0.3, 0), atol=1e-9)
 
+        dialog._reference_combo.setCurrentIndex(dialog._reference_combo.findData("a"))
+        dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData("c"))
+        dialog._set_pair_options(("a", "c"), ((2.0, 4.0, 0.3, 0.0),), "bad-loop", refined=True)
+        with self.assertLogs("unitree.mapping", "INFO") as logs:
+            dialog._confirm_pair()
+        self.assertIn("consistent=False translation_m=1.000", "\n".join(logs.output))
+        self.assertIn("闭环偏差过大", dialog._status.text())
+        dialog._set_pair_options(("a", "c"), ((1.04, 4.0, 0.3, 0.02),), "good-loop", refined=True)
+        dialog._confirm_pair()
+        self.assertIn("闭环校验通过", dialog._status.text())
+        self.assertEqual(set(dialog._pair_edges), {("a", "b"), ("b", "c")})
+        dialog._reference_combo.setCurrentIndex(dialog._reference_combo.findData("b"))
+        dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData("c"))
+
         dialog._landmarks = {rid: [(0, 0, 0), (1, 0, 0)] for rid in ("a", "b", "c")}
         with patch("mapping_dialog.refine_planar_alignment", return_value=(1, 0, 0, 0)) as refine:
             dialog._compare_btn.click()
@@ -380,12 +398,21 @@ class MappingDialogTests(unittest.TestCase):
         dialog._update_mark_views()
         return poses
 
-    def _feed_motion_frames(self, point):
+    def _frame(self, rid, *, captured=None, received=None, source_ns=None):
+        now = monotonic()
+        self._test_source_ns += 1
+        source_ns = self._test_source_ns if source_ns is None else source_ns
+        return LidarFrameMetadata(
+            "odom", source_ns, "device", source_ns, now if received is None else received,
+            now if captured is None else captured, None,
+            getattr(self.manager.robots[rid], "conn", None))
+
+    def _feed_motion_frames(self, point, *, captured=None):
         cloud = np.repeat(np.array([point]), 40, axis=0)
         cloud[:, 1] += np.arange(40) * 0.1
         for _ in range(4):
             for rid in ("a", "b"):
-                self.dialog._on_preview_cloud(rid, cloud, "odom")
+                self.dialog._on_preview_cloud(rid, cloud, self._frame(rid, captured=captured))
 
     def test_move_localization_reads_both_samples_and_selects_a_pose_automatically(self):
         poses = self._prepare_motion_candidates()
@@ -404,13 +431,18 @@ class MappingDialogTests(unittest.TestCase):
             dialog._localize_btn.click()
             preview.assert_called_once_with({"a", "b"})
             move.assert_not_called()
+            self._feed_motion_frames((9.0, 0.0, 0.0), captured=dialog._motion.collect_after - 0.01)
+            self.assertEqual(dialog._preview_history, {})
             self._feed_motion_frames((1.0, 0.0, 0.0))
             dialog._poll_operation()
             self.assertEqual(move.call_args.args, ("b", -0.4, 0))
             self._feed_motion_frames((9.0, 0.0, 0.0))
             moved.set_result(None)
             dialog._poll_operation()
-            dialog._motion.collect_after = 0
+            self._feed_motion_frames((9.0, 0.0, 0.0), captured=dialog._motion.collect_after - 0.01)
+            self.assertEqual(dialog._preview_history, {})
+            # Advance the simulated scan boundary to avoid sleeping through the real settle delay.
+            dialog._motion.collect_after = monotonic()
             self._feed_motion_frames((2.0, 0.0, 0.0))
             dialog._poll_operation()
             if dialog._alignment_future is not None:
@@ -501,6 +533,12 @@ class MappingDialogTests(unittest.TestCase):
         self.assertFalse(observed)
         for cloud in self.dialog._capture_maps.values():
             cloud.coordinate_frame = "odom"
+        previous_connection = object()
+        self.dialog._calibration_connections["go2-b"] = previous_connection
+        self.dialog._apply_alignment()
+        self.assertFalse(observed)
+        self.assertIsNone(self.manager.ground_alignment)
+        del self.dialog._calibration_connections["go2-b"]
         self.dialog._apply_alignment()
 
         self.assertEqual(len(observed), 1)

@@ -112,6 +112,22 @@ def formation_velocity(current_pose: Sequence[float], target_pose: Sequence[floa
     return forward, lateral, yaw_speed
 
 
+def formation_drive_velocity(current_pose, target_pose, reference_pose,
+                             reference_velocity, max_speed):
+    """Combine rigid formation feedforward with a bounded body-frame correction."""
+    forward, lateral, turn = reference_velocity
+    reference_yaw = reference_pose[2]
+    cosine, sine = math.cos(reference_yaw), math.sin(reference_yaw)
+    dx, dy = target_pose[0] - reference_pose[0], target_pose[1] - reference_pose[1]
+    vx = cosine * forward - sine * lateral - turn * dy
+    vy = sine * forward + cosine * lateral + turn * dx
+    cosine, sine = math.cos(current_pose[2]), math.sin(current_pose[2])
+    adjust_x, adjust_y, adjust_turn = formation_velocity(current_pose, target_pose)
+    vx, vy = cosine * vx + sine * vy + adjust_x, -sine * vx + cosine * vy + adjust_y
+    scale = max(1.0, math.hypot(vx, vy) / max_speed)
+    return vx / scale, vy / scale, max(-0.6, min(0.6, turn + adjust_turn))
+
+
 __all__ = [
     "estimate_ground_pose",
     "formation_target_pose",

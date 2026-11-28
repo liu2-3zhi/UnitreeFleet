@@ -157,6 +157,20 @@ _EN: dict[str, str] = {
     "显示实时点云": "Show live point clouds",
     "定格点云": "Freeze point clouds",
     "正在等待实时点云…": "Waiting for live point clouds…",
+    "保持相对位置": "Hold formation",
+    "点云校准": "Calibrate point clouds",
+    "已校准": "Calibrated",
+    "请先校准当前选中的所有 Go2": "Calibrate all selected Go2 robots first.",
+    "已确认点云校准，可用于主界面多机控制和编排。":
+        "Point-cloud calibration confirmed for group control and choreography.",
+    "正在等待所有 Go2 的有效位姿反馈…": "Waiting for pose feedback from all Go2 robots…",
+    "相对位置保持需要所有设备已连接": "Formation control requires all robots to be connected.",
+    "相对位置保持设备连接已变化": "A robot connection changed during formation control.",
+    "相对位置保持缺少位姿反馈": "Formation control lost pose feedback.",
+    "相对位置保持已停止": "Formation control stopped",
+    "保持相对位置已停止：{error}": "Formation control stopped: {error}",
+    "已收到位姿，正在使用 {lidar} 台设备的雷达定位数据保持相对位置。":
+        "Holding formation using pose feedback from {lidar} robots.",
     "已定格 {count} 台设备的点云": "Point clouds frozen for {count} robots",
     "已收到 {count}/{total} 台设备的实时点云": "Live point clouds received from {count}/{total} robots",
     "{name} 暂无可用点云": "No point cloud available from {name}",
@@ -223,6 +237,12 @@ _EN: dict[str, str] = {
     "移动定位需要两台设备都有足够的点云":
         "Motion localization needs enough points from both robots.",
     "移动定位中断：设备坐标系已变化": "Motion localization stopped because a coordinate frame changed.",
+    "移动定位中断：设备采集时间基准已变化": "Motion localization stopped because a device changed its capture clock.",
+    "设备连接已变化，请重新预览并配准": "A device connection changed. Refresh the previews and run registration again.",
+    "闭环校验通过，偏差 {distance:.2f} m、{angle:.1f}°":
+        "Loop check passed with a difference of {distance:.2f} m and {angle:.1f}°.",
+    "闭环偏差过大（{distance:.2f} m、{angle:.1f}°），请检查本组和已有配准":
+        "Loop difference is too large ({distance:.2f} m, {angle:.1f}°). Check this pair and the existing registrations.",
     "移动定位超时：未收到两台设备的点云": "Motion localization timed out waiting for both point clouds.",
     "移动停止确认失败": "Could not confirm the movement stopped.",
     "移动定位已取消": "Motion localization canceled.",

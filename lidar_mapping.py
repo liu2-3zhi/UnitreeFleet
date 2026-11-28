@@ -276,6 +276,9 @@ def _neighbor_index(target: np.ndarray):
     except ImportError as exc:
         raise RuntimeError("OpenCV is required for point-cloud registration") from exc
 
+    # FLANN's randomized tree construction otherwise makes candidate ordering
+    # vary between repeated calibration attempts in the same process.
+    cv2.setRNGSeed(0)
     return cv2.flann_Index(
         np.ascontiguousarray(target, dtype=np.float32),
         dict(algorithm=1, trees=4),
@@ -666,6 +669,15 @@ def _registration_sample(points, limit):
     return points[np.linspace(0, len(points) - 1, limit, dtype=np.int64)]
 
 
+def _project_registration_structure(points, heights):
+    # A broad ground sample makes the ground-relative height cutoff and dZ usable.
+    if np.count_nonzero(np.abs(heights) <= 0.04) < max(30, len(points) * 0.20):
+        return np.empty((0, 3))
+    structure = points[heights >= 0.055].copy()
+    structure[:, 2] = 0.0
+    return _registration_sample(voxel_downsample(structure, 0.10), 2400)
+
+
 def _new_localization_structure(before, after):
     ground = float(np.quantile(before[:, 2], 0.10))
     elevated = after[after[:, 2] > ground + 0.10]
@@ -771,7 +783,8 @@ def estimate_planar_candidates(
     """Return up to four plausible source-to-target poses ordered by match score.
 
     Coarse searches use several height bands so a dense floor or taller objects
-    seen by only one device cannot suppress lower shared features.
+    seen by only one device cannot suppress lower shared features. A projected
+    structure search can match the same walls observed at different heights.
     Multiple poses represent distinct matches with similar geometric support.
     """
     started = time.perf_counter()
@@ -863,6 +876,39 @@ def estimate_planar_candidates(
             (time.perf_counter() - search_started) * 1000,
         )
 
+    structure_search = False
+    if best_feature_overlap < 0.38:
+        source_structure = _project_registration_structure(source_bands, source_heights)
+        target_structure = _project_registration_structure(target_bands, target_heights)
+        if min(len(source_structure), len(target_structure)) >= 30:
+            seeds, translation_limit = _registration_seeds(
+                cv2, source_structure[:, :2], target_structure[:, :2], limit=6)
+            seed_count += len(seeds)
+            structure_matches = []
+            for x, y, yaw in seeds:
+                planar = register_planar_frame(
+                    source_structure, target_structure, (x, y, 0.0, yaw),
+                    max_translation_correction=translation_limit,
+                    max_yaw_correction=math.radians(16),
+                )
+                if planar is None:
+                    continue
+                refined_count += 1
+                score = _registration_overlap(
+                    _transform_points(source_structure, planar), target_structure, distance_limit=0.18)
+                pose = (planar[0], planar[1], dz, planar[3])
+                overlap = _registration_overlap(_transform_points(source, pose), target)
+                best_overlap = max(best_overlap, overlap)
+                if score >= 0.45 and overlap >= 0.12:
+                    structure_matches.append((overlap, score, pose))
+            if structure_matches:
+                refined = structure_matches
+                structure_search = True
+            logger.debug(
+                "点云俯视结构 attempt=%s source_cells=%d target_cells=%d seeds=%d overlap_passed=%d",
+                attempt, len(source_structure), len(target_structure), len(seeds), len(structure_matches),
+            )
+
     if not refined:
         if refined_count:
             reason = "weak_overlap"
@@ -878,7 +924,8 @@ def estimate_planar_candidates(
     # Overlap across different views of a floor can favor the wrong crop.
     # Give a strong shared feature match more weight than coverage of the floor.
     feature_weight = 1.5 if max(features for _, features, _ in refined) >= 0.38 else 0.0
-    ranked = sorted(((overlap + feature_weight * features, pose, overlap, features)
+    overlap_weight = 0.5 if structure_search else 1.0
+    ranked = sorted(((overlap_weight * overlap + feature_weight * features, pose, overlap, features)
                      for overlap, features, pose in refined), reverse=True)
     best_score = ranked[0][0]
     source_anchor = np.array([[*source_center, 0.0]])
@@ -895,8 +942,9 @@ def estimate_planar_candidates(
         distinct.append((center, (*pose[:3], yaw)))
         logger.debug(
             "点云配准候选 attempt=%s candidate=%d score=%.3f overlap=%.3f "
-            "feature_overlap=%.3f x_m=%.3f y_m=%.3f z_m=%.3f yaw_deg=%.2f",
-            attempt, len(distinct), score, overlap, features, *pose[:3], math.degrees(yaw),
+            "feature_overlap=%.3f feature_source=%s x_m=%.3f y_m=%.3f z_m=%.3f yaw_deg=%.2f",
+            attempt, len(distinct), score, overlap, features, "projected" if structure_search else "height_bands",
+            *pose[:3], math.degrees(yaw),
         )
         if len(distinct) == 4:
             break

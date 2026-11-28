@@ -171,7 +171,7 @@ class LivePreviewTests(unittest.TestCase):
         self.manager.robots[second.id] = second
         mapping_frames = []
         self.manager.mapping_preview_cloud.connect(
-            lambda rid, points, frame_id: mapping_frames.append((rid, points, frame_id)),
+            lambda rid, points, frame: mapping_frames.append((rid, points, frame.frame_id)),
             Qt.ConnectionType.DirectConnection)
         self.manager.set_live_preview(first.id).result(timeout=2)
 
