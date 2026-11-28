@@ -171,11 +171,11 @@ let camera = topCamera;
 const axesCanvas = document.getElementById("orientation-axes");
 const axesContext = axesCanvas.getContext("2d");
 const axesColors = {axes_palette_json};
-const axesDirections = [
-  new THREE.Vector3(1, 0, 0),
-  new THREE.Vector3(0, 0, -1),
-  new THREE.Vector3(0, 1, 0)
-];
+// Native X is up, Y is right, and Z is toward the camera in the top view.
+const nativeToScene = (x, y, z) => [y, z, -x];
+const axesDirections = [[1, 0, 0], [0, 1, 0], [0, 0, 1]].map(
+  axis => new THREE.Vector3(...nativeToScene(...axis))
+);
 const axesScale = Math.min(window.devicePixelRatio || 1, 2);
 axesCanvas.width = Math.round(76 * axesScale);
 axesCanvas.height = Math.round(72 * axesScale);
@@ -189,11 +189,11 @@ let minZ = Infinity;
 let maxZ = -Infinity;
 let boundingRadius = 0.001;
 for (let index = 0; index < POINTS.length; index++) {{
-  const point = POINTS[index];
-  const displayPoint = [point[0], point[2], -point[1]];
+  const z = POINTS[index][2];
+  const displayPoint = nativeToScene(...POINTS[index]);
   positions.set(displayPoint, index * 3);
-  minZ = Math.min(minZ, point[2]);
-  maxZ = Math.max(maxZ, point[2]);
+  minZ = Math.min(minZ, z);
+  maxZ = Math.max(maxZ, z);
   boundingRadius = Math.max(boundingRadius, Math.hypot(...displayPoint));
 }}
 if (!POINTS.length) boundingRadius = 1;
@@ -222,7 +222,7 @@ geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
 const material = new THREE.PointsMaterial({{size: 3, vertexColors: true, sizeAttenuation: false}});
 scene.add(new THREE.Points(geometry, material));
 const sceneAxes = new THREE.AxesHelper(extent * 0.35);
-sceneAxes.rotation.x = -Math.PI / 2;
+sceneAxes.geometry.applyMatrix4(new THREE.Matrix4().makeBasis(...axesDirections));
 sceneAxes.setColors(...axesColors.map(color => new THREE.Color(color)));
 scene.add(sceneAxes);
 const TOP_PITCH = Math.PI / 2;

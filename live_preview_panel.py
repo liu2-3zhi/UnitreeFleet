@@ -230,8 +230,9 @@ class _PreviewSurface(QWidget):
     def _camera_directions(self, values):
         yaw, pitch = self._yaw, self._pitch
         cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
-        horizontal = values[:, 0] * cos_yaw - values[:, 1] * sin_yaw
-        forward = values[:, 0] * sin_yaw + values[:, 1] * cos_yaw
+        # Use +X as screen-up and +Y as screen-right in the initial top view.
+        horizontal = values[:, 1] * cos_yaw - values[:, 0] * sin_yaw
+        forward = values[:, 1] * sin_yaw + values[:, 0] * cos_yaw
         cos_pitch, sin_pitch = (0.0, 1.0) if self._is_top_view() else (math.cos(pitch), math.sin(pitch))
         vertical = values[:, 2] * cos_pitch + forward * sin_pitch
         depth = forward * cos_pitch - values[:, 2] * sin_pitch

@@ -128,14 +128,18 @@ def test_default_top_view_sees_higher_points_in_front():
     app = QApplication.instance() or QApplication([])
     surface = _PreviewSurface("点云")
     surface.resize(320, 180)
-    points = np.array([[1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    points = np.array([
+        [1.0, 1.0, -1.0], [1.0, 1.0, 1.0],
+        [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0],
+    ])
 
     pixels, depths, _radius = surface._project(points)
     assert surface._pitch == pytest.approx(math.pi / 2)
     assert pixels[0] == pytest.approx(pixels[1])
     assert depths[1] < depths[0]
-    assert pixels[2, 0] > 160 and pixels[2, 1] == pytest.approx(90)
-    assert pixels[3, 0] == pytest.approx(160) and pixels[3, 1] < 90
+    assert pixels[2, 0] == pytest.approx(160) and pixels[2, 1] < 90
+    assert pixels[3, 0] > 160 and pixels[3, 1] == pytest.approx(90)
+    assert pixels[4, 0] < 160 and pixels[4, 1] == pytest.approx(90)
     surface.close()
 
 
@@ -163,8 +167,8 @@ def test_orientation_axes_follow_projection_and_hide_z_from_top_view():
     app.processEvents()
 
     directions = surface._orientation_directions()
-    assert directions[0] == pytest.approx([1.0, 0.0, 0.0])
-    assert directions[1] == pytest.approx([0.0, -1.0, 0.0])
+    assert directions[0] == pytest.approx([0.0, -1.0, 0.0])
+    assert directions[1] == pytest.approx([1.0, 0.0, 0.0])
     assert directions[2] == pytest.approx([0.0, 0.0, -1.0])
     def renders_z_axis():
         image = surface.grab().toImage()

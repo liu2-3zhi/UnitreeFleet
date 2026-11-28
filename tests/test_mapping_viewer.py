@@ -51,7 +51,10 @@ class MappingViewerTests(unittest.TestCase):
     def test_html_uses_unitree_axes_pixel_points_and_event_driven_render(self):
         html = build_point_cloud_html([(1, 2, 3)], title="Axes")
 
-        self.assertIn("const displayPoint = [point[0], point[2], -point[1]]", html)
+        self.assertIn("const nativeToScene = (x, y, z) => [y, z, -x]", html)
+        self.assertIn("nativeToScene(...POINTS[index])", html)
+        self.assertIn("new THREE.Vector3(...nativeToScene(...axis))", html)
+        self.assertIn("sceneAxes.geometry.applyMatrix4(new THREE.Matrix4().makeBasis(...axesDirections))", html)
         self.assertIn("size: 3, vertexColors: true, sizeAttenuation: false", html)
         self.assertIn("window.addEventListener(\"resize\", requestRender)", html)
         self.assertNotIn("renderer.render(scene, camera); requestAnimationFrame(render)", html)
