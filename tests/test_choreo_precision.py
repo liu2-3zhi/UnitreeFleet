@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication
 
 with patch.object(logging.handlers, "RotatingFileHandler", return_value=logging.NullHandler()):
-    from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotInfo, RobotManager
+    from backend import ROBOT_TYPE_G1, ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotInfo, RobotManager
 
 from choreography import ChoreoEditorDialog, ChoreoPlayerDialog, ChoreoScript, ChoreoStep, ChoreoTrack
 
@@ -64,6 +64,53 @@ class ChoreoPrecisionTests(unittest.TestCase):
         self.assertIn("设备乙", editor._track_list.item(0).text())
         self.assertIn("设备甲", editor._timeline._track_labels[1])
         self.assertNotIn("设备甲", str(editor._script.to_dict()))
+
+    def test_editor_swaps_adjacent_same_type_track_actions(self):
+        self.script.tracks[1].steps.append(ChoreoStep("wait", 0, "Second on B", 250))
+        with patch.object(self.manager, "fetch_audio_list"):
+            editor = ChoreoEditorDialog(self.manager, initial_script=self.script,
+                                        ordered_robots=self.robots)
+        editor._track_list.setCurrentRow(1)
+        editor._step_list.setCurrentRow(1)
+        self.assertTrue(editor._track_up_btn.isEnabled())
+        self.assertFalse(editor._track_down_btn.isEnabled())
+
+        editor._track_up_btn.click()
+
+        self.assertEqual(editor._script.tracks[0].steps[0].label, "Step on B")
+        self.assertEqual(editor._script.tracks[0].steps[1].label, "Second on B")
+        self.assertEqual(editor._script.tracks[1].steps[0].label, "First")
+        self.assertEqual(editor._track_list.currentRow(), 0)
+        self.assertEqual(editor._step_list.currentRow(), 1)
+        self.assertIn("A", editor._track_list.item(0).text())
+        self.assertIn("B", editor._track_list.item(1).text())
+        self.assertFalse(editor._track_up_btn.isEnabled())
+        self.assertTrue(editor._track_down_btn.isEnabled())
+        self.assertTrue(editor._is_dirty)
+        saved_tracks = ChoreoScript.from_dict(editor._script.to_dict()).tracks
+        self.assertEqual(saved_tracks[0].steps[0].label, "Step on B")
+        self.assertEqual(saved_tracks[0].steps[1].label, "Second on B")
+
+        editor._track_down_btn.click()
+        self.assertEqual(editor._script.tracks[0].steps[0].label, "First")
+        self.assertEqual(editor._script.tracks[1].steps[0].label, "Step on B")
+        self.assertEqual(editor._script.tracks[1].steps[1].label, "Second on B")
+
+    def test_editor_does_not_swap_different_robot_types(self):
+        self.script.tracks[1].robot_type = ROBOT_TYPE_G1
+        self.robots[1].robot_type = ROBOT_TYPE_G1
+        with patch.object(self.manager, "fetch_audio_list"):
+            editor = ChoreoEditorDialog(self.manager, initial_script=self.script,
+                                        ordered_robots=self.robots)
+        before = [track.steps[0].label for track in editor._script.tracks]
+        editor._track_list.setCurrentRow(1)
+
+        self.assertFalse(editor._track_up_btn.isEnabled())
+        self.assertFalse(editor._track_down_btn.isEnabled())
+        editor._move_track(-1)
+
+        self.assertEqual([track.steps[0].label for track in editor._script.tracks], before)
+        self.assertFalse(editor._is_dirty)
 
     def test_precision_speed_is_saved_and_restored(self):
         self.script.tracks[0].steps.append(ChoreoStep(

@@ -897,6 +897,19 @@ class ChoreoEditorDialog(QDialog):
         add_row.addWidget(add_g1_btn)
         gv.addLayout(add_row)
 
+        swap_row = QHBoxLayout()
+        self._track_up_btn = QPushButton(tr("↑ 交换上方"))
+        self._track_down_btn = QPushButton(tr("↓ 交换下方"))
+        for button in (self._track_up_btn, self._track_down_btn):
+            button.setStyleSheet(_BTN)
+            button.setFixedHeight(28)
+            button.setToolTip(tr("与相邻同类型设备交换整条动作序列"))
+        self._track_up_btn.clicked.connect(self._track_up)
+        self._track_down_btn.clicked.connect(self._track_down)
+        swap_row.addWidget(self._track_up_btn)
+        swap_row.addWidget(self._track_down_btn)
+        gv.addLayout(swap_row)
+
         btn_row = QHBoxLayout()
         del_btn = QPushButton(tr("删除选中轨道"))
         del_btn.setStyleSheet(_DANGER)
@@ -1468,8 +1481,8 @@ class ChoreoEditorDialog(QDialog):
     def _devices_in_order(self) -> List[RobotInfo]:
         return list(self._get_ordered_robots() or []) if self._get_ordered_robots else self._ordered_robots
 
-    def _refresh_track_list(self):
-        prev = self._track_list.currentRow()
+    def _refresh_track_list(self, selected_row: Optional[int] = None):
+        prev = self._track_list.currentRow() if selected_row is None else selected_row
         self._track_list.clear()
         robots = self._devices_in_order()
         labels = []
@@ -1487,6 +1500,46 @@ class ChoreoEditorDialog(QDialog):
         self._timeline.set_track_labels(labels)
         if 0 <= prev < self._track_list.count():
             self._track_list.setCurrentRow(prev)
+        self._update_track_move_buttons()
+
+    def _update_track_move_buttons(self):
+        idx = self._track_list.currentRow()
+        if not 0 <= idx < len(self._script.tracks):
+            self._track_up_btn.setEnabled(False)
+            self._track_down_btn.setEnabled(False)
+            return
+        track_type = self._script.tracks[idx].robot_type
+        self._track_up_btn.setEnabled(
+            idx > 0 and self._script.tracks[idx - 1].robot_type == track_type)
+        self._track_down_btn.setEnabled(
+            idx + 1 < len(self._script.tracks)
+            and self._script.tracks[idx + 1].robot_type == track_type)
+
+    def _track_up(self):
+        self._move_track(-1)
+
+    def _track_down(self):
+        self._move_track(1)
+
+    def _move_track(self, offset: int):
+        idx = self._track_list.currentRow()
+        target = idx + offset
+        if (idx < 0 or target < 0 or target >= len(self._script.tracks)
+                or self._script.tracks[idx].robot_type != self._script.tracks[target].robot_type):
+            return
+
+        selected_step = self._step_list.currentRow()
+        self._script.tracks[idx], self._script.tracks[target] = (
+            self._script.tracks[target], self._script.tracks[idx])
+        renumber_tracks(self._script)
+        self._is_dirty = True
+        self._sel_track_idx = target
+        self._sel_step_idx = selected_step
+        self._refresh_track_list(target)
+        if selected_step >= 0 and selected_step < self._step_list.count():
+            self._step_list.setCurrentRow(selected_step)
+        self._timeline.set_script(self._script)
+        self._timeline.set_selection(target, self._step_list.currentRow())
 
     def _on_track_select(self, idx: int):
         self._sel_track_idx = idx
@@ -1496,6 +1549,7 @@ class ChoreoEditorDialog(QDialog):
         self._refresh_step_list()
         self._timeline.set_selection(idx, -1)
         self._update_action_tabs()
+        self._update_track_move_buttons()
 
     def _update_action_tabs(self):
         """根据当前选中轨道的 robot_type 显示/隐藏对应的动作选项卡。"""
