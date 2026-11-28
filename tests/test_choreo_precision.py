@@ -1,5 +1,6 @@
 import logging
 import logging.handlers
+import math
 import os
 import unittest
 from concurrent.futures import Future
@@ -7,7 +8,7 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QComboBox, QDialog, QTableWidget
 
 with patch.object(logging.handlers, "RotatingFileHandler", return_value=logging.NullHandler()):
     from backend import ROBOT_TYPE_G1, ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotInfo, RobotManager
@@ -113,6 +114,31 @@ class ChoreoPrecisionTests(unittest.TestCase):
         self.assertAlmostEqual(markers[1]["y_m"], -0.4)
         self.assertAlmostEqual(markers[1]["yaw_rad"], 0.3)
         self.assertTrue(editor._script.relative_position["enabled"])
+
+    def test_ground_marker_dialog_edits_heading_for_third_device(self):
+        third_robot = RobotInfo("2", "C", ROBOT_TYPE_GO2)
+        editor = ChoreoEditorDialog(
+            self.manager, ordered_robots=[*self.robots, third_robot])
+        self.addCleanup(editor.deleteLater)
+        settings = editor._script.relative_position
+        settings["ground_markers"][2]["yaw_rad"] = math.pi / 2
+
+        def accept_markers(dialog):
+            table = dialog.findChild(QTableWidget)
+            self.assertEqual(table.rowCount(), 3)
+            self.assertIn(third_robot.name, table.item(2, 0).text())
+            heading = table.cellWidget(2, 4)
+            self.assertAlmostEqual(heading.value(), 90.0)
+            heading.setValue(-45.0)
+            reference = dialog.findChild(QComboBox)
+            reference.setCurrentIndex(reference.findData(2))
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(QDialog, "exec", new=accept_markers):
+            editor._edit_relative_position_markers()
+
+        self.assertEqual(settings["reference_track"], 2)
+        self.assertAlmostEqual(settings["ground_markers"][2]["yaw_deg"], -45.0)
 
     def test_alignment_load_rejects_partial_device_set(self):
         self.manager.set_ground_alignment("0", {"0": (0, 0, 0, 0)}, {"0": "map"})
