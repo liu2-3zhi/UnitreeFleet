@@ -31,18 +31,6 @@ from PyQt6.QtGui import QImage
 # ──────────────────────────────────────────────────────────
 # 路径：让 PyInstaller 打包后也能找到库
 # ──────────────────────────────────────────────────────────
-# PyInstaller 打包后 __file__ 指向 _internal/ 子目录，
-# 而 .exe 和 choreo_auto/、logs/ 等在上一层。
-# getattr(sys, '_MEIPASS', None) 在打包环境下指向解压的临时目录。
-def _app_root() -> str:
-    """返回应用根目录：开发时 = 脚本所在目录，打包后 = .exe 所在目录。"""
-    if getattr(sys, 'frozen', False):
-        # PyInstaller 打包后，sys.executable 是 .exe 的绝对路径
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.abspath(__file__))
-
-APP_ROOT = _app_root()
-
 _LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "unitree_webrtc_connect-master")
 if _LIB_DIR not in sys.path:
@@ -53,6 +41,7 @@ from unitree_webrtc_connect.constants import RTC_TOPIC, SPORT_CMD, VUI_COLOR, AU
 from unitree_webrtc_connect.util import get_nested_field
 
 from i18n import tr as _t
+from log_archive import LOG_DIR
 from precision_motion import (
     PRECISION_MAX_ANGLE_DEG, PRECISION_MAX_DISTANCE_M, PRECISION_MAX_SPEED_MPS,
     PRECISION_MIN_SPEED_MPS, PrecisionMotion, read_pose,
@@ -82,9 +71,8 @@ except ImportError:
 # ──────────────────────────────────────────────────────────
 # 日志系统：同时输出到控制台 + 滚动日志文件
 # ──────────────────────────────────────────────────────────
-_LOG_DIR  = os.path.join(APP_ROOT, "logs")
-os.makedirs(_LOG_DIR, exist_ok=True)
-_LOG_FILE = os.path.join(_LOG_DIR, "app.log")
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+_LOG_FILE = str(LOG_DIR / "app.log")
 
 # 根 logger
 _root_logger = logging.getLogger()

@@ -26,13 +26,6 @@ if sys.platform == "win32":
     import asyncio
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
-# ── 日志系统在 backend.py 导入时自动初始化（RotatingFileHandler）──
-# 这里只确保 import backend 触发日志初始化，不再手动 basicConfig
-# （避免重复添加 handler）
-
-# ── 提前 import backend 触发文件日志 handler 注册 ──
-import backend  # noqa: F401  (side-effect: sets up RotatingFileHandler)
-
 # ── Qt 高 DPI 适配（必须在 QApplication 之前）──
 os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
 
@@ -40,13 +33,24 @@ from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont
 
+from log_archive import LOG_DIR, archive_previous_logs
+
 _startup_logger = logging.getLogger("unitree.app")
 
 
 def main():
+    # backend installs the log handler when imported.
+    archive_error = None
+    try:
+        archive_previous_logs(LOG_DIR)
+    except OSError as exc:
+        archive_error = exc
+
     # 先初始化 i18n（读配置里的 language）—— 必须在 MainWindow 构造前
     from backend import ConfigManager
     import i18n
+    if archive_error is not None:
+        _startup_logger.warning("归档旧日志失败：%s", archive_error)
     _cfg = ConfigManager()
     i18n.set_language(_cfg.get_language())
 
