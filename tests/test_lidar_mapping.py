@@ -69,6 +69,37 @@ class LidarMappingTests(unittest.TestCase):
             self.assertIsNone(register_planar_frame(line, line, (0.0, 0.0, 0.0, 0.0)))
         self.assertIn("reason=degenerate_geometry", "\n".join(logs.output))
 
+    def test_fine_registration_aligns_walls_despite_different_dense_floor_crops(self):
+        from lidar_mapping import refine_planar_alignment
+
+        rng = np.random.default_rng(42)
+
+        def scan(floor_left, floor_right, wall_left, wall_right):
+            floor = rng.uniform((floor_left, -4, -0.009), (floor_right, 4, 0.009), (11000, 3))
+            side_wall = rng.uniform((wall_left, 1.82, 0.12), (wall_right, 1.834, 2.0), (900, 3))
+            cross_wall = rng.uniform((2.27, -0.5, 0.2), (2.283, 1.75, 1.9), (330, 3))
+            return np.concatenate((floor, side_wall, cross_wall))
+
+        pose = (1.7, -0.85, 0.12, math.radians(12))
+        source = scan(-5, 4.8, -3, 3)
+        target = transform_points(scan(-2, 7, -1.5, 4.5), pose)
+        seed = (2.06, -1.07, 0.17, math.radians(18))
+
+        estimate = refine_planar_alignment(source, target, seed)
+
+        self.assertIsNotNone(estimate)
+        np.testing.assert_allclose(estimate[:3], pose[:3], atol=0.025)
+        self.assertAlmostEqual(estimate[3], pose[3], delta=math.radians(0.5))
+
+    def test_fine_registration_rejects_floor_without_xy_constraints(self):
+        from lidar_mapping import refine_planar_alignment
+
+        rng = np.random.default_rng(43)
+        source = rng.uniform((-3, -3, -0.008), (3, 3, 0.008), (900, 3))
+        target = rng.uniform((-2, -2, -0.008), (4, 4, 0.008), (900, 3))
+
+        self.assertIsNone(refine_planar_alignment(source, target, (0, 0, 0, 0)))
+
     def test_estimate_logs_sparse_cloud_rejection_with_attempt(self):
         token = registration_attempt.set("test-pair")
         try:

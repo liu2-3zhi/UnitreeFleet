@@ -27,6 +27,7 @@ class MappingDialogTests(unittest.TestCase):
 
     def setUp(self):
         self.manager = RobotManager()
+        self.archive = self.enterContext(patch("mapping_dialog.PointCloudArchive", autospec=True)).return_value
         self.dialog = MappingDialog(self.manager)
 
     def tearDown(self):
@@ -109,10 +110,16 @@ class MappingDialogTests(unittest.TestCase):
                 self.manager.lidar_capture_status.emit(rid, dialog._scan_maps[rid], False, "stop")
         self.assertTrue(dialog._merge_btn.isEnabled())
         self.assertIsNone(dialog._current_points())
+        _, captured, _ = self.archive.submit.call_args.args
+        self.assertEqual(captured, dialog._scan_maps)
         dialog._merge_btn.click()
         dialog._alignment_future.result(timeout=3)
         dialog._poll_alignment()
         np.testing.assert_allclose(dialog._current_points(), [(1, 0, 0), (2, 4, 0)])
+        stage, clouds, metadata = self.archive.submit.call_args.args
+        self.assertTrue(stage.startswith("combined-"))
+        self.assertIs(clouds["combined"], dialog._merged_map)
+        self.assertIn("go2-b", metadata["poses"])
 
     def test_joint_scan_cannot_merge_if_data_is_missing_or_frame_changes(self):
         for rid in ("a", "b"):
@@ -308,7 +315,7 @@ class MappingDialogTests(unittest.TestCase):
                 self.assertEqual(origins[1][1], pose[:3])
                 self.assertFalse(dialog._confirm_pair_btn.isEnabled())
                 self.assertIsNone(self.manager.ground_alignment)
-                with patch("mapping_dialog.register_planar_frame", return_value=pose) as refine:
+                with patch("mapping_dialog.refine_planar_alignment", return_value=pose) as refine:
                     dialog._compare_btn.click()
                     dialog._alignment_future.result(timeout=3)
                     dialog._poll_alignment()
@@ -325,7 +332,7 @@ class MappingDialogTests(unittest.TestCase):
         np.testing.assert_allclose(poses["c"], (1, 4, 0.3, 0), atol=1e-9)
 
         dialog._landmarks = {rid: [(0, 0, 0), (1, 0, 0)] for rid in ("a", "b", "c")}
-        with patch("mapping_dialog.register_planar_frame", return_value=(1, 0, 0, 0)) as refine:
+        with patch("mapping_dialog.refine_planar_alignment", return_value=(1, 0, 0, 0)) as refine:
             dialog._compare_btn.click()
             dialog._alignment_future.result(timeout=3)
             dialog._poll_alignment()
@@ -375,7 +382,7 @@ class MappingDialogTests(unittest.TestCase):
         dialog._candidate_combo.setCurrentIndex(1)
         self.assertEqual(dialog._comparison_canvas._origins[1][1], poses[1][:3])
         self.assertFalse(dialog._apply_alignment_btn.isEnabled())
-        with patch("mapping_dialog.register_planar_frame", side_effect=[None, poses[1]]) as refine:
+        with patch("mapping_dialog.refine_planar_alignment", side_effect=[None, poses[1]]) as refine:
             dialog._compare_btn.click()
             dialog._alignment_future.result(timeout=3)
             dialog._poll_alignment()

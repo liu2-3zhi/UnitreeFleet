@@ -25,6 +25,7 @@ __all__ = [
     "estimate_planar_candidates",
     "parse_native_lidar_message",
     "parse_pose_message",
+    "refine_planar_alignment",
     "register_planar_frame",
     "synthetic_demo",
     "transform_points",
@@ -442,6 +443,145 @@ def register_planar_frame(
         median_error, (time.perf_counter() - started) * 1000,
     )
     return tuple(float(value) for value in current_pose)
+
+
+def _registration_normals(points: np.ndarray, index) -> np.ndarray:
+    neighbors, _ = index.knnSearch(
+        np.ascontiguousarray(points, dtype=np.float32), 16, params=dict(checks=64))
+    samples = points[neighbors]
+    centered = samples - samples.mean(axis=1, keepdims=True)
+    eigenvalues, axes = np.linalg.eigh(centered.transpose(0, 2, 1) @ centered / 16)
+    planar = ((eigenvalues[:, 0] <= 0.12 * eigenvalues[:, 1])
+              & (eigenvalues[:, 1] >= 0.10 * eigenvalues[:, 2])
+              & (eigenvalues[:, 1] >= 1e-5)
+              & (eigenvalues[:, 2] <= 0.20 ** 2))
+    normals = axes[:, :, 0]
+    normals[~planar] = 0.0
+    return normals
+
+
+def _symmetric_plane_matches(source, target, pose, distance_limit):
+    source_points, source_index, source_normals = source
+    target_points, target_index, target_normals = target
+    cosine, sine = math.cos(pose[3]), math.sin(pose[3])
+    rotation = np.array([[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]])
+    moved = source_points @ rotation.T + pose[:3]
+    moved_normals = source_normals @ rotation.T
+    forward_ids, forward_distances = _nearest_neighbors(moved, target_index)
+    reverse_ids, reverse_distances = _nearest_neighbors(
+        (target_points - pose[:3]) @ rotation, source_index)
+    source_ids = np.concatenate((np.arange(len(source_points)), reverse_ids))
+    target_ids = np.concatenate((forward_ids, np.arange(len(target_points))))
+    distances = np.concatenate((forward_distances, reverse_distances))
+    query_normals = moved_normals[source_ids]
+    reference_normals = target_normals[target_ids]
+    parallel = np.abs(np.einsum("ij,ij->i", query_normals, reference_normals)) >= 0.8
+    matched = (distances <= distance_limit ** 2) & parallel
+    # Each direction uses the other cloud's surface as the reference plane.
+    normals = np.concatenate((reference_normals[:len(moved)], query_normals[len(moved):]))
+    return (moved[source_ids[matched]], target_points[target_ids[matched]], normals[matched],
+            int(np.count_nonzero(matched[:len(moved)])),
+            int(np.count_nonzero(matched[len(moved):])))
+
+
+def _plane_fit_system(source, target, normals):
+    origin = np.mean(source, axis=0)
+    xy = source[:, :2] - origin[:2]
+    yaw_jacobian = -xy[:, 1] * normals[:, 0] + xy[:, 0] * normals[:, 1]
+    radius = max(0.5, float(np.sqrt(np.mean(np.sum(xy ** 2, axis=1)))))
+    jacobian = np.column_stack((normals, yaw_jacobian / radius))
+    residuals = np.einsum("ij,ij->i", source - target, normals)
+    axis = np.argmax(np.abs(normals), axis=1)
+    counts = np.bincount(axis, minlength=3)
+    # Balance the supporting surface orientations. Limit the influence of tiny groups.
+    balance = counts.max() / np.maximum(counts[axis], counts.max() * 0.10)
+    robust = 1.0 / np.maximum(1.0, np.abs(residuals) / 0.035)
+    weights = np.sqrt(balance * robust)
+    return origin, radius, jacobian * weights[:, None], residuals, weights
+
+
+def refine_planar_alignment(
+    source_points: Any,
+    target_points: Any,
+    initial_pose: Sequence[float],
+) -> tuple[float, float, float, float] | None:
+    """Refine an approximate pose against local surfaces in both point clouds.
+
+    The fit constrains XYZ translation and yaw. Return None when the matched
+    geometry does not constrain all four components or has inadequate overlap.
+    """
+    started = time.perf_counter()
+    attempt = registration_attempt.get()
+    seed = np.asarray(initial_pose, dtype=np.float64).reshape(-1)
+    if seed.size != 4 or not np.isfinite(seed).all():
+        raise ValueError("initial_pose must be (x, y, z, yaw) with finite values")
+    source = _registration_sample(voxel_downsample(source_points, 0.04), 12000)
+    target = _registration_sample(voxel_downsample(target_points, 0.04), 12000)
+
+    def reject(reason, **details):
+        logger.info("点云结构精配准 attempt=%s outcome=rejected reason=%s source_points=%d "
+                    "target_points=%d elapsed_ms=%.1f details=%s",
+                    attempt, reason, len(source), len(target),
+                    (time.perf_counter() - started) * 1000, details)
+
+    if min(len(source), len(target)) < 30:
+        reject("insufficient_downsampled_points")
+        return None
+    models = []
+    for points in (source, target):
+        index = _neighbor_index(points)
+        models.append((points, index, _registration_normals(points, index)))
+    pose = seed.copy()
+    for distance_limit in (0.65, 0.32, 0.16):
+        for _ in range(10):
+            paired_source, paired_target, normals, forward, reverse = _symmetric_plane_matches(
+                *models, pose, distance_limit)
+            if min(forward, reverse) < 30:
+                reject("too_few_surface_matches", forward=forward, reverse=reverse)
+                return None
+            origin, radius, system, residuals, weights = _plane_fit_system(
+                paired_source, paired_target, normals)
+            delta, _, _, singular = np.linalg.lstsq(system, -residuals * weights, rcond=None)
+            if singular[-1] < 0.045 * singular[0]:
+                reject("underconstrained_pose", strength=round(float(singular[-1] / singular[0]), 4))
+                return None
+            angle = delta[3] / radius
+            if max(np.linalg.norm(delta[:3]), abs(angle)) < 1e-4:
+                break
+            cosine, sine = math.cos(angle), math.sin(angle)
+            rotation = np.array([[cosine, -sine], [sine, cosine]])
+            pose[:2] = origin[:2] + rotation @ (pose[:2] - origin[:2]) + delta[:2]
+            pose[2] += delta[2]
+            pose[3] += angle
+    paired_source, paired_target, normals, forward, reverse = _symmetric_plane_matches(
+        *models, pose, 0.16)
+    if min(forward, reverse) < 30 or min(forward / len(source), reverse / len(target)) < 0.12:
+        reject("insufficient_bidirectional_overlap", forward=forward, reverse=reverse)
+        return None
+    _, _, system, residuals, _ = _plane_fit_system(paired_source, paired_target, normals)
+    singular = np.linalg.svd(system, compute_uv=False)
+    errors = np.abs(residuals)
+    median_error, p90_error = np.quantile(errors, (0.50, 0.90))
+    axis = np.argmax(np.abs(normals), axis=1)
+    # Check each well-supported surface orientation independently of the floor.
+    surface_errors = [float(np.quantile(errors[axis == index], 0.90))
+                      for index, count in enumerate(np.bincount(axis, minlength=3)) if count >= 30]
+    worst_surface_error = max(surface_errors, default=p90_error)
+    if (singular[-1] < 0.045 * singular[0] or median_error > 0.045
+            or p90_error > 0.09 or worst_surface_error > 0.09):
+        reject("insufficient_surface_fit", median_m=round(float(median_error), 4),
+               p90_m=round(float(p90_error), 4), worst_surface_m=round(worst_surface_error, 4))
+        return None
+    if (np.linalg.norm(pose[:2] - seed[:2]) > 1.5 or abs(pose[2] - seed[2]) > 0.35
+            or abs(math.remainder(pose[3] - seed[3], math.tau)) > math.radians(45)):
+        reject("correction_limit")
+        return None
+    pose[3] = math.remainder(pose[3], math.tau)
+    logger.info("点云结构精配准 attempt=%s outcome=accepted forward=%d reverse=%d "
+                "median_error_m=%.4f p90_error_m=%.4f worst_surface_error_m=%.4f elapsed_ms=%.1f",
+                attempt, forward, reverse, median_error, p90_error, worst_surface_error,
+                (time.perf_counter() - started) * 1000)
+    return tuple(float(value) for value in pose)
 
 
 def _registration_occupancy(xy: np.ndarray, half_size: int, cell_size: float) -> np.ndarray:

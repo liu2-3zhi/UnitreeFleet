@@ -167,6 +167,14 @@ _EN: dict[str, str] = {
         "Candidate {n} · X {x:.2f} m · Y {y:.2f} m · {yaw:.0f}°",
     "发现 {n} 个相近的配准候选，请对比点云后确认":
         "{n} similar registration candidates. Inspect the overlay before confirming.",
+    "发现 {n} 个相近的配准候选，请选择后精配准":
+        "{n} similar registration candidates. Select one and refine it.",
+    "精配准未通过，请检查候选或标记相同墙角、障碍物":
+        "Refinement did not pass. Check the candidate or mark matching corners and obstacles.",
+    "对应特征点过近，请选择相距更远的特征":
+        "Matching features are too close. Choose features farther apart.",
+    "对应特征点无法确定航向，请检查标记编号":
+        "The features do not determine a heading. Check the marker numbers.",
     "点击替换当前编号，调高编号添加对应点": "Click to replace this marker. Increase the number to add a correspondence.",
     "{name} 已更新标记 {number}": "Updated marker {number} for {name}",
     "估算设备位置": "Estimate robot position",
