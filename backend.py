@@ -160,6 +160,7 @@ STATUS_ERROR         = "error"
 
 _AUDIO_REQUEST_TIMEOUT = 10.0
 _AUDIO_STATE_TIMEOUT = 10.0
+_AUDIO_HUB_MAX_FILES = 16
 _audio_list_request_ids = count(1)
 
 GO2_SN_PREFIXES = ("B42D",)
@@ -2054,33 +2055,41 @@ class RobotManager(QObject):
             raise RuntimeError(_t("未连接"))
         return robot.conn.datachannel.pub_sub
 
+    @staticmethod
+    def _parse_audio_list(items) -> list:
+        if isinstance(items, (str, bytes, bytearray)):
+            items = json.loads(items)
+        if isinstance(items, dict):
+            for key in ("audio_list", "music_list", "list"):
+                if key in items:
+                    value = items[key]
+                    items = [] if value is None else value
+                    break
+        if not isinstance(items, list):
+            raise ValueError(_t("机器人返回了无效的音频列表"))
+
+        audio_list = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            audio_uuid = item.get("UNIQUE_ID") or item.get("unique_id") or item.get("uuid")
+            if not isinstance(audio_uuid, str) or not audio_uuid.strip():
+                continue
+            name = item.get("CUSTOM_NAME") or item.get("file_name") or item.get("name")
+            if not isinstance(name, str) or not name.strip():
+                name = _t("未知")
+            audio_list.append({"name": name, "uuid": audio_uuid})
+        return audio_list
+
+    async def _request_audio_list_async(self, pub_sub) -> list:
+        items = await self._request_audio_hub(
+            pub_sub, AUDIO_API["GET_AUDIO_LIST"], {})
+        return self._parse_audio_list(items)
+
     async def _fetch_audio_list_async(self, robot_id: str, request_id: int = 0):
         robot = self._robots.get(robot_id)
         try:
-            items = await self._request_audio_hub(
-                self._audio_pub_sub(robot), AUDIO_API["GET_AUDIO_LIST"], {})
-            if isinstance(items, (str, bytes, bytearray)):
-                items = json.loads(items)
-            if isinstance(items, dict):
-                for key in ("audio_list", "music_list", "list"):
-                    if key in items:
-                        value = items[key]
-                        items = [] if value is None else value
-                        break
-            if not isinstance(items, list):
-                raise ValueError(_t("机器人返回了无效的音频列表"))
-
-            audio_list = []
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                audio_uuid = item.get("UNIQUE_ID") or item.get("unique_id") or item.get("uuid")
-                if not isinstance(audio_uuid, str) or not audio_uuid.strip():
-                    continue
-                name = item.get("CUSTOM_NAME") or item.get("file_name") or item.get("name")
-                if not isinstance(name, str) or not name.strip():
-                    name = _t("未知")
-                audio_list.append({"name": name, "uuid": audio_uuid})
+            audio_list = await self._request_audio_list_async(self._audio_pub_sub(robot))
         except Exception as e:
             name = robot.name if robot else robot_id
             self._log(f"❌ [{name}] 获取音频列表失败：{e}", "error")
@@ -2265,6 +2274,16 @@ class RobotManager(QObject):
         self._audio_uploads[robot_id] = asyncio.current_task()
         try:
             pub = robot.conn.datachannel.pub_sub
+            audio_list = await self._request_audio_list_async(pub)
+            if any(item["name"] == file_name for item in audio_list):
+                raise ValueError(_t(
+                    "机器人中已存在同名音频「{name}」，请先删除或更改文件名",
+                    name=file_name))
+            if len(audio_list) >= _AUDIO_HUB_MAX_FILES:
+                raise ValueError(_t(
+                    "机器人音频列表已满（{limit} 首），请先删除已有音频",
+                    limit=_AUDIO_HUB_MAX_FILES))
+
             audio_data = await asyncio.to_thread(self._read_audio_for_upload, file_path)
             if not audio_data:
                 raise ValueError(_t("音频文件为空"))

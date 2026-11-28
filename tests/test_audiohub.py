@@ -126,7 +126,10 @@ class AudioHubTests(unittest.TestCase):
         self.assertEqual(tab._audio_list_widget.item(0).text(), "New")
 
     def test_rejected_upload_stops_at_the_first_block(self):
-        self.pub_sub.publish_request_new.return_value = robot_reply({}, code=23, api_id=2001)
+        self.pub_sub.publish_request_new.side_effect = [
+            robot_reply({"audio_list": []}),
+            robot_reply({}, code=23, api_id=AUDIO_API["UPLOAD_AUDIO_FILE"]),
+        ]
         results = []
         self.manager.audio_upload_done.connect(lambda *args: results.append(args))
         with TemporaryDirectory() as temp_dir:
@@ -136,6 +139,47 @@ class AudioHubTests(unittest.TestCase):
 
         self.assertFalse(results[0][1])
         self.assertIn("23", results[0][2])
+        self.assertEqual(
+            [call.args[1]["api_id"] for call in self.pub_sub.publish_request_new.await_args_list],
+            [AUDIO_API["GET_AUDIO_LIST"], AUDIO_API["UPLOAD_AUDIO_FILE"]],
+        )
+
+    def test_duplicate_upload_is_rejected_before_sending_file(self):
+        self.pub_sub.publish_request_new.return_value = robot_reply({
+            "audio_list": [{"CUSTOM_NAME": "sample", "UNIQUE_ID": "track-1"}]
+        })
+        results = []
+        self.manager.audio_upload_done.connect(lambda *args: results.append(args))
+        with TemporaryDirectory() as temp_dir:
+            audio_path = Path(temp_dir) / "sample.wav"
+            audio_path.write_bytes(b"RIFF")
+            asyncio.run(self.manager._upload_audio_async(self.robot.id, str(audio_path)))
+
+        self.assertFalse(results[0][1])
+        self.assertIn("已存在同名音频", results[0][2])
+        self.assertEqual(
+            self.pub_sub.publish_request_new.await_args_list[0].args[1]["api_id"],
+            AUDIO_API["GET_AUDIO_LIST"],
+        )
+        self.pub_sub.publish_request_new.assert_awaited_once()
+
+    def test_full_audio_list_is_rejected_before_sending_file(self):
+        self.pub_sub.publish_request_new.return_value = robot_reply({
+            "audio_list": [
+                {"CUSTOM_NAME": f"track-{index}", "UNIQUE_ID": f"id-{index}"}
+                for index in range(16)
+            ]
+        })
+        results = []
+        self.manager.audio_upload_done.connect(lambda *args: results.append(args))
+        with TemporaryDirectory() as temp_dir:
+            audio_path = Path(temp_dir) / "new-track.wav"
+            audio_path.write_bytes(b"RIFF")
+            asyncio.run(self.manager._upload_audio_async(self.robot.id, str(audio_path)))
+
+        self.assertFalse(results[0][1])
+        self.assertIn("已满", results[0][2])
+        self.assertIn("16", results[0][2])
         self.pub_sub.publish_request_new.assert_awaited_once()
 
     def test_cancelled_upload_ignores_late_reply_and_restarts_from_first_block(self):

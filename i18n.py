@@ -522,6 +522,10 @@ _EN: dict[str, str] = {
     "机器人返回错误码 {code}": "The robot returned error code {code}",
     "机器人返回了无效的音频响应": "The robot returned an invalid audio response",
     "机器人返回了无效的音频列表": "The robot returned an invalid audio list",
+    "机器人中已存在同名音频「{name}」，请先删除或更改文件名":
+        "The robot already has an audio file named ‘{name}’. Delete it or choose another name.",
+    "机器人音频列表已满（{limit} 首），请先删除已有音频":
+        "The robot's audio list is full ({limit} files). Delete an existing file first.",
     "非 Go2 机器人": "The robot is not a Go2",
     "无法转换 MP3，请将 FFmpeg 和 FFprobe 加入 PATH":
         "Could not convert MP3. Add FFmpeg and FFprobe to PATH.",
