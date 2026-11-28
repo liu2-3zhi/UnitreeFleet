@@ -1483,9 +1483,9 @@ class RobotManager(QObject):
                                          map_pose=None, _preview_only: bool = False):
         from lidar_mapping import PointCloudMap, parse_native_lidar_message
 
-        starting = self._lidar_starting.get(robot_id)
-        if starting is not None:
-            await asyncio.shield(starting)
+        while (transition := self._lidar_starting.get(robot_id)
+               or self._lidar_stopping.get(robot_id)) is not None:
+            await asyncio.shield(transition)
         robot = self._robots.get(robot_id)
         if not robot or not robot.is_go2:
             raise RuntimeError(_t("三维建图仅支持 Go2"))

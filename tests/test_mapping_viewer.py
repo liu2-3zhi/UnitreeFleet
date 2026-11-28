@@ -64,6 +64,8 @@ class MappingViewerTests(unittest.TestCase):
         self.assertIn("2.40", html)
         self.assertIn("-0.60", html)
         self.assertIn("const TOP_PITCH = Math.PI / 2", html)
+        self.assertIn("const topCamera = new THREE.OrthographicCamera()", html)
+        self.assertIn("camera = topView ? topCamera : orbitCamera", html)
         self.assertIn("yaw = 0; pitch = TOP_PITCH;", html)
 
     def test_html_contains_camera_relative_orientation_inset(self):

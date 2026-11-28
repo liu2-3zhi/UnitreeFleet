@@ -33,14 +33,20 @@ class _PreviewSurface(QWidget):
         self.setMinimumHeight(130)
         self.setMaximumHeight(180)
         self.setMouseTracking(True)
+        self._dragging = False
+        self._last_mouse = QPoint()
+        self.clear("")
+        self.reset_view()
+
+    def reset_view(self):
+        """Restore the default top-down XY view."""
         self._yaw = 0.0
         self._pitch = _TOP_PITCH
         self._zoom = 2.8
-        self._dragging = False
-        self._last_mouse = QPoint()
-        self._height_scale_width = 0
-        self._view_ready = False
-        self.clear("")
+        if self._dragging:
+            self._dragging = False
+            self.unsetCursor()
+        self.update()
 
     def clear(self, message):
         self._frame = None
@@ -210,17 +216,23 @@ class _PreviewSurface(QWidget):
         if radius is None:
             radius = max(float(np.linalg.norm(values, axis=1).max(initial=0.0)), 0.5)
         directions = self._camera_directions(values)
-        depth = np.maximum(self._zoom * radius + directions[:, 2], radius * 0.08)
+        distance = self._zoom * radius
+        depths = distance + directions[:, 2]
         focal = max(1.0, min(self.width(), self.height()) * 0.82)
-        pixels = [self.width() * 0.5, self.height() * 0.5] + directions[:, :2] * (focal / depth[:, None])
-        return pixels, depth, radius
+        scale = (focal / distance if self._is_top_view()
+                 else focal / np.maximum(depths[:, None], radius * 0.08))
+        pixels = [self.width() * 0.5, self.height() * 0.5] + directions[:, :2] * scale
+        return pixels, depths, radius
+
+    def _is_top_view(self):
+        return self._pitch >= _TOP_PITCH - 1e-6
 
     def _camera_directions(self, values):
         yaw, pitch = self._yaw, self._pitch
         cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
         horizontal = values[:, 0] * cos_yaw - values[:, 1] * sin_yaw
         forward = values[:, 0] * sin_yaw + values[:, 1] * cos_yaw
-        cos_pitch, sin_pitch = math.cos(pitch), math.sin(pitch)
+        cos_pitch, sin_pitch = (0.0, 1.0) if self._is_top_view() else (math.cos(pitch), math.sin(pitch))
         vertical = values[:, 2] * cos_pitch + forward * sin_pitch
         depth = forward * cos_pitch - values[:, 2] * sin_pitch
         return np.column_stack((horizontal, -vertical, depth))
@@ -231,7 +243,7 @@ class _PreviewSurface(QWidget):
     def _draw_orientation_axes(self, painter):
         bounds = QRectF(self.width() - 84, 8, 76, 72)
         origin = bounds.center()
-        axis_count = 2 if self._pitch >= _TOP_PITCH - 1e-6 else 3
+        axis_count = 2 if self._is_top_view() else 3
         directions = self._orientation_directions()[:axis_count]
         tips = [origin + QPointF(x * 20, y * 20) for x, y, _ in directions]
         colors = [QColor(color) for color in AXIS_COLORS[:axis_count]]
@@ -336,6 +348,8 @@ class LivePreviewPanel(QWidget):
         selection = (robot_id, connected, supports_lidar) if robot_id else None
         if selection == self._selection:
             return
+        if selection and (not self._selection or self._selection[0] != robot_id):
+            self._cloud.reset_view()
         self._selection = selection
         self.setVisible(selection is not None)
 

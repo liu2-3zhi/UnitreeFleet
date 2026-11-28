@@ -165,7 +165,9 @@ const renderer = new THREE.WebGLRenderer({{canvas, context: webgl, antialias: tr
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x10151c);
-const camera = new THREE.PerspectiveCamera(45, 1, 0.001, 1000);
+const orbitCamera = new THREE.PerspectiveCamera(45, 1, 0.001, 1000);
+const topCamera = new THREE.OrthographicCamera();
+let camera = topCamera;
 const axesCanvas = document.getElementById("orientation-axes");
 const axesContext = axesCanvas.getContext("2d");
 const axesColors = {axes_palette_json};
@@ -292,21 +294,37 @@ function drawOrientationAxes(axisCount) {{
 }}
 function render() {{
   const width = Math.max(1, canvas.clientWidth), height = Math.max(1, canvas.clientHeight);
-  renderer.setSize(width, height, false); camera.aspect = width / height;
-  camera.near = Math.max(extent / 10000, 0.000001); camera.far = Math.max(extent * 100, 1);
-  camera.updateProjectionMatrix();
-  const verticalFov = THREE.MathUtils.degToRad(camera.fov);
-  const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * camera.aspect);
+  renderer.setSize(width, height, false);
+  const aspect = width / height;
+  const verticalFov = THREE.MathUtils.degToRad(orbitCamera.fov);
+  const halfFovTangent = Math.tan(verticalFov / 2);
+  const horizontalFov = 2 * Math.atan(halfFovTangent * aspect);
   const limitingFov = Math.min(verticalFov, horizontalFov);
   const fitDistance = boundingRadius / Math.sin(limitingFov / 2) * 1.08;
   if (!fitted) distance = fitDistance;
   fitted = true;
-  const sinPitch = Math.sin(pitch), cosPitch = Math.cos(pitch);
+  const topView = pitch >= TOP_PITCH - 1e-6;
+  camera = topView ? topCamera : orbitCamera;
+  const cameraDistance = topView ? Math.max(distance, boundingRadius * 1.05) : distance;
+  if (topView) {{
+    const halfHeight = distance * halfFovTangent;
+    camera.top = halfHeight;
+    camera.bottom = -halfHeight;
+    camera.right = halfHeight * aspect;
+    camera.left = -camera.right;
+  }} else {{
+    camera.aspect = aspect;
+  }}
+  camera.near = Math.max(extent / 10000, 0.000001);
+  camera.far = Math.max(cameraDistance + extent, 1);
+  camera.updateProjectionMatrix();
+  const sinPitch = topView ? 1 : Math.sin(pitch);
+  const cosPitch = topView ? 0 : Math.cos(pitch);
   const sinYaw = Math.sin(yaw), cosYaw = Math.cos(yaw);
-  camera.position.set(distance * cosPitch * sinYaw, distance * sinPitch, distance * cosPitch * cosYaw);
+  camera.position.set(cameraDistance * cosPitch * sinYaw, cameraDistance * sinPitch, cameraDistance * cosPitch * cosYaw);
   camera.up.set(-sinPitch * sinYaw, cosPitch, -sinPitch * cosYaw);
   camera.lookAt(center);
-  const axisCount = pitch >= TOP_PITCH - 1e-6 ? 2 : 3;
+  const axisCount = topView ? 2 : 3;
   sceneAxes.geometry.setDrawRange(0, axisCount * 2);
   renderer.render(scene, camera);
   drawOrientationAxes(axisCount);

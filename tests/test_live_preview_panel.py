@@ -128,14 +128,31 @@ def test_default_top_view_sees_higher_points_in_front():
     app = QApplication.instance() or QApplication([])
     surface = _PreviewSurface("点云")
     surface.resize(320, 180)
-    points = np.array([[0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
+    points = np.array([[1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
 
     pixels, depths, _radius = surface._project(points)
     assert surface._pitch == pytest.approx(math.pi / 2)
     assert pixels[0] == pytest.approx(pixels[1])
     assert depths[1] < depths[0]
-    assert pixels[2, 1] < pixels[0, 1]
+    assert pixels[2, 0] > 160 and pixels[2, 1] == pytest.approx(90)
+    assert pixels[3, 0] == pytest.approx(160) and pixels[3, 1] < 90
     surface.close()
+
+
+def test_reopened_live_point_cloud_resets_to_default_xy_view(panel):
+    control, manager, _select = panel
+    control.on_selection_changed(["go2"])
+    cloud = control._live_preview._cloud
+    points = np.array([[0.0, 1.0, 1.0]])
+    manager.live_preview_cloud.emit("go2", points)
+    assert cloud._points is points
+    original_view = cloud._yaw, cloud._pitch, cloud._zoom
+    cloud._yaw, cloud._pitch, cloud._zoom = 1.0, 0.5, 6.0
+
+    control.on_selection_changed(["go2", "g1"])
+    control.on_selection_changed(["go2"])
+
+    assert (cloud._yaw, cloud._pitch, cloud._zoom) == original_view
 
 
 def test_orientation_axes_follow_projection_and_hide_z_from_top_view():

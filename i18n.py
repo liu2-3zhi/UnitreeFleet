@@ -194,6 +194,27 @@ _EN: dict[str, str] = {
     "联合点云已生成，共 {n} 点": "Merged cloud generated with {n} points.",
     "配准完成，请检查叠加点云后确认应用":
         "Registration complete. Inspect the overlay and confirm to apply.",
+    "使用估算候选或共同特征标记作为精配准初值":
+        "Refine the selected estimate or matching feature markers.",
+    "请先估算设备位置，或为两台设备标记至少两对共同特征":
+        "Estimate the robot position or mark at least two matching features on both robots.",
+    "精配准已完成，等待确认本组配准": "Refinement complete. Confirm this pair.",
+    "部分设备缺少已注册坐标系，请重新预览并配准":
+        "Some devices have no registered coordinate frame. Preview and align them again.",
+    "所有设备已配准，等待确认配准": "All devices are aligned. Confirm registration.",
+    "确认配准": "Confirm registration",
+    "已确认配准，可以开始采集": "Registration confirmed. Capture can start.",
+    "请先完成并确认联合配准": "Complete and confirm registration before joint capture.",
+    "合成联合三维图": "Build combined 3D map",
+    "正在合成联合三维图…": "Building the combined 3D map…",
+    "采集已结束，可以合成联合三维图": "Capture ended. The combined 3D map can now be built.",
+    "联合三维图已生成，可查看或导出": "The combined 3D map is ready to view or export.",
+    "以下设备缺少有效采集点云或坐标系已变化：{names}":
+        "Missing valid captured points or a coordinate frame changed for: {names}",
+    "请先确认配准、完成采集并合成联合三维图":
+        "Confirm registration, finish capture, and build the combined 3D map first.",
+    "请先完成采集、加载离线示例或导入 PCD。":
+        "Finish capture, load the offline demo, or import a PCD first.",
     "拖动旋转，滚轮缩放": "Drag to orbit and use the wheel to zoom",
     "右键拖拽旋转，滚轮缩放，左键标记对应点":
         "Right-drag to orbit, use the wheel to zoom, and left-click matching points.",

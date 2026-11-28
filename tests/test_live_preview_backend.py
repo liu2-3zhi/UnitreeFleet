@@ -2,6 +2,7 @@ import asyncio
 import os
 import threading
 import unittest
+from concurrent.futures import CancelledError
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -232,6 +233,46 @@ class LivePreviewTests(unittest.TestCase):
             preview.result(timeout=2)
             self.assertIn(self.lidar_topic, conn.subscriptions)
             self.manager.set_mapping_preview([]).result(timeout=2)
+
+    def test_capture_waits_for_mapping_preview_stop_and_can_be_cancelled_while_waiting(self):
+        connection = self.robot.conn
+        set_traffic_saving = connection.disableTrafficSaving
+        for cancel_start in (False, True):
+            with self.subTest(cancel_start=cancel_start):
+                preview_stopping = threading.Event()
+                resume_stop = asyncio.Event()
+
+                async def delay_stop(enabled):
+                    if not enabled:
+                        preview_stopping.set()
+                        await resume_stop.wait()
+                    await set_traffic_saving(enabled)
+
+                with patch.object(connection, "disableTrafficSaving", side_effect=delay_stop):
+                    self.manager.set_mapping_preview([self.robot.id]).result(timeout=2)
+                    stopping = self.manager.set_mapping_preview([])
+                    try:
+                        self.assertTrue(preview_stopping.wait(timeout=2))
+                        point_map = PointCloudMap()
+                        capture = self.manager.start_lidar_capture(self.robot.id, point_map)
+                        self.manager._submit(asyncio.sleep(0)).result(timeout=2)
+                        self.assertFalse(capture.done())
+                        if cancel_start:
+                            cancelling = self.manager.stop_lidar_capture(self.robot.id)
+                            with self.assertRaises(CancelledError):
+                                capture.result(timeout=2)
+                            self.assertFalse(stopping.done())
+                    finally:
+                        self.manager._loop.call_soon_threadsafe(resume_stop.set)
+                    stopping.result(timeout=2)
+                    if cancel_start:
+                        cancelling.result(timeout=2)
+                        self.assertNotIn(self.lidar_topic, connection.subscriptions)
+                    else:
+                        capture.result(timeout=2)
+                        self.emit_points(connection.subscriptions[self.lidar_topic])
+                        self.assertEqual(point_map.point_count, 2)
+                        self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
 
     def test_manager_cancels_video_channel_callback_task_when_preview_stops(self):
         conn = self.robot.conn

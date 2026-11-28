@@ -16,7 +16,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotManager
-from lidar_mapping import PointCloudMap, transform_points
+from lidar_mapping import PointCloudMap
 from mapping_dialog import GroundCloudCanvas, MappingDialog
 
 
@@ -65,25 +65,95 @@ class MappingDialogTests(unittest.TestCase):
         self.addCleanup(self.manager.robots.pop, robot_id)
         self.dialog._refresh_targets()
 
-    def test_joint_capture_transforms_manual_ground_markers_to_reference(self):
+    def test_joint_capture_requires_confirmation_and_merges_only_completed_scans(self):
         self._add_mock_robot("go2-a", "设备甲")
         self._add_mock_robot("go2-b", "设备乙")
-        self.dialog._refresh_targets()
-        self.dialog._target_rows["go2-b"][0].setChecked(True)
+        dialog = self.dialog
+        dialog._target_rows["go2-b"][0].setChecked(True)
+        robot_ids = ("go2-a", "go2-b")
+        dialog._capture_maps = {rid: PointCloudMap(points=[(100, 100, 100)]) for rid in robot_ids}
+        for cloud in dialog._capture_maps.values():
+            cloud.coordinate_frame = "odom"
+        dialog._pair_root = "go2-a"
+        dialog._pair_edges[robot_ids] = (2, 3, 0, math.pi / 2)
+        dialog._update_mark_views()
         started = Future()
         started.set_result(None)
 
         with patch.object(self.manager, "start_lidar_capture", return_value=started) as capture:
-            self.dialog._start_capture()
+            self.assertTrue(dialog._apply_alignment_btn.isEnabled())
+            self.assertFalse(dialog._start_btn.isEnabled())
+            dialog._start_capture()
+            capture.assert_not_called()
+            dialog._apply_alignment_btn.click()
+            self.assertIsNone(dialog._current_points())
+            self.assertIsNone(dialog._merged_map)
+            self.assertTrue(dialog._start_btn.isEnabled())
+            dialog._start_btn.click()
 
         calls = {call.args[0]: call for call in capture.call_args_list}
         self.assertEqual(len(calls["go2-a"].args), 2)
         self.assertEqual(len(calls["go2-b"].args), 2)
         self.assertIsNot(calls["go2-a"].args[1], calls["go2-b"].args[1])
-        self.assertIs(self.dialog._capture_maps["go2-a"], calls["go2-a"].args[1])
-        self.assertIs(self.dialog._capture_maps["go2-b"], calls["go2-b"].args[1])
-        self.manager.lidar_capture_status.emit("go2-a", self.dialog._map, False, "stop")
-        self.manager.lidar_capture_status.emit("go2-b", self.dialog._capture_maps["go2-b"], False, "stop")
+        self.assertIs(dialog._scan_maps["go2-a"], calls["go2-a"].args[1])
+        self.assertIs(dialog._scan_maps["go2-b"], calls["go2-b"].args[1])
+        self.assertFalse(dialog._merge_btn.isEnabled())
+        for rid in robot_ids:
+            cloud = dialog._scan_maps[rid]
+            cloud.coordinate_frame = "odom"
+            cloud.add_frame([(1, 0, 0)])
+        with patch.object(self.manager, "stop_lidar_capture", return_value=started) as stop:
+            dialog._stop_btn.click()
+            self.assertEqual(stop.call_count, 2)
+            for rid in robot_ids:
+                self.manager.lidar_capture_status.emit(rid, dialog._scan_maps[rid], False, "stop")
+        self.assertTrue(dialog._merge_btn.isEnabled())
+        self.assertIsNone(dialog._current_points())
+        dialog._merge_btn.click()
+        dialog._alignment_future.result(timeout=3)
+        dialog._poll_alignment()
+        np.testing.assert_allclose(dialog._current_points(), [(1, 0, 0), (2, 4, 0)])
+
+    def test_joint_scan_cannot_merge_if_data_is_missing_or_frame_changes(self):
+        for rid in ("a", "b"):
+            self._add_mock_robot(rid, rid)
+            self.dialog._target_rows[rid][0].setChecked(True)
+        dialog = self.dialog
+        dialog._capture_maps = {rid: PointCloudMap(points=[(0, 0, 0)]) for rid in ("a", "b")}
+        for cloud in dialog._capture_maps.values():
+            cloud.coordinate_frame = "odom"
+        dialog._pair_root = "a"
+        dialog._pair_edges[("a", "b")] = (1, 2, 0, 0)
+        dialog._apply_alignment()
+        started = Future()
+        started.set_result(None)
+        with patch.object(self.manager, "start_lidar_capture", return_value=started):
+            dialog._start_capture()
+        dialog._scan_maps["a"].add_frame([(1, 0, 0)])
+        dialog._scan_maps["a"].coordinate_frame = "map"
+        for rid in ("a", "b"):
+            self.manager.lidar_capture_status.emit(rid, dialog._scan_maps[rid], False, "stop")
+        self.assertFalse(dialog._merge_btn.isEnabled())
+        self.assertIn("a、b", dialog._status.text())
+        self.assertIsNone(dialog._current_points())
+
+    def test_stop_failure_can_be_retried_before_finishing_capture(self):
+        self._add_mock_robot()
+        completed = Future()
+        completed.set_result(None)
+        with patch.object(self.manager, "start_lidar_capture", return_value=completed):
+            self.dialog._start_capture()
+        failed = Future()
+        failed.set_exception(RuntimeError("stop failed"))
+        with patch.object(self.manager, "stop_lidar_capture", side_effect=[failed, completed]) as stop:
+            self.dialog._stop_capture()
+            self.dialog._poll_operation()
+            self.assertTrue(self.dialog._stop_btn.isEnabled())
+            self.assertFalse(self.dialog._scan_finished)
+            self.dialog._stop_capture()
+            self.dialog._poll_operation()
+        self.assertEqual(stop.call_count, 2)
+        self.assertTrue(self.dialog._scan_finished)
 
     def test_ground_cloud_canvas_mouse_click_marks_nearest_xyz_point(self):
         canvas = GroundCloudCanvas()
@@ -198,10 +268,7 @@ class MappingDialogTests(unittest.TestCase):
             robot_id: PointCloudMap(voxel_size=None, points=[[index, 0, 0]])
             for index, robot_id in enumerate(("go2-a", "go2-b", "go2-c"))
         }
-        self.dialog._correction_poses = {
-            robot_id: (0, 0, 0, 0) for robot_id in self.dialog._capture_maps
-        }
-        self.dialog._merged_map = PointCloudMap(voxel_size=None, points=[[0, 0, 0]])
+        self.dialog._pair_edges[("go2-a", "go2-c")] = (0, 0, 0, 0)
         self.dialog._mark_robot_combo.setCurrentIndex(
             self.dialog._mark_robot_combo.findData("go2-c"))
 
@@ -222,6 +289,8 @@ class MappingDialogTests(unittest.TestCase):
             robot_id: PointCloudMap(voxel_size=None, points=[(0, 0, 0), (1, 1, 1)])
             for robot_id in ("a", "b", "c")
         }
+        for cloud in dialog._capture_maps.values():
+            cloud.coordinate_frame = "odom"
         dialog._update_mark_views()
         results = [(1.0, 2.0, 0.2, math.pi / 2), (2.0, 0.0, 0.1, -math.pi / 2)]
         with patch("mapping_dialog.estimate_planar_candidates",
@@ -237,12 +306,17 @@ class MappingDialogTests(unittest.TestCase):
                 self.assertIn(self.manager.robots[source].display_name, origins[1][0])
                 self.assertEqual(origins[0][1], (0.0, 0.0, 0.0))
                 self.assertEqual(origins[1][1], pose[:3])
-                self.assertTrue(dialog._confirm_pair_btn.isEnabled())
+                self.assertFalse(dialog._confirm_pair_btn.isEnabled())
                 self.assertIsNone(self.manager.ground_alignment)
+                with patch("mapping_dialog.register_planar_frame", return_value=pose) as refine:
+                    dialog._compare_btn.click()
+                    dialog._alignment_future.result(timeout=3)
+                    dialog._poll_alignment()
+                self.assertEqual(refine.call_args.args[2], pose)
+                self.assertTrue(dialog._confirm_pair_btn.isEnabled())
                 dialog._confirm_pair_btn.click()
         self.assertEqual(solver.call_count, 2)
-        dialog._alignment_future.result(timeout=3)
-        dialog._poll_alignment()
+        self.assertIsNone(dialog._alignment_future)
         self.assertTrue(dialog._apply_alignment_btn.isEnabled())
         dialog._apply_alignment_btn.click()
         reference, poses, _frames = self.manager.ground_alignment
@@ -261,7 +335,7 @@ class MappingDialogTests(unittest.TestCase):
         self.assertFalse(dialog._apply_alignment_btn.isEnabled())
         dialog._discard_pair_btn.click()
         self.assertFalse(dialog._confirm_pair_btn.isEnabled())
-        self.assertTrue(dialog._apply_alignment_btn.isEnabled())
+        self.assertTrue(dialog._start_btn.isEnabled())
 
     def test_unreliable_pair_guess_cannot_be_confirmed(self):
         for robot_id in ("a", "b"):
@@ -301,10 +375,18 @@ class MappingDialogTests(unittest.TestCase):
         dialog._candidate_combo.setCurrentIndex(1)
         self.assertEqual(dialog._comparison_canvas._origins[1][1], poses[1][:3])
         self.assertFalse(dialog._apply_alignment_btn.isEnabled())
+        with patch("mapping_dialog.register_planar_frame", side_effect=[None, poses[1]]) as refine:
+            dialog._compare_btn.click()
+            dialog._alignment_future.result(timeout=3)
+            dialog._poll_alignment()
+            self.assertFalse(dialog._confirm_pair_btn.isEnabled())
+            self.assertEqual(dialog._candidate_combo.currentIndex(), 1)
+            dialog._compare_btn.click()
+            dialog._alignment_future.result(timeout=3)
+            dialog._poll_alignment()
+        self.assertEqual(refine.call_args.args[2], poses[1])
         dialog._confirm_pair_btn.click()
-        dialog._alignment_future.result(timeout=3)
-        dialog._poll_alignment()
-        self.assertEqual(dialog._map_poses["b"], poses[1])
+        self.assertEqual(dialog._pair_edges[("a", "b")], poses[1])
 
     def test_mouse_landmark_pairs_provide_planar_seed(self):
         source = [(0.0, 0.0, 0.1), (1.0, 0.0, 0.2), (0.0, 1.0, 0.3)]
@@ -317,33 +399,7 @@ class MappingDialogTests(unittest.TestCase):
         self.assertAlmostEqual(pose[2], 0.3)
         self.assertAlmostEqual(pose[3], np.pi / 2)
 
-    def test_registration_composes_rough_capture_pose_for_choreography(self):
-        rng = np.random.default_rng(31)
-        local = np.column_stack((
-            rng.uniform(-3.0, 3.0, 1200),
-            rng.uniform(-2.0, 2.0, 1200),
-            rng.uniform(0.0, 1.0, 1200),
-        ))
-        true_pose = (2.0, -1.0, 0.2, np.radians(15))
-        rough_pose = (2.18, -0.86, 0.2, np.radians(18))
-        source = transform_points(local, rough_pose)
-        target = transform_points(local, true_pose)
-        landmark_indices = [0, 111, 444, 888]
-        marks = {
-            "reference": target[landmark_indices],
-            "source": source[landmark_indices],
-        }
-
-        merged, transforms, corrections = MappingDialog._align_clouds(
-            {"reference": target, "source": source}, marks, "reference", ["source"],
-            {"reference": (0, 0, 0, 0), "source": rough_pose},
-        )
-
-        self.assertGreater(merged.point_count, int(len(target) * 0.85))
-        np.testing.assert_allclose(transforms["source"], true_pose, atol=0.01)
-        self.assertLess(np.linalg.norm(corrections["source"][:2]), 0.2)
-
-    def test_apply_alignment_emits_confirmed_map_and_saves_transform(self):
+    def test_apply_alignment_emits_transforms_before_building_the_map(self):
         self._add_mock_robot("go2-a", "设备甲")
         self._add_mock_robot("go2-b", "设备乙")
         self.dialog._selected_robot_ids = {"go2-a", "go2-b"}
@@ -351,23 +407,23 @@ class MappingDialogTests(unittest.TestCase):
             robot_id: PointCloudMap(voxel_size=None, points=[[0, 0, 0]])
             for robot_id in self.dialog._selected_robot_ids
         }
-        self.dialog._reference_combo.setCurrentIndex(
-            self.dialog._reference_combo.findData("go2-a"))
-        self.dialog._merged_map = PointCloudMap(voxel_size=None, points=[[1, 2, 3]])
-        self.dialog._map_poses = {
-            "go2-a": (0, 0, 0, 0), "go2-b": (1, 2, 0, 0.2),
-        }
+        self.dialog._pair_root = "go2-a"
+        self.dialog._pair_edges[("go2-a", "go2-b")] = (1, 2, 0, 0.2)
         observed = []
         self.dialog.alignment_confirmed.connect(lambda *args: observed.append(args))
 
+        self.dialog._apply_alignment()
+        self.assertFalse(observed)
+        for cloud in self.dialog._capture_maps.values():
+            cloud.coordinate_frame = "odom"
         self.dialog._apply_alignment()
 
         self.assertEqual(len(observed), 1)
         reference_id, aligned_map, transforms, frames = observed[0]
         self.assertEqual(reference_id, "go2-a")
-        self.assertIs(aligned_map, self.dialog._merged_map)
+        self.assertIsNone(aligned_map)
         self.assertEqual(transforms["go2-b"], (1, 2, 0, 0.2))
-        self.assertIsNone(frames["go2-b"])
+        self.assertEqual(frames["go2-b"], "odom")
 
     def test_close_and_escape_stop_capture_and_reopened_dialog_receives_frames(self):
         self._add_mock_robot()
