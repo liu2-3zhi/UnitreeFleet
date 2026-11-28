@@ -96,6 +96,35 @@ class ChoreoPrecisionTests(unittest.TestCase):
         self.assertEqual(editor._script.tracks[1].steps[0].label, "Step on B")
         self.assertEqual(editor._script.tracks[1].steps[1].label, "Second on B")
 
+    def test_editor_loads_confirmed_alignment_by_robot_id(self):
+        self.manager.set_ground_alignment(
+            "0",
+            {"0": (0, 0, 0, 0), "1": (1.2, -0.4, 0.1, 0.3)},
+            {"0": "map", "1": "map"},
+        )
+        with patch.object(self.manager, "fetch_audio_list"):
+            editor = ChoreoEditorDialog(
+                self.manager, initial_script=self.script, ordered_robots=self.robots)
+
+        editor._load_ground_alignment()
+
+        markers = editor._script.relative_position["ground_markers"]
+        self.assertAlmostEqual(markers[1]["x_m"], 1.2)
+        self.assertAlmostEqual(markers[1]["y_m"], -0.4)
+        self.assertAlmostEqual(markers[1]["yaw_rad"], 0.3)
+        self.assertTrue(editor._script.relative_position["enabled"])
+
+    def test_alignment_load_rejects_partial_device_set(self):
+        self.manager.set_ground_alignment("0", {"0": (0, 0, 0, 0)}, {"0": "map"})
+        with patch("choreography.QMessageBox.warning") as warning:
+            editor = ChoreoEditorDialog(
+                self.manager, initial_script=self.script, ordered_robots=self.robots)
+            original = [dict(marker) for marker in
+                        editor._script.relative_position["ground_markers"]]
+            editor._load_ground_alignment()
+        warning.assert_called_once()
+        self.assertEqual(editor._script.relative_position["ground_markers"], original)
+
     def test_editor_does_not_swap_different_robot_types(self):
         self.script.tracks[1].robot_type = ROBOT_TYPE_G1
         self.robots[1].robot_type = ROBOT_TYPE_G1
@@ -128,6 +157,57 @@ class ChoreoPrecisionTests(unittest.TestCase):
         script = ChoreoScript.from_dict(editor._script.to_dict())
         self.assertAlmostEqual(script.tracks[0].steps[2].parameters["speed_mps"], 0.30)
         self.assertNotIn("speed_mps", script.tracks[0].steps[0].parameters)
+
+    def test_legacy_script_loads_with_relative_position_disabled(self):
+        legacy = {
+            "name": "旧编排",
+            "tracks": [{
+                "role_name": "#1 Go2",
+                "robot_type": ROBOT_TYPE_GO2,
+                "steps": [],
+            }],
+        }
+
+        script = ChoreoScript.from_dict(legacy)
+
+        self.assertFalse(script.relative_position["enabled"])
+        self.assertEqual(script.relative_position["reference_track"], 0)
+
+    def test_player_waits_for_relative_position_handshake_before_playback(self):
+        self.script.relative_position = {
+            "enabled": True,
+            "reference_track": 0,
+            "ground_markers": [
+                {"x_m": 0.0, "y_m": 0.0, "z_m": 0.0, "yaw_rad": 0.0},
+                {"x_m": 1.0, "y_m": 0.0, "z_m": 0.0, "yaw_rad": 0.0},
+            ],
+        }
+        player = ChoreoPlayerDialog(self.script, self.manager, self.robots)
+        ready = Future()
+        with patch.object(self.manager, "start_relative_position_hold",
+                          return_value=ready) as start, patch.object(
+            self.manager, "cancel_relative_position_hold") as cancel, patch.object(
+                self.manager, "stop_choreography") as stop:
+            player._play_btn.click()
+            start.assert_called_once_with(
+                ["0", "1"],
+                {
+                    "0": self.script.relative_position["ground_markers"][0],
+                    "1": self.script.relative_position["ground_markers"][1],
+                },
+                "0",
+            )
+            self.assertFalse(player._playing)
+            self.assertTrue(player._stop_btn.isEnabled())
+
+            ready.set_result("choreography")
+            player._poll_relative_position_hold()
+            self.assertTrue(player._playing)
+
+            self.manager.relative_position_failed.emit("choreography", "位姿反馈中断")
+            cancel.assert_called_once_with("choreography")
+            stop.assert_called_once_with(["0", "1"])
+            self.assertFalse(player._playing)
 
     def test_player_passes_custom_speed_to_the_manager(self):
         self.script.tracks[0].steps[0].parameters["speed_mps"] = 0.27

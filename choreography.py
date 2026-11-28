@@ -50,9 +50,10 @@ from PyQt6.QtCore import Qt, QTimer, QRect, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen, QFont
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QButtonGroup, QDialog, QFileDialog, QGroupBox,
+    QAbstractItemView, QButtonGroup, QDialog, QDialogButtonBox, QFileDialog, QGroupBox,
     QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMessageBox, QProgressBar, QCheckBox,
+    QHeaderView, QTableWidget, QTableWidgetItem,
     QPushButton, QScrollArea, QSizePolicy, QSlider, QDoubleSpinBox, QSpinBox, QStyle,
     QSplitter, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
     QComboBox,
@@ -67,6 +68,7 @@ from backend import (
 )
 from i18n import tr
 from precision_controls import PrecisionMoveInputs
+from relative_position import ground_marker_values
 
 logger = logging.getLogger("unitree.choreo")
 
@@ -256,6 +258,11 @@ class ChoreoScript:
     def __init__(self, name: str = "新编排"):
         self.name   = name
         self.tracks: List[ChoreoTrack] = []
+        self.relative_position = {
+            "enabled": False,
+            "reference_track": 0,
+            "ground_markers": [],
+        }
 
     def total_duration_ms(self) -> int:
         if not self.tracks:
@@ -286,6 +293,12 @@ class ChoreoScript:
     def to_dict(self) -> dict:
         return {
             "name":   self.name,
+            "relative_position": {
+                "enabled": bool(self.relative_position.get("enabled", False)),
+                "reference_track": int(self.relative_position.get("reference_track", 0)),
+                "ground_markers": [dict(marker) for marker in
+                                   self.relative_position.get("ground_markers", [])],
+            },
             "tracks": [
                 {
                     "role_name":  t.role_name,
@@ -308,6 +321,22 @@ class ChoreoScript:
     @classmethod
     def from_dict(cls, d: dict) -> "ChoreoScript":
         script = cls(name=d.get("name", "编排"))
+        relative = d.get("relative_position", {})
+        if isinstance(relative, dict):
+            script.relative_position = {
+                "enabled": bool(relative.get("enabled", False)),
+                "reference_track": max(0, int(relative.get("reference_track", 0) or 0)),
+                "ground_markers": [],
+            }
+            for marker in relative.get("ground_markers", []):
+                try:
+                    values = ground_marker_values(marker)
+                except (TypeError, ValueError):
+                    values = (0.0, 0.0, 0.0, 0.0)
+                script.relative_position["ground_markers"].append({
+                    "x_m": values[0], "y_m": values[1],
+                    "z_m": values[2], "yaw_rad": values[3],
+                })
         for td in d.get("tracks", []):
             track = ChoreoTrack(
                 role_name=td["role_name"],
@@ -768,6 +797,7 @@ class ChoreoEditorDialog(QDialog):
         self._sel_track_idx   = -1
         self._sel_step_idx    = -1
         self._is_dirty        = False
+        self._ensure_relative_position_data()
 
         self.setWindowTitle(tr("机器人编排编辑器"))
         self.resize(1150, 760)
@@ -828,8 +858,32 @@ class ChoreoEditorDialog(QDialog):
         top.addWidget(play_btn)
         top.addSpacing(10)
         top.addWidget(clear_btn)
+        self._relative_position_check = QCheckBox(tr("保持相对位置"))
+        self._relative_position_check.setChecked(
+            self._script.relative_position["enabled"])
+        self._relative_position_check.toggled.connect(
+            self._on_relative_position_toggled)
+        self._relative_position_btn = QPushButton(tr("设置地面标记"))
+        self._relative_position_btn.setStyleSheet(_BTN)
+        self._relative_position_btn.setFixedHeight(30)
+        self._relative_position_btn.clicked.connect(
+            self._edit_relative_position_markers)
+        self._alignment_btn = QPushButton(tr("载入点云配准"))
+        self._alignment_btn.setStyleSheet(_BTN)
+        self._alignment_btn.setFixedHeight(30)
+        self._alignment_btn.clicked.connect(self._load_ground_alignment)
+        top.addSpacing(12)
+        top.addWidget(self._relative_position_check)
+        top.addWidget(self._relative_position_btn)
+        top.addWidget(self._alignment_btn)
         top.addStretch()
         root.addLayout(top)
+
+        self._relative_position_hint = QLabel(tr(
+            "保持功能优先使用设备雷达定位位姿；不可用时回退运动状态里程计。地面标记仅作粗略初始参考，误差会累计。"))
+        self._relative_position_hint.setStyleSheet("color:#f9e2af; font-size:10px;")
+        root.addWidget(self._relative_position_hint)
+        self._update_relative_position_controls()
 
         # ── 主区域：左（角色列表）| 右（动作选 + 步骤列表）──
         h_split = QSplitter(Qt.Orientation.Horizontal)
@@ -939,6 +993,178 @@ class ChoreoEditorDialog(QDialog):
         v.addWidget(grp)
         v.addStretch()
         return w
+
+    def _ensure_relative_position_data(self):
+        settings = self._script.relative_position
+        markers = settings.setdefault("ground_markers", [])
+        while len(markers) < len(self._script.tracks):
+            markers.append({"x_m": 0.0, "y_m": 0.0, "z_m": 0.0, "yaw_rad": 0.0})
+        del markers[len(self._script.tracks):]
+        reference = settings.get("reference_track", 0)
+        go2_indices = [index for index, track in enumerate(self._script.tracks)
+                       if track.robot_type == ROBOT_TYPE_GO2]
+        if reference not in go2_indices and go2_indices:
+            settings["reference_track"] = go2_indices[0]
+
+    def _update_relative_position_controls(self):
+        if not hasattr(self, "_relative_position_check"):
+            return
+        available = sum(track.robot_type == ROBOT_TYPE_GO2
+                        for track in self._script.tracks) >= 2
+        self._relative_position_check.setEnabled(available)
+        self._relative_position_btn.setEnabled(available)
+        if not available and self._relative_position_check.isChecked():
+            self._relative_position_check.blockSignals(True)
+            self._relative_position_check.setChecked(False)
+            self._relative_position_check.blockSignals(False)
+            self._script.relative_position["enabled"] = False
+
+    def _on_relative_position_toggled(self, enabled: bool):
+        self._script.relative_position["enabled"] = bool(enabled)
+        self._mark_dirty()
+
+    def _load_ground_alignment(self):
+        alignment = getattr(self._mgr, "ground_alignment", None)
+        if not alignment:
+            QMessageBox.information(self, tr("没有点云配准"),
+                                     tr("请先在联合采集中完成鼠标标记和点云对比。"))
+            return
+        _reference_id, transforms, _frames = alignment
+        robots = self._devices_in_order()
+        self._ensure_relative_position_data()
+        go2_tracks = [index for index, track in enumerate(self._script.tracks)
+                      if track.robot_type == ROBOT_TYPE_GO2]
+        if len(go2_tracks) < 2:
+            QMessageBox.warning(self, tr("点云配准不匹配"),
+                                tr("保持相对位置至少需要两台 Go2 设备。"))
+            return
+        assignments = []
+        for track_index in go2_tracks:
+            if track_index >= len(robots) or robots[track_index].robot_type != ROBOT_TYPE_GO2:
+                assignments = []
+                break
+            robot = robots[track_index]
+            pose = transforms.get(robot.id)
+            if pose is None:
+                assignments = []
+                break
+            assignments.append((track_index, pose))
+        if len(assignments) != len(go2_tracks):
+            QMessageBox.warning(self, tr("点云配准不匹配"),
+                                tr("配准结果必须包含当前编排中的全部 Go2 设备。"))
+            return
+        markers = self._script.relative_position["ground_markers"]
+        for track_index, pose in assignments:
+            x, y, z, yaw = (float(value) for value in pose)
+            markers[track_index] = {
+                "x_m": x, "y_m": y, "z_m": z,
+                "yaw_rad": yaw,
+            }
+        self._script.relative_position["enabled"] = True
+        self._relative_position_check.setChecked(True)
+        self._relative_position_hint.setText(tr(
+            "已载入 {count} 台设备的点云配准位置；运行时仍会按位姿反馈修正。",
+            count=len(assignments)))
+        self._mark_dirty()
+        self._log_alignment_loaded(len(assignments))
+
+    def _log_alignment_loaded(self, count: int):
+        logger.info("编排载入点云配准：%d 台设备", count)
+
+    def _edit_relative_position_markers(self):
+        from PyQt6.QtWidgets import QComboBox
+
+        self._ensure_relative_position_data()
+        go2_indices = [index for index, track in enumerate(self._script.tracks)
+                       if track.robot_type == ROBOT_TYPE_GO2]
+        if len(go2_indices) < 2:
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("设置编排地面标记"))
+        dialog.resize(720, min(180 + len(go2_indices) * 40, 620))
+        layout = QVBoxLayout(dialog)
+        reference_row = QHBoxLayout()
+        reference_row.addWidget(QLabel(tr("参考设备")))
+        reference_combo = QComboBox()
+        robots = self._devices_in_order()
+        for index in go2_indices:
+            track = self._script.tracks[index]
+            robot = robots[index] if index < len(robots) else None
+            name = robot.name if robot else track.role_name
+            reference_combo.addItem(f"{track.role_name} · {name}", index)
+        current_reference = self._script.relative_position["reference_track"]
+        combo_index = reference_combo.findData(current_reference)
+        reference_combo.setCurrentIndex(max(0, combo_index))
+        reference_row.addWidget(reference_combo)
+        reference_row.addStretch()
+        layout.addLayout(reference_row)
+
+        hint = QLabel(tr(
+            "以地面为 XY 平面，Z 为离地高度；航向按地面方向估算。人工标记只是辅助信息。"))
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#f9e2af; font-size:10px;")
+        layout.addWidget(hint)
+
+        table = QTableWidget(len(go2_indices), 5, dialog)
+        table.setHorizontalHeaderLabels([
+            tr("设备轨道"), tr("地面 X (m)"), tr("地面 Y (m)"),
+            tr("Z (m)"), tr("航向 (°)"),
+        ])
+        table.verticalHeader().setVisible(False)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for column in range(1, 5):
+            table.horizontalHeader().setSectionResizeMode(
+                column, QHeaderView.ResizeMode.ResizeToContents)
+        marker_controls = {}
+        for row, track_index in enumerate(go2_indices):
+            track = self._script.tracks[track_index]
+            robot = robots[track_index] if track_index < len(robots) else None
+            name = robot.name if robot else tr("未分配设备")
+            label = QTableWidgetItem(f"{track.role_name} · {name}")
+            label.setData(Qt.ItemDataRole.UserRole, track_index)
+            table.setItem(row, 0, label)
+            values = ground_marker_values(
+                self._script.relative_position["ground_markers"][track_index])
+            row_controls = []
+            for column in range(1, 4):
+                spin = QDoubleSpinBox()
+                spin.setRange(-100.0, 100.0)
+                spin.setDecimals(3)
+                spin.setSingleStep(0.1)
+                spin.setValue(values[column - 1])
+                table.setCellWidget(row, column, spin)
+                row_controls.append(spin)
+            yaw = QDoubleSpinBox()
+            yaw.setRange(-180.0, 180.0)
+            yaw.setDecimals(1)
+            yaw.setSingleStep(5.0)
+            yaw.setValue(math.degrees(values[3]))
+            table.setCellWidget(row, 4, yaw)
+            row_controls.append(yaw)
+            marker_controls[track_index] = row_controls
+        layout.addWidget(table, 1)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=dialog,
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        markers = self._script.relative_position["ground_markers"]
+        for track_index, controls in marker_controls.items():
+            markers[track_index] = {
+                "x_m": controls[0].value(),
+                "y_m": controls[1].value(),
+                "z_m": controls[2].value(),
+                "yaw_deg": controls[3].value(),
+            }
+        self._script.relative_position["reference_track"] = reference_combo.currentData()
+        self._mark_dirty()
 
     # ── 步骤面板（动作选择 + 步骤列表）────────────────────────
 
@@ -1480,6 +1706,7 @@ class ChoreoEditorDialog(QDialog):
         idx = len(self._script.tracks)
         track = ChoreoTrack(_slot_role_name(idx, robot_type), robot_type)
         self._script.tracks.append(track)
+        self._ensure_relative_position_data()
         self._is_dirty = True
         self._refresh_track_list()
         self._timeline.set_script(self._script)
@@ -1502,6 +1729,9 @@ class ChoreoEditorDialog(QDialog):
                 return
         name = track.role_name
         self._script.tracks.pop(idx)
+        markers = self._script.relative_position.get("ground_markers", [])
+        if idx < len(markers):
+            markers.pop(idx)
         renumber_tracks(self._script)
         self._is_dirty = True
         self._sel_track_idx = -1
@@ -1522,6 +1752,7 @@ class ChoreoEditorDialog(QDialog):
                 return
         self._is_dirty = True
         self._script.tracks.clear()
+        self._script.relative_position["ground_markers"] = []
         for i, robot in enumerate(robots):
             self._script.tracks.append(
                 ChoreoTrack(_slot_role_name(i, robot.robot_type),
@@ -1538,6 +1769,7 @@ class ChoreoEditorDialog(QDialog):
         return list(self._get_ordered_robots() or []) if self._get_ordered_robots else self._ordered_robots
 
     def _refresh_track_list(self, selected_row: Optional[int] = None):
+        self._ensure_relative_position_data()
         prev = self._track_list.currentRow() if selected_row is None else selected_row
         self._track_list.clear()
         robots = self._devices_in_order()
@@ -1554,6 +1786,7 @@ class ChoreoEditorDialog(QDialog):
             self._track_list.addItem(item)
             labels.append(label)
         self._timeline.set_track_labels(labels)
+        self._update_relative_position_controls()
         if 0 <= prev < self._track_list.count():
             self._track_list.setCurrentRow(prev)
         self._update_track_move_buttons()
@@ -2027,6 +2260,8 @@ class ChoreoPlayerDialog(QDialog):
         self._audio_requests: Dict[str, int] = {}
         self._audio_catalogs: Dict[str, list] = {}
         self._audio_started: Dict[str, str] = {}
+        self._relative_hold_future: Optional[Future] = None
+        self._relative_hold_id: Optional[str] = None
         # 电脑端音频播放器按轨道保存，避免同一轨道的新步骤覆盖旧播放器的状态。
         self._local_audio_players: Dict[int, QMediaPlayer] = {}
         self._local_audio_outputs: Dict[int, QAudioOutput] = {}
@@ -2036,6 +2271,9 @@ class ChoreoPlayerDialog(QDialog):
         self._timer = QTimer(self)
         self._timer.setInterval(20)   # 20ms tick，提高播放时间精度
         self._timer.timeout.connect(self._tick)
+        self._relative_position_timer = QTimer(self)
+        self._relative_position_timer.setInterval(50)
+        self._relative_position_timer.timeout.connect(self._poll_relative_position_hold)
 
         self.setWindowTitle(tr("编排播放器"))
         self.resize(720, 520)
@@ -2043,6 +2281,8 @@ class ChoreoPlayerDialog(QDialog):
         self.setStyleSheet(_DIALOG_STYLE)
         self._build_ui()
         self._mgr.audio_list_result.connect(self._on_audio_list_result)
+        self._mgr.relative_position_status.connect(self._on_relative_position_status)
+        self._mgr.relative_position_failed.connect(self._on_relative_position_failed)
         if not ok:
             self._log(tr("⚠ 布局不匹配：{msg}", msg=msg), "#f38ba8")
 
@@ -2118,6 +2358,16 @@ class ChoreoPlayerDialog(QDialog):
             map_grid.addWidget(warn, n_rows, 0, 1, 2)
 
         root.addWidget(map_grp)
+        relative_status = QLabel()
+        relative_status.setWordWrap(True)
+        relative_status.setStyleSheet("color:#f9e2af; font-size:11px;")
+        self._relative_status = relative_status
+        if self._script.relative_position.get("enabled", False):
+            relative_status.setText(tr(
+                "已启用保持相对位置：使用编排中的地面人工标记进行粗略对齐，误差会随里程计累计。"))
+        else:
+            relative_status.setText(tr("保持相对位置未启用"))
+        root.addWidget(relative_status)
 
         # 进度条
         prog_grp = QGroupBox(tr("播放进度"))
@@ -2209,6 +2459,31 @@ class ChoreoPlayerDialog(QDialog):
             self._start_playback()
 
     def _start_playback(self):
+        if self._script.relative_position.get("enabled", False):
+            config = self._relative_position_config()
+            if config is None:
+                self._log(tr("保持相对位置配置无效，请检查轨道和地面标记。"), "#f38ba8")
+                self._play_btn.setEnabled(self._compat_ok)
+                self._stop_btn.setEnabled(False)
+                return
+            robot_ids, markers, reference_id = config
+            try:
+                self._relative_hold_id = "choreography"
+                self._relative_hold_future = self._mgr.start_relative_position_hold(
+                    robot_ids, markers, reference_id)
+            except Exception as exc:
+                self._relative_hold_future = None
+                self._relative_hold_id = None
+                self._log(tr("保持相对位置启动失败：{err}", err=str(exc)), "#f9e2af")
+                self._play_btn.setEnabled(self._compat_ok)
+                self._stop_btn.setEnabled(False)
+                return
+            self._log(tr("正在等待所有 Go2 的有效位姿反馈…"))
+            self._relative_position_timer.start()
+            return
+        self._begin_playback()
+
+    def _begin_playback(self):
         self._playing  = True
         self._track_playback = [_TrackPlayback() for _ in self._script.tracks]
         self._total_ms = self._script.total_duration_ms()
@@ -2234,9 +2509,12 @@ class ChoreoPlayerDialog(QDialog):
 
     def _on_stop(self):
         if (not self._playing and not self._audio_requests
-                and not self._local_audio_players and not self._audio_started):
+                and not self._local_audio_players and not self._audio_started
+                and not self._relative_hold_future and not self._relative_hold_id):
             return
         self._audio_requests.clear()
+        self._relative_position_timer.stop()
+        self._stop_relative_position_hold()
         if self._playing:
             self._playing = False
             self._timer.stop()
@@ -2257,10 +2535,14 @@ class ChoreoPlayerDialog(QDialog):
         self._mgr.log_user_action("编排停止播放", self._script.name)
 
     def _motion_robot_ids(self) -> List[str]:
-        return [robot_id for track, robot_id in zip(self._script.tracks, self._role_robot_ids)
-                if robot_id is not None and any(
+        robot_ids = [robot_id for track, robot_id in zip(self._script.tracks, self._role_robot_ids)
+                     if robot_id is not None and any(
                     step.action_type in ("move", "precision", "sport", "arm", "g1_mode")
                     for step in track.steps)]
+        relative_config = self._relative_position_config()
+        if relative_config is not None:
+            robot_ids.extend(relative_config[0])
+        return list(dict.fromkeys(robot_ids))
 
     def _stop_sport_commands(self) -> bool:
         """编排结束/停止时的收尾指令：StopMove + 切 normal + RecoveryStand，
@@ -2284,8 +2566,11 @@ class ChoreoPlayerDialog(QDialog):
         emergency_stop_all 把两种机器人混在一起无脑发出去）。
         """
         if (self._playing or self._audio_requests or self._local_audio_players
-                or self._audio_started):
+                or self._audio_started or self._relative_hold_future
+                or self._relative_hold_id):
             self._audio_requests.clear()
+            self._relative_position_timer.stop()
+            self._stop_relative_position_hold()
             if self._playing:
                 self._playing = False
                 self._timer.stop()
@@ -2321,6 +2606,8 @@ class ChoreoPlayerDialog(QDialog):
         if not self._playing:
             return
 
+        self._poll_relative_position_hold()
+
         elapsed_ms = self._elapsed_ms()
         self._resume_audio_tracks(elapsed_ms)
         self._resume_precision_tracks(elapsed_ms)
@@ -2345,6 +2632,76 @@ class ChoreoPlayerDialog(QDialog):
             for track, state in zip(self._script.tracks, self._track_playback)
         ):
             self._on_finish()
+
+    def _relative_position_config(self):
+        settings = self._script.relative_position
+        if not settings.get("enabled", False):
+            return None
+        markers = settings.get("ground_markers", [])
+        if not isinstance(markers, list):
+            return None
+        go2_tracks = [index for index, track in enumerate(self._script.tracks)
+                      if track.robot_type == ROBOT_TYPE_GO2]
+        if len(go2_tracks) < 2:
+            return None
+        reference_track = settings.get("reference_track", go2_tracks[0])
+        if reference_track not in go2_tracks:
+            reference_track = go2_tracks[0]
+        robot_ids = {}
+        marker_map = {}
+        for track_index in go2_tracks:
+            if track_index >= len(markers):
+                return None
+            robot_id = self._role_robot_ids[track_index]
+            marker = markers[track_index]
+            if robot_id is None:
+                return None
+            try:
+                ground_marker_values(marker)
+            except (TypeError, ValueError):
+                return None
+            robot_ids[track_index] = robot_id
+            marker_map[robot_id] = marker
+        return (list(robot_ids.values()), marker_map,
+                robot_ids[reference_track])
+
+    def _poll_relative_position_hold(self):
+        future = self._relative_hold_future
+        if future is None or not future.done():
+            return
+        self._relative_hold_future = None
+        try:
+            future.result()
+        except Exception as exc:
+            self._relative_position_timer.stop()
+            self._relative_hold_id = None
+            self._log(tr("保持相对位置已停止：{err}", err=str(exc)), "#f9e2af")
+            self._play_btn.setEnabled(self._compat_ok)
+            self._stop_btn.setEnabled(False)
+            return
+        self._relative_position_timer.stop()
+        self._begin_playback()
+
+    def _on_relative_position_status(self, hold_id: str, message: str):
+        if hold_id == self._relative_hold_id:
+            self._log(message, "#f9e2af")
+
+    def _on_relative_position_failed(self, hold_id: str, error: str):
+        if hold_id != self._relative_hold_id:
+            return
+        self._log(tr("保持相对位置失效，正在停止编排：{err}", err=error), "#f38ba8")
+        if self._playing:
+            self._on_stop()
+
+    def _stop_relative_position_hold(self):
+        if self._relative_hold_future is None and self._relative_hold_id is None:
+            return
+        try:
+            self._mgr.cancel_relative_position_hold(self._relative_hold_id or "choreography")
+        except Exception as exc:
+            self._log(tr("停止相对位置保持失败：{err}", err=str(exc)), "#f9e2af")
+        self._relative_hold_future = None
+        self._relative_hold_id = None
 
     def _elapsed_ms(self):
         return int((_time.monotonic() - self._start_t) * 1000)
@@ -2452,6 +2809,12 @@ class ChoreoPlayerDialog(QDialog):
         if step.audio_mode != "async":
             self._prev_step_type[track_idx] = step.action_type
 
+        # A scripted follower motion owns its velocity output for the duration
+        # of that step.  Pause only the formation correction for this robot and
+        # keep the shared telemetry subscription alive.
+        self._set_relative_pause(track_idx, step.action_type in
+                                  ("move", "precision", "sport"))
+
         self._log(
             f"▶ {track.role_name} [{robot.name}]：{step.label}",
             "#89b4fa")
@@ -2507,6 +2870,7 @@ class ChoreoPlayerDialog(QDialog):
                 continue
             state.precision_wait = None
             state.next_ms = elapsed_ms
+            self._set_relative_pause(ti, False)
             try:
                 future.result()
             except Exception as error:
@@ -2519,6 +2883,16 @@ class ChoreoPlayerDialog(QDialog):
     def _skip_track(self, track_idx: int):
         self._track_playback[track_idx].next_step = len(self._script.tracks[track_idx].steps)
         self._delayed_audio = [event for event in self._delayed_audio if event[1] != track_idx]
+        self._set_relative_pause(track_idx, False)
+
+    def _set_relative_pause(self, track_idx: int, paused: bool):
+        hold_id = self._relative_hold_id
+        if not hold_id or track_idx >= len(self._role_robot_ids):
+            return
+        robot_id = self._role_robot_ids[track_idx]
+        setter = getattr(self._mgr, "set_relative_position_hold_paused", None)
+        if robot_id and callable(setter):
+            setter(hold_id, robot_id, paused)
 
     def _play_audio_step(self, track_idx: int, robot: RobotInfo, step: ChoreoStep):
         if not robot.is_go2:
@@ -2661,6 +3035,7 @@ class ChoreoPlayerDialog(QDialog):
         if entry:
             robot_id = entry[0]
             self._mgr.send_joystick([robot_id], 0.0, 0.0, 0.0)
+        self._set_relative_pause(track_idx, False)
 
     def _setup_continuous_gait(self):
         """编排播放前，设置所有 Go2 为连续行走模式。需要恢复的先 RecoveryStand。"""
@@ -2697,6 +3072,8 @@ class ChoreoPlayerDialog(QDialog):
 
         self._playing = False
         self._timer.stop()
+        self._relative_position_timer.stop()
+        self._stop_relative_position_hold()
         self._stop_all_moves()
         self._pause_choreo_audio(completed=True)
         # 编排时间线走完后必须主动发收尾指令：
@@ -2740,6 +3117,10 @@ class ChoreoPlayerDialog(QDialog):
             # 停掉定时器 & 清空状态，避免对话框销毁后 _tick 还在触发
             try:
                 self._timer.stop()
+            except Exception:
+                pass
+            try:
+                self._relative_position_timer.stop()
             except Exception:
                 pass
             self._active_moves.clear()

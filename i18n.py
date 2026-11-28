@@ -118,6 +118,14 @@ _EN: dict[str, str] = {
     "精细移动完成": "Precision move complete",
     "精细移动失败：{msg}": "Precision move failed: {msg}",
     "三维建图": "3D Mapping",
+    "摄像头": "Camera",
+    "实时点云（俯视）": "Live Point Cloud (Top View)",
+    "等待设备连接…": "Waiting for the robot to connect…",
+    "等待摄像头画面…": "Waiting for video…",
+    "等待点云…": "Waiting for point cloud…",
+    "该设备暂不支持点云预览": "Point cloud preview is unavailable on this device",
+    "暂未收到数据": "No data received",
+    "预览连接失败": "Could not start the preview",
     "手动采集 LiDAR 点云并打开离线三维视图": "Capture LiDAR points manually and open the offline 3D view",
     "采集设备": "Capture device",
     "开始采集": "Start capture",
@@ -143,6 +151,21 @@ _EN: dict[str, str] = {
     "雷达数据已被其它采集会话占用": "LiDAR data is already used by another capture session",
     "三维采集已停止，共 {frames} 帧，{points} 个原始点": "3D capture stopped: {frames} frames, {points} raw points",
     "三维点云": "Unitree 3D point cloud",
+    "实时三维点云": "Live 3D point cloud",
+    "拖动旋转，滚轮缩放": "Drag to orbit and use the wheel to zoom",
+    "右键拖拽旋转，滚轮缩放，左键标记对应点":
+        "Right-drag to orbit, use the wheel to zoom, and left-click matching points.",
+    "设备：{name}": "Robot: {name}",
+    "设备 {name} 的三维点云，点击相同地面特征":
+        "3D cloud for {name}. Click matching ground features.",
+    "三维配准对比：蓝色 {reference}，红色 {current}":
+        "3D registration: blue {reference}, red {current}",
+    "参考 {reference} / 当前 {current}":
+        "Reference {reference} / current {current}",
+    "当前设备三维点云，点击两处相同地面特征":
+        "Current 3D cloud. Click two matching ground features.",
+    "三维配准对比，蓝色为参考，红色为当前设备":
+        "3D registration. Blue is reference and red is current.",
     "没有点云": "No point cloud",
     "请先开始采集、加载离线示例或导入 PCD。": "Start a capture, load the offline demo, or import a PCD first.",
     "导入失败": "Import failed",

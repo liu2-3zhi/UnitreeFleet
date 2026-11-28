@@ -19,8 +19,7 @@ from concurrent.futures import CancelledError, Future
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import (Qt, QSize, QTimer, pyqtSignal, QPoint, QModelIndex,
-                          QSignalBlocker,
-                          QItemSelection, QItemSelectionModel)
+                          QSignalBlocker, QItemSelectionModel)
 from PyQt6.QtGui import QColor, QPainter, QPixmap, QTextCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QDialog,
@@ -46,6 +45,7 @@ from i18n import tr, get_language, set_language
 from precision_controls import PrecisionMoveInputs
 from dialogs import AddByIPDialog, AutoAddDialog, ConfirmDeleteDialog, EditRobotDialog
 from mapping_dialog import MappingDialog
+from live_preview_panel import LivePreviewPanel
 from choreography import (ChoreoEditorDialog, ChoreoLibraryDialog,
                           ChoreoScript, RecordingSession, CHOREO_AUTO_DIR,
                           _sanitize_filename)
@@ -190,7 +190,6 @@ def _make_status_dot(status: str, size: int = 10) -> QPixmap:
 # ──────────────────────────────────────────────────────────
 class RobotListItemWidget(QWidget):
     reconnectRequested = pyqtSignal(str)   # robot_id
-    rowClicked = pyqtSignal(str, object)
     selectionToggled = pyqtSignal(str, bool)
 
     def __init__(self, robot: RobotInfo, parent=None):
@@ -288,11 +287,6 @@ class RobotListItemWidget(QWidget):
     def set_selected(self, selected: bool):
         with QSignalBlocker(self._select_cb):
             self._select_cb.setChecked(selected)
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.rowClicked.emit(self._robot_id, event.modifiers())
-        super().mousePressEvent(event)
 
     @property
     def robot_id(self) -> str:
@@ -597,26 +591,18 @@ class ConfigPickerDialog(QDialog):
 
 
 # ──────────────────────────────────────────────────────────
-# _ToggleListWidget — 普通点击单选，Shift 扩展选择
+# _ToggleListWidget — 普通点击单选，Ctrl/Shift 扩展选择
 # ──────────────────────────────────────────────────────────
 class _ToggleListWidget(QListWidget):
-    """List with ordinary single-selection and explicit Shift multi-selection."""
+    """Robot list with Qt's modifier selection and internal reordering."""
     orderChanged = pyqtSignal()   # 拖拽完成后发出
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.ContiguousSelection)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setDragEnabled(True)
-
-    def selectionCommand(self, index, event=None):
-        flags = super().selectionCommand(index, event)
-        if event is not None and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            if not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                flags &= ~QItemSelectionModel.SelectionFlag.Toggle
-                flags |= QItemSelectionModel.SelectionFlag.ClearAndSelect
-        return flags
 
     def dropEvent(self, event):
         super().dropEvent(event)
@@ -797,7 +783,7 @@ class RobotListPanel(QWidget):
         self._sel_count_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         root.addWidget(self._sel_count_lbl)
 
-        # ── 列表（普通点击单选，Shift 或行复选框多选）──
+        # ── 列表（普通点击单选，Ctrl/Shift 或行复选框多选）──
         self._list = _ToggleListWidget()
         self._list.setStyleSheet("""
             QListWidget { background: #181825; border: none; outline: none; }
@@ -946,7 +932,6 @@ class RobotListPanel(QWidget):
         item   = QListWidgetItem()
         widget = RobotListItemWidget(robot)
         widget.reconnectRequested.connect(self._on_item_reconnect)
-        widget.rowClicked.connect(self._on_row_clicked)
         widget.selectionToggled.connect(self._on_checkbox_selection)
         item.setSizeHint(QSize(0, 50))
         item.setData(Qt.ItemDataRole.UserRole, robot_id)
@@ -964,26 +949,6 @@ class RobotListPanel(QWidget):
         widget = self._widget_map.get(robot_id)
         if widget:
             widget.update_robot(robot)
-
-    def _on_row_clicked(self, robot_id: str, modifiers):
-        item = self._item_map.get(robot_id)
-        if item is None:
-            return
-        row = self._list.row(item)
-        if modifiers & Qt.KeyboardModifier.ShiftModifier:
-            anchor = self._list.currentRow()
-            if anchor < 0:
-                anchor = row
-            start, end = sorted((anchor, row))
-            selection = QItemSelection(
-                self._list.model().index(start, 0),
-                self._list.model().index(end, 0))
-            self._list.selectionModel().select(
-                selection, QItemSelectionModel.SelectionFlag.ClearAndSelect
-                | QItemSelectionModel.SelectionFlag.Rows)
-        else:
-            self._list.setCurrentItem(item,
-                QItemSelectionModel.SelectionFlag.ClearAndSelect)
 
     def _on_checkbox_selection(self, robot_id: str, checked: bool):
         item = self._item_map.get(robot_id)
@@ -1869,6 +1834,9 @@ class ControlPanel(QWidget):
         h_row.addWidget(self._reconnect_btn)
         root.addWidget(self._header)
 
+        self._live_preview = LivePreviewPanel(self._mgr)
+        root.addWidget(self._live_preview)
+
         # 内容堆叠
         self._stack = QStackedWidget()
 
@@ -1907,11 +1875,23 @@ class ControlPanel(QWidget):
         if self._mapping_dialog is None:
             self._mapping_dialog = MappingDialog(
                 self._mgr, selected_robot_ids=selected_ids, parent=self)
+            alignment_signal = getattr(self._mapping_dialog, "alignment_confirmed", None)
+            if alignment_signal is not None:
+                alignment_signal.connect(self._on_ground_alignment_confirmed)
         else:
             self._mapping_dialog.select_robots(selected_ids)
         self._mapping_dialog.show()
         self._mapping_dialog.raise_()
         self._mapping_dialog.activateWindow()
+
+    def _on_ground_alignment_confirmed(self, reference_id, _merged_map,
+                                       transforms, frames):
+        self._mgr.set_ground_alignment(reference_id, transforms, frames)
+        reference = self._mgr.get_robot(reference_id)
+        name = reference.name if reference else reference_id
+        logger.info("[三维建图] 已确认点云配准，参考设备=%s，设备数=%d",
+                    name, len(transforms))
+        self._log.append(tr("已保存点云配准，可在编排中使用；鼠标标记仅作为粗略初始值。"))
 
     def _make_movement_panel(self, tag: str) -> MovementButtonPanel:
         panel = MovementButtonPanel()
@@ -2064,6 +2044,7 @@ class ControlPanel(QWidget):
             old_panel.release_all()
 
         self._robot_ids = robot_ids
+        self._update_live_preview()
         if self._precision_robot_id is not None and robot_ids != [self._precision_robot_id]:
             self._cancel_precision_move()
         self._update_precision_controls()
@@ -2103,6 +2084,13 @@ class ControlPanel(QWidget):
             self._stack.setCurrentIndex(3)
 
         self._joystick_timer.start()
+
+    def _update_live_preview(self):
+        robot = self._mgr.get_robot(self._robot_ids[0]) if len(self._robot_ids) == 1 else None
+        if robot is None:
+            self._live_preview.set_robot(None, False, False)
+        else:
+            self._live_preview.set_robot(robot.id, robot.status == STATUS_CONNECTED, robot.is_go2)
 
     def get_active_panel(self) -> Optional[MovementButtonPanel]:
         idx = self._stack.currentIndex()
@@ -2180,6 +2168,7 @@ class ControlPanel(QWidget):
     def _on_any_status_changed(self, robot_id: str, status: str, _msg: str):
         if robot_id not in self._robot_ids:
             return
+        self._update_live_preview()
         if robot_id == self._precision_robot_id and status != STATUS_CONNECTED:
             self._cancel_precision_move()
         self._update_precision_controls()

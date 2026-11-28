@@ -5,9 +5,11 @@ import numpy as np
 
 from lidar_mapping import (
     PointCloudMap,
+    register_planar_frame,
     parse_native_lidar_message,
     parse_pose_message,
     synthetic_demo,
+    transform_points,
 )
 
 
@@ -23,6 +25,42 @@ class LidarMappingTests(unittest.TestCase):
         points = point_map.get_points()
         self.assertEqual(points.shape, (2, 3))
         np.testing.assert_allclose(points, [[1.0, 2.0, 3.0], [1.0, 4.0, 3.0]])
+
+    def test_planar_cloud_registration_refines_a_coarse_ground_marker_pose(self):
+        rng = np.random.default_rng(21)
+        local_points = np.column_stack((
+            rng.uniform(-3.0, 4.0, 900),
+            rng.uniform(-2.0, 2.0, 900),
+            rng.uniform(0.0, 1.4, 900),
+        ))
+        true_pose = (2.0, -1.0, 0.2, math.radians(15))
+        target_map = PointCloudMap(voxel_size=0.04)
+        target_map.add_frame(local_points, pose=true_pose)
+
+        estimate = register_planar_frame(
+            local_points,
+            target_map.snapshot(),
+            initial_pose=(2.18, -0.86, 0.2, math.radians(18)),
+        )
+
+        self.assertIsNotNone(estimate)
+        self.assertAlmostEqual(estimate[0], true_pose[0], delta=0.06)
+        self.assertAlmostEqual(estimate[1], true_pose[1], delta=0.06)
+        self.assertAlmostEqual(estimate[3], true_pose[3], delta=math.radians(1.2))
+
+    def test_planar_cloud_registration_rejects_nonoverlap_and_degenerate_clouds(self):
+        rng = np.random.default_rng(14)
+        source = np.column_stack((
+            rng.uniform(-1.0, 1.0, 400),
+            rng.uniform(-1.0, 1.0, 400),
+            rng.uniform(0.0, 1.0, 400),
+        ))
+        distant_target = transform_points(source, (10.0, 0.0, 0.0, 0.0))
+
+        self.assertIsNone(register_planar_frame(source, distant_target, (0.0, 0.0, 0.0, 0.0)))
+
+        line = np.column_stack((np.linspace(-2.0, 2.0, 100), np.zeros(100), np.linspace(0.0, 1.0, 100)))
+        self.assertIsNone(register_planar_frame(line, line, (0.0, 0.0, 0.0, 0.0)))
 
     def test_pcd_ascii_round_trip_and_binary_is_rejected(self):
         point_map = PointCloudMap(voxel_size=None)
@@ -55,6 +93,14 @@ class LidarMappingTests(unittest.TestCase):
         self.assertEqual(point_map.point_count, 2)
         self.assertEqual(point_map.stats()["dropped_points"], 1)
         self.assertTrue(point_map.stats()["cap_reached"])
+
+    def test_cap_counts_every_point_from_rejected_voxels(self):
+        point_map = PointCloudMap(voxel_size=0.1, max_points=1)
+
+        point_map.add_frame([[0, 0, 0], [1, 0, 0], [1.01, 0, 0]])
+
+        self.assertEqual(point_map.point_count, 1)
+        self.assertEqual(point_map.dropped_points, 2)
 
     def test_pcd_export_ignores_browser_snapshot_sampling(self):
         point_map = PointCloudMap(voxel_size=None)

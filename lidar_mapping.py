@@ -16,7 +16,9 @@ __all__ = [
     "PointCloudMap",
     "parse_native_lidar_message",
     "parse_pose_message",
+    "register_planar_frame",
     "synthetic_demo",
+    "transform_points",
     "voxel_downsample",
 ]
 
@@ -88,28 +90,48 @@ class PointCloudMap:
             self._insert_points(_as_points(points))
 
     def _insert_points(self, points: np.ndarray) -> int:
-        inserted = 0
         current_count = self.point_count
-        for index, point in enumerate(points):
-            key = None
-            if self.voxel_size is not None:
-                key = tuple(np.floor(point / self.voxel_size).astype(np.int64).tolist())
-                if key in self._voxels:
-                    continue
-            if self.max_points is not None and current_count >= self.max_points:
-                self._dropped_points += 1
-                self._cap_reached = True
-                continue
-            if self.voxel_size is None:
-                self._raw_points[self._next_raw_key] = point.copy()
-                self._next_raw_key += 1
-                inserted += 1
-                current_count += 1
-                continue
+        if self.voxel_size is None:
+            available = len(points)
+            if self.max_points is not None:
+                available = min(available, max(0, self.max_points - current_count))
+            for offset, point in enumerate(points[:available]):
+                self._raw_points[self._next_raw_key + offset] = point.copy()
+            self._next_raw_key += available
+            dropped = len(points) - available
+            self._dropped_points += dropped
+            self._cap_reached |= dropped > 0
+            return available
+
+        voxel_indices = np.floor(points / self.voxel_size).astype(np.int64)
+        _, first_indices, voxel_counts = np.unique(
+            voxel_indices,
+            axis=0,
+            return_index=True,
+            return_counts=True,
+        )
+        source_order = np.argsort(first_indices)
+        first_indices = first_indices[source_order]
+        voxel_counts = voxel_counts[source_order]
+        unique_points = points[first_indices]
+        unique_voxels = voxel_indices[first_indices]
+
+        candidates = []
+        for voxel, point, count in zip(unique_voxels, unique_points, voxel_counts):
+            key = tuple(int(axis) for axis in voxel)
+            if key not in self._voxels:
+                candidates.append((key, point, int(count)))
+
+        available = len(candidates)
+        if self.max_points is not None:
+            available = min(available, max(0, self.max_points - current_count))
+        for key, point, _ in candidates[:available]:
             self._voxels[key] = point.copy()
-            inserted += 1
-            current_count += 1
-        return inserted
+
+        dropped = sum(count for _, _, count in candidates[available:])
+        self._dropped_points += dropped
+        self._cap_reached |= dropped > 0
+        return available
 
     @property
     def point_count(self) -> int:
@@ -230,6 +252,146 @@ def _transform_points(points: np.ndarray, pose: Sequence[float]) -> np.ndarray:
     transformed[:, :2] = points[:, :2] @ rotation.T
     transformed += (x, y, z)
     return transformed
+
+
+def transform_points(points: Any, pose: Sequence[float]) -> np.ndarray:
+    """Transform local-frame XYZ points by a planar (x, y, z, yaw) pose."""
+    return _transform_points(_as_points(points), pose)
+
+
+def _nearest_neighbors(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return target indices and squared distances for each source point."""
+    try:
+        import cv2
+    except ImportError as exc:
+        raise RuntimeError("OpenCV is required for point-cloud registration") from exc
+
+    index = cv2.flann_Index(
+        np.ascontiguousarray(target, dtype=np.float32),
+        dict(algorithm=1, trees=4),
+    )
+    indices, distances = index.knnSearch(
+        np.ascontiguousarray(source, dtype=np.float32),
+        1,
+        params=dict(checks=64),
+    )
+    return indices[:, 0], distances[:, 0]
+
+
+def _fit_planar_pose(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, float]:
+    """Least-squares SE(2) fit from paired XYZ samples."""
+    source_xy = source[:, :2]
+    target_xy = target[:, :2]
+    source_center = source_xy.mean(axis=0)
+    target_center = target_xy.mean(axis=0)
+    centered_source = source_xy - source_center
+    centered_target = target_xy - target_center
+    covariance = centered_source.T @ centered_target
+    left, singular_values, right = np.linalg.svd(covariance)
+    rotation = right.T @ left.T
+    if np.linalg.det(rotation) < 0:
+        right[-1, :] *= -1
+        rotation = right.T @ left.T
+    translation = target_center - rotation @ source_center
+    yaw = math.atan2(rotation[1, 0], rotation[0, 0])
+    return translation, yaw
+
+
+def register_planar_frame(
+    source_points: Any,
+    target_points: Any,
+    initial_pose: Sequence[float],
+    *,
+    max_translation_correction: float = 1.5,
+    max_yaw_correction: float = math.radians(45),
+) -> tuple[float, float, float, float] | None:
+    """Refine a rough ground-plane pose by matching overlapping 3D point clouds.
+
+    The returned pose transforms source points into the target coordinate frame.
+    ``None`` means the clouds were too small, degenerate, out of range, or failed
+    overlap/residual checks.  The initial pose should come from rough mouse marks.
+    """
+    source = _as_points(source_points)
+    target = _as_points(target_points)
+    pose = np.asarray(initial_pose, dtype=np.float64).reshape(-1)
+    max_translation_correction = _numeric(max_translation_correction)
+    max_yaw_correction = _numeric(max_yaw_correction)
+    if pose.size != 4 or not np.isfinite(pose).all():
+        raise ValueError("initial_pose must be (x, y, z, yaw) with finite values")
+    if max_translation_correction is None or max_translation_correction <= 0:
+        raise ValueError("max_translation_correction must be positive and finite")
+    if max_yaw_correction is None or max_yaw_correction <= 0:
+        raise ValueError("max_yaw_correction must be positive and finite")
+    if len(source) < 30 or len(target) < 30:
+        return None
+
+    source = voxel_downsample(source, 0.08)
+    target = voxel_downsample(target, 0.08)
+    if len(source) < 30 or len(target) < 30:
+        return None
+    if len(source) > 4_000:
+        source = source[np.linspace(0, len(source) - 1, 4_000, dtype=np.int64)]
+    if len(target) > 20_000:
+        target = target[np.linspace(0, len(target) - 1, 20_000, dtype=np.int64)]
+
+    target_xy_spread = np.linalg.eigvalsh(np.cov(target[:, :2], rowvar=False))
+    if target_xy_spread[-1] < 0.08 or target_xy_spread[0] < 1e-4:
+        return None
+
+    original_pose = pose.copy()
+    current_pose = pose.copy()
+    target_z_range = float(np.ptp(target[:, 2]))
+    for _ in range(35):
+        transformed = _transform_points(source, current_pose)
+        neighbor_indices, squared_distances = _nearest_neighbors(transformed, target)
+        distances = np.sqrt(np.maximum(squared_distances, 0.0))
+        distance_limit = 0.60 if target_z_range > 0.25 else 0.30
+        accepted = distances <= distance_limit
+        if np.count_nonzero(accepted) < 30:
+            return None
+
+        accepted_indices = np.flatnonzero(accepted)
+        # Trimming limits the effect of unmatched walls, clutter and moving objects.
+        keep_count = max(30, int(len(accepted_indices) * 0.82))
+        if keep_count < len(accepted_indices):
+            closest_order = np.argpartition(distances[accepted_indices], keep_count - 1)[:keep_count]
+            accepted_indices = accepted_indices[closest_order]
+        paired_source = transformed[accepted_indices]
+        paired_target = target[neighbor_indices[accepted_indices]]
+        translation, delta_yaw = _fit_planar_pose(paired_source, paired_target)
+        next_pose = current_pose.copy()
+        cosine, sine = math.cos(delta_yaw), math.sin(delta_yaw)
+        delta_rotation = np.array([[cosine, -sine], [sine, cosine]])
+        next_pose[0:2] = delta_rotation @ current_pose[0:2] + translation
+        next_pose[3] = current_pose[3] + delta_yaw
+        next_pose[2] += float(np.median(paired_target[:, 2] - paired_source[:, 2]))
+        pose_delta = max(
+            float(np.linalg.norm(next_pose[:2] - current_pose[:2])),
+            abs(next_pose[2] - current_pose[2]),
+            abs(math.atan2(math.sin(next_pose[3] - current_pose[3]), math.cos(next_pose[3] - current_pose[3]))),
+        )
+        current_pose = next_pose
+        if pose_delta < 1e-4:
+            break
+
+    correction_xy = float(np.linalg.norm(current_pose[:2] - original_pose[:2]))
+    correction_yaw = abs(math.atan2(
+        math.sin(current_pose[3] - original_pose[3]),
+        math.cos(current_pose[3] - original_pose[3]),
+    ))
+    correction_z = abs(float(current_pose[2] - original_pose[2]))
+    if correction_xy > max_translation_correction or correction_yaw > max_yaw_correction or correction_z > 0.35:
+        return None
+
+    transformed = _transform_points(source, current_pose)
+    neighbor_indices, squared_distances = _nearest_neighbors(transformed, target)
+    distances = np.sqrt(np.maximum(squared_distances, 0.0))
+    inliers = distances <= 0.22
+    if np.count_nonzero(inliers) < 30 or float(np.median(distances[inliers])) > 0.13:
+        return None
+    if float(np.count_nonzero(inliers) / len(source)) < 0.15:
+        return None
+    return tuple(float(value) for value in current_pose)
 
 
 def _read_pcd_source(source: os.PathLike[str] | str) -> str:

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 import math
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from PyQt6.QtCore import QTimer, Qt
+from PyQt6.QtCore import QPoint, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -20,20 +21,145 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
-    QDoubleSpinBox,
     QHeaderView,
     QCheckBox,
     QVBoxLayout,
+    QWidget,
 )
 
 from i18n import tr
-from lidar_mapping import PointCloudMap, synthetic_demo
+from lidar_mapping import PointCloudMap, register_planar_frame, synthetic_demo, transform_points
+from live_preview_panel import _PreviewSurface
 from mapping_viewer import open_point_cloud_viewer
 from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED
 
 
+class GroundCloudCanvas(_PreviewSurface):
+    """Interactive 3D cloud view that records corresponding ground landmarks."""
+
+    landmark_clicked = pyqtSignal(float, float, float)
+
+    def __init__(self, parent=None):
+        super().__init__(tr("三维点云"), parent)
+        self.setMinimumSize(240, 210)
+        self.setMaximumHeight(270)
+        self.setToolTip(tr("右键拖拽旋转，滚轮缩放，左键标记对应点"))
+        self._overlay = np.empty((0, 3), dtype=np.float64)
+        self._landmarks: list[tuple[float, float, float]] = []
+        self._owner_name = ""
+        self._message = tr("等待点云…")
+        self._marking = False
+
+    def set_owner_name(self, name: str):
+        self._owner_name = str(name or "")
+        self.setToolTip(tr("右键拖拽旋转，滚轮缩放，左键标记对应点")
+                        + (f"\n{self._owner_name}" if self._owner_name else ""))
+        self.update()
+
+    def set_cloud(self, points, overlay=None, landmarks=None):
+        points = np.asarray(points, dtype=np.float64)
+        self._points = points if points.ndim == 2 and points.shape[1:] == (3,) else np.empty((0, 3))
+        if len(self._points) > 8000:
+            self._points = self._points[np.linspace(0, len(self._points) - 1, 8000, dtype=np.int64)]
+        self._overlay = np.asarray(overlay, dtype=np.float64) if overlay is not None else np.empty((0, 3))
+        if self._overlay.ndim != 2 or self._overlay.shape[1:] != (3,):
+            self._overlay = np.empty((0, 3))
+        if len(self._overlay) > 8000:
+            self._overlay = self._overlay[np.linspace(0, len(self._overlay) - 1, 8000, dtype=np.int64)]
+        if landmarks is not None:
+            self._landmarks = list(landmarks)
+        self._message = "" if len(self._points) else tr("等待点云…")
+        self.update()
+
+    def set_marking(self, enabled):
+        self._marking = bool(enabled)
+        self.setCursor(Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor)
+
+    def clear_landmarks(self):
+        self._landmarks.clear()
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton:
+            self._dragging = True
+            self._last_mouse = event.position().toPoint()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        if self._marking and event.button() == Qt.MouseButton.LeftButton and len(self._points):
+            pixels, _depth, _radius = self._project(self._points)
+            click = np.array([event.position().x(), event.position().y()])
+            distances = np.sum((pixels - click) ** 2, axis=1)
+            point = self._points[int(np.argmin(distances))]
+            landmark = tuple(float(value) for value in point)
+            self._landmarks.append(landmark)
+            self.landmark_clicked.emit(*landmark)
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def _world_to_screen(self, xy):
+        values = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
+        points = np.column_stack((values, np.zeros(len(values))))
+        return self._project(points)[0]
+
+    def paintEvent(self, event):
+        if not len(self._points) and not len(self._overlay):
+            return super().paintEvent(event)
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#11111b"))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        clouds = [cloud for cloud in (self._points, self._overlay) if len(cloud)]
+        radius = max(float(np.linalg.norm(np.concatenate(clouds), axis=1).max()), 0.5)
+        self._draw_grid(painter, radius)
+        self._draw_cloud(painter, self._points, "#89b4fa", radius)
+        self._draw_cloud(painter, self._overlay, "#f38ba8", radius)
+        if self._owner_name:
+            painter.setPen(QColor("#f9e2af"))
+            painter.drawText(8, 18, tr("设备：{name}", name=self._owner_name))
+        for index, point in enumerate(self._landmarks, 1):
+            pixel = self._project(np.asarray([point]), radius)[0][0]
+            x, y = int(pixel[0]), int(pixel[1])
+            painter.setPen(QPen(QColor("#a6e3a1"), 2))
+            painter.drawLine(x - 6, y, x + 6, y)
+            painter.drawLine(x, y - 6, x, y + 6)
+            label = f"{self._owner_name} · {index}" if self._owner_name else str(index)
+            painter.drawText(x + 7, y - 6, label)
+
+        origin = self._project(np.zeros((1, 3)), radius)[0][0]
+        ox, oy = round(float(origin[0])), round(float(origin[1]))
+        painter.setPen(QPen(QColor("#e6f7ff"), 2))
+        painter.setBrush(QColor("#74c7ec"))
+        painter.drawEllipse(QPoint(ox, oy), 5, 5)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor("#74c7ec"), 1))
+        painter.drawEllipse(QPoint(ox, oy), 9, 9)
+
+    def _draw_cloud(self, painter, points, color, radius):
+        if not len(points):
+            return
+        pixels, depths, _radius = self._project(points, radius)
+        order = np.argsort(depths)[::-1]
+        pen = QPen(QColor(color), 2)
+        painter.setPen(pen)
+        painter.drawPoints([QPoint(round(float(pixels[index, 0])), round(float(pixels[index, 1])))
+                            for index in order])
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton:
+            self._dragging = False
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+
 class MappingDialog(QDialog):
     """Non-modal capture window so the operator can keep using movement controls."""
+
+    alignment_confirmed = pyqtSignal(str, object, object, object)
 
     def __init__(self, manager, selected_robot_id: Optional[str] = None,
                  parent=None, selected_robot_ids=None):
@@ -47,12 +173,19 @@ class MappingDialog(QDialog):
         self._selected_robot_id = selected_robot_id
         self._selected_robot_ids = set(initial_ids)
         self._map: Optional[PointCloudMap] = None
+        self._capture_maps: dict[str, PointCloudMap] = {}
+        self._map_poses: dict[str, tuple[float, float, float, float]] = {}
+        self._correction_poses: dict[str, tuple[float, float, float, float]] = {}
+        self._landmarks: dict[str, list[tuple[float, float, float]]] = {}
+        self._mark_robot_id: Optional[str] = None
+        self._alignment_future = None
+        self._merged_map: Optional[PointCloudMap] = None
+        self._alignment_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pointcloud-align")
         self._active_robot_id: Optional[str] = None
         self._active_robot_ids: set[str] = set()
         self._operation: Optional[Future] = None
         self._operations: dict[str, Future] = {}
         self._operation_kind: dict[str, str] = {}
-        self._poses: dict[str, tuple[float, float, float, float]] = {}
         self._target_rows: dict[str, dict] = {}
         self._stopping = False
         self._operation_timer = QTimer(self)
@@ -77,30 +210,76 @@ class MappingDialog(QDialog):
         root.setSpacing(10)
 
         root.addWidget(QLabel(tr("采集设备（可多选）")))
-        self._target_table = QTableWidget(0, 6)
-        self._target_table.setHorizontalHeaderLabels(
-            [tr("采集"), tr("设备"), tr("X (m)"), tr("Y (m)"),
-             tr("Z (m)"), tr("偏航 (°)")])
+        self._target_table = QTableWidget(0, 2)
+        self._target_table.setHorizontalHeaderLabels([tr("采集"), tr("设备")])
         self._target_table.setSelectionMode(
             QAbstractItemView.SelectionMode.NoSelection)
         self._target_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._target_table.verticalHeader().setVisible(False)
         self._target_table.horizontalHeader().setSectionResizeMode(
             1, QHeaderView.ResizeMode.Stretch)
-        for column in (0, 2, 3, 4, 5):
-            self._target_table.horizontalHeader().setSectionResizeMode(
-                column, QHeaderView.ResizeMode.ResizeToContents)
+        self._target_table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.ResizeToContents)
         self._target_table.setMinimumHeight(90)
         root.addWidget(self._target_table)
+
+        marker_row = QHBoxLayout()
+        marker_row.addWidget(QLabel(tr("点云鼠标标记，用于粗略初始化配准")))
+        marker_row.addWidget(QLabel(tr("参考设备")))
+        self._reference_combo = QComboBox()
+        self._reference_combo.setMinimumContentsLength(12)
+        self._reference_combo.currentIndexChanged.connect(self._reference_changed)
+        marker_row.addWidget(self._reference_combo)
+        marker_row.addStretch()
+        root.addLayout(marker_row)
 
         # Kept as a compatibility alias for older callers and tests.  The table
         # is the visible multi-device selector.
         self._target_combo = QComboBox()
         self._target_combo.setVisible(False)
         root.addWidget(self._target_combo)
-        hint = QLabel(tr("各设备坐标会转换到同一张地图，默认偏移为 0。"))
-        hint.setStyleSheet("color:#a6adc8; font-size:11px;")
+        hint = QLabel(tr(
+            "先在参考点云标记特征，再在每台设备点云上按相同顺序标记至少两处。人工标记只提供初始位置，最后以点云对比配准结果为准。"))
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#f9e2af; font-size:11px;")
         root.addWidget(hint)
+
+        mark_controls = QHBoxLayout()
+        mark_controls.addWidget(QLabel(tr("鼠标标记设备")))
+        self._mark_robot_combo = QComboBox()
+        self._mark_robot_combo.currentIndexChanged.connect(self._mark_robot_changed)
+        mark_controls.addWidget(self._mark_robot_combo, 1)
+        self._mark_clear_btn = QPushButton(tr("清除当前标记"))
+        self._mark_clear_btn.clicked.connect(self._clear_current_landmarks)
+        mark_controls.addWidget(self._mark_clear_btn)
+        self._compare_btn = QPushButton(tr("对比点云并精配准"))
+        self._compare_btn.clicked.connect(self._compare_clouds)
+        self._compare_btn.setEnabled(False)
+        mark_controls.addWidget(self._compare_btn)
+        self._apply_alignment_btn = QPushButton(tr("确认应用配准"))
+        self._apply_alignment_btn.clicked.connect(self._apply_alignment)
+        self._apply_alignment_btn.setEnabled(False)
+        mark_controls.addWidget(self._apply_alignment_btn)
+        root.addLayout(mark_controls)
+
+        canvases = QHBoxLayout()
+        mark_column = QVBoxLayout()
+        self._mark_title = QLabel()
+        self._mark_title.setWordWrap(True)
+        mark_column.addWidget(self._mark_title)
+        self._mark_canvas = GroundCloudCanvas()
+        self._mark_canvas.landmark_clicked.connect(self._on_landmark_clicked)
+        self._mark_canvas.set_marking(True)
+        mark_column.addWidget(self._mark_canvas)
+        comparison_column = QVBoxLayout()
+        self._comparison_title = QLabel()
+        self._comparison_title.setWordWrap(True)
+        comparison_column.addWidget(self._comparison_title)
+        self._comparison_canvas = GroundCloudCanvas()
+        comparison_column.addWidget(self._comparison_canvas)
+        canvases.addLayout(mark_column, 1)
+        canvases.addLayout(comparison_column, 1)
+        root.addLayout(canvases)
 
         controls = QHBoxLayout()
         self._start_btn = QPushButton(tr("开始采集"))
@@ -179,23 +358,6 @@ class MappingDialog(QDialog):
             name_item.setData(Qt.ItemDataRole.UserRole, robot.id)
             self._target_table.setItem(row, 1, name_item)
             controls = {}
-            for column in (2, 3, 4):
-                spin = QDoubleSpinBox()
-                spin.setRange(-100.0, 100.0)
-                spin.setDecimals(3)
-                spin.setSingleStep(0.1)
-                spin.setSuffix(" m")
-                spin.setValue(self._poses.get(robot.id, (0, 0, 0, 0))[column - 2])
-                self._target_table.setCellWidget(row, column, spin)
-                controls[column] = spin
-            yaw = QDoubleSpinBox()
-            yaw.setRange(-180.0, 180.0)
-            yaw.setDecimals(1)
-            yaw.setSingleStep(5.0)
-            yaw.setSuffix(" °")
-            yaw.setValue(math.degrees(self._poses.get(robot.id, (0, 0, 0, 0))[3]))
-            self._target_table.setCellWidget(row, 5, yaw)
-            controls[5] = yaw
             controls[0] = checkbox
             self._target_rows[robot.id] = controls
         self._target_combo.blockSignals(False)
@@ -207,6 +369,8 @@ class MappingDialog(QDialog):
             rid for rid, controls in self._target_rows.items()
             if controls[0].isChecked()
         }
+        self._sync_reference_combo()
+        self._sync_mark_robot_combo()
         if candidates:
             self._select_all_by_default = False
         self._selected_robot_id = next(iter(self._selected_robot_ids), None)
@@ -222,7 +386,269 @@ class MappingDialog(QDialog):
             self._selected_robot_ids.discard(robot_id)
             if self._selected_robot_id == robot_id:
                 self._selected_robot_id = next(iter(self._selected_robot_ids), None)
+        self._invalidate_alignment()
+        self._sync_reference_combo(self._reference_combo.currentData())
+        self._sync_mark_robot_combo()
         self._start_btn.setEnabled(bool(self._selected_robot_ids))
+
+    def _sync_reference_combo(self, preferred_robot_id: Optional[str] = None):
+        if not hasattr(self, "_reference_combo"):
+            return
+        selected_ids = [
+            rid for rid, controls in self._target_rows.items()
+            if controls[0].isChecked()
+        ]
+        self._reference_combo.blockSignals(True)
+        self._reference_combo.clear()
+        for robot_id in selected_ids:
+            robot = self._mgr.robots.get(robot_id)
+            name = getattr(robot, "display_name", robot_id)
+            self._reference_combo.addItem(name, robot_id)
+        preferred_index = self._reference_combo.findData(preferred_robot_id)
+        self._reference_combo.setCurrentIndex(
+            preferred_index if preferred_index >= 0 else (0 if selected_ids else -1))
+        self._reference_combo.blockSignals(False)
+
+    def _sync_mark_robot_combo(self):
+        if not hasattr(self, "_mark_robot_combo"):
+            return
+        old_id = self._mark_robot_combo.currentData()
+        candidates = [rid for rid in self._target_rows
+                      if rid in self._selected_robot_ids]
+        self._mark_robot_combo.blockSignals(True)
+        self._mark_robot_combo.clear()
+        for robot_id in candidates:
+            robot = self._mgr.robots.get(robot_id)
+            self._mark_robot_combo.addItem(getattr(robot, "display_name", robot_id), robot_id)
+        preferred = old_id if old_id in candidates else self._reference_combo.currentData()
+        index = self._mark_robot_combo.findData(preferred)
+        self._mark_robot_combo.setCurrentIndex(index if index >= 0 else (0 if candidates else -1))
+        self._mark_robot_combo.blockSignals(False)
+        self._mark_robot_id = self._mark_robot_combo.currentData()
+        self._update_mark_views()
+
+    def _mark_robot_changed(self):
+        self._mark_robot_id = self._mark_robot_combo.currentData()
+        self._update_mark_views()
+
+    def _reference_changed(self):
+        self._invalidate_alignment()
+        self._update_mark_views()
+
+    def _invalidate_alignment(self):
+        self._merged_map = None
+        self._apply_alignment_btn.setEnabled(False)
+        reference_id = self._reference_combo.currentData()
+        if reference_id in self._capture_maps:
+            self._map = self._capture_maps[reference_id]
+
+    def _update_mark_views(self):
+        robot_id = self._mark_robot_id
+        if not robot_id:
+            self._mark_title.setText(tr("当前设备三维点云，点击两处相同地面特征"))
+            self._comparison_title.setText(tr("三维配准对比，蓝色为参考，红色为当前设备"))
+            self._mark_canvas.set_owner_name("")
+            self._mark_canvas.set_cloud(np.empty((0, 3)))
+            self._comparison_canvas.set_cloud(np.empty((0, 3)))
+            return
+        point_map = self._capture_maps.get(robot_id)
+        points = point_map.snapshot(max_points=30000) if point_map else np.empty((0, 3))
+        robot = self._mgr.robots.get(robot_id)
+        owner_name = getattr(robot, "display_name", robot_id)
+        self._mark_title.setText(tr("设备 {name} 的三维点云，点击相同地面特征",
+                                    name=owner_name))
+        self._mark_canvas.set_owner_name(owner_name)
+        self._mark_canvas.set_cloud(points, landmarks=self._landmarks.get(robot_id, []))
+        if self._merged_map:
+            self._update_comparison_view()
+        else:
+            self._comparison_canvas.set_cloud(np.empty((0, 3)))
+        self._compare_btn.setEnabled(
+            len(self._selected_robot_ids) >= 2
+            and all(self._capture_maps.get(rid) and self._capture_maps[rid].point_count
+                    for rid in self._selected_robot_ids)
+            and self._alignment_future is None
+            and not self._active_robot_ids
+        )
+
+    def _on_landmark_clicked(self, x, y, z):
+        robot_id = self._mark_robot_id
+        if not robot_id:
+            return
+        marks = self._landmarks.setdefault(robot_id, [])
+        marks.append((x, y, z))
+        self._mark_canvas.set_cloud(
+            self._capture_maps[robot_id].snapshot(max_points=30000), landmarks=marks)
+        self._invalidate_alignment()
+        self._compare_btn.setEnabled(len(self._selected_robot_ids) >= 2 and not self._active_robot_ids)
+        self._status.setText(tr("{name} 已标记 {count} 个对应点，请在其他设备点云中标记相同特征",
+                                name=self._mark_robot_combo.currentText(), count=len(marks)))
+
+    def _clear_current_landmarks(self):
+        if not self._mark_robot_id:
+            return
+        self._landmarks[self._mark_robot_id] = []
+        self._invalidate_alignment()
+        self._update_mark_views()
+
+    @property
+    def manual_landmarks(self):
+        return {robot_id: tuple(points) for robot_id, points in self._landmarks.items()}
+
+    def set_manual_landmarks(self, robot_id: str, points) -> None:
+        """Set approximate corresponding XYZ points for scripted or test workflows."""
+        if robot_id not in self._capture_maps:
+            raise KeyError(robot_id)
+        values = np.asarray(points, dtype=np.float64)
+        if values.size == 0:
+            self._landmarks[robot_id] = []
+            self._invalidate_alignment()
+            self._update_mark_views()
+            return
+        if values.ndim != 2 or values.shape[1] != 3 or not np.isfinite(values).all():
+            raise ValueError("landmarks must have shape (N, 3) with finite values")
+        self._landmarks[robot_id] = [tuple(float(value) for value in row) for row in values]
+        self._invalidate_alignment()
+        if robot_id == self._mark_robot_id:
+            self._update_mark_views()
+
+    @staticmethod
+    def _initial_pose(source_marks, target_marks):
+        source = np.asarray(source_marks, dtype=np.float64)
+        target = np.asarray(target_marks, dtype=np.float64)
+        if len(source) < 2 or len(target) < 2 or len(source) != len(target):
+            raise ValueError(tr("每台设备至少标记两对相同特征点"))
+        source_xy, target_xy = source[:, :2], target[:, :2]
+        centered_source = source_xy - source_xy.mean(axis=0)
+        centered_target = target_xy - target_xy.mean(axis=0)
+        covariance = centered_source.T @ centered_target
+        u, _singular_values, vt = np.linalg.svd(covariance)
+        rotation = vt.T @ u.T
+        if np.linalg.det(rotation) < 0:
+            vt[-1, :] *= -1
+            rotation = vt.T @ u.T
+        yaw = math.atan2(rotation[1, 0], rotation[0, 0])
+        cosine, sine = math.cos(yaw), math.sin(yaw)
+        rotated_center = np.array([[cosine, -sine], [sine, cosine]]) @ source_xy.mean(axis=0)
+        translation = target_xy.mean(axis=0) - rotated_center
+        return (float(translation[0]), float(translation[1]),
+                float(np.mean(target[:, 2] - source[:, 2])), yaw)
+
+    def _compare_clouds(self):
+        if self._alignment_future is not None or self._active_robot_ids:
+            return
+        robot_ids = [rid for rid in self._target_rows if rid in self._selected_robot_ids]
+        reference_id = self._reference_combo.currentData()
+        if reference_id not in robot_ids:
+            self._status.setText(tr("请选择参考设备"))
+            return
+        required = [rid for rid in robot_ids if rid != reference_id]
+        if any(len(self._landmarks.get(rid, [])) < 2 for rid in robot_ids):
+            self._status.setText(tr("请在每台设备点云上按相同顺序至少标记两处特征"))
+            return
+        clouds = {rid: self._capture_maps[rid].snapshot(max_points=60000)
+                  for rid in robot_ids}
+        marks = {rid: tuple(self._landmarks[rid]) for rid in robot_ids}
+        self._compare_btn.setEnabled(False)
+        self._mark_clear_btn.setEnabled(False)
+        self._status.setText(tr("正在比较点云并精确配准…"))
+        self._alignment_future = self._alignment_executor.submit(
+            self._align_clouds, clouds, marks, reference_id, required,
+            dict(self._map_poses))
+        self._operation_timer.start()
+
+    @staticmethod
+    def _align_clouds(clouds, marks, reference_id, robot_ids, coarse_poses):
+        transforms = {reference_id: tuple(coarse_poses.get(reference_id, (0.0, 0.0, 0.0, 0.0)))}
+        corrections = {reference_id: (0.0, 0.0, 0.0, 0.0)}
+        target = clouds[reference_id]
+        for robot_id in robot_ids:
+            initial = MappingDialog._initial_pose(marks[robot_id], marks[reference_id])
+            pose = register_planar_frame(clouds[robot_id], target, initial)
+            if pose is None:
+                raise RuntimeError(tr("{robot} 与参考点云重叠不足，无法精确配准", robot=robot_id))
+            correction = tuple(float(value) for value in pose)
+            corrections[robot_id] = correction
+            # The ICP result maps the stored, roughly transformed map into the
+            # reference frame. Compose it with the capture transform to expose
+            # a raw LiDAR frame to reference transform to choreography.
+            coarse = tuple(coarse_poses.get(robot_id, (0.0, 0.0, 0.0, 0.0)))
+            yaw = math.remainder(coarse[3] + correction[3], math.tau)
+            cosine, sine = math.cos(correction[3]), math.sin(correction[3])
+            transforms[robot_id] = (
+                cosine * coarse[0] - sine * coarse[1] + correction[0],
+                sine * coarse[0] + cosine * coarse[1] + correction[1],
+                coarse[2] + correction[2],
+                yaw,
+            )
+        merged = PointCloudMap(voxel_size=0.04, max_points=500000)
+        merged.add_frame(clouds[reference_id])
+        for robot_id in robot_ids:
+            merged.add_frame(transform_points(clouds[robot_id], corrections[robot_id]))
+        return merged, transforms, corrections
+
+    def _poll_alignment(self):
+        future = self._alignment_future
+        if future is None or not future.done():
+            return False
+        self._alignment_future = None
+        self._mark_clear_btn.setEnabled(True)
+        try:
+            self._merged_map, self._map_poses, self._correction_poses = future.result()
+        except Exception as exc:
+            self._merged_map = None
+            self._status.setText(tr("点云配准未通过：{msg}", msg=str(exc)))
+        else:
+            self._map = self._merged_map
+            self._stats.setText(tr("配准点云已生成，共 {n} 点。红蓝点云重合后确认应用。",
+                                   n=self._map.point_count))
+            self._status.setText(tr("精配准完成，请检查红蓝点云是否重合；可继续添加对应标记后重新配准"))
+            self._update_comparison_view()
+        self._compare_btn.setEnabled(bool(self._capture_maps) and not self._active_robot_ids)
+        self._apply_alignment_btn.setEnabled(self._merged_map is not None)
+        return True
+
+    def _update_comparison_view(self):
+        robot_id = self._mark_robot_id
+        if not robot_id or not self._merged_map:
+            return
+        reference_id = self._reference_combo.currentData()
+        reference = self._mgr.robots.get(reference_id)
+        current = self._mgr.robots.get(robot_id)
+        reference_name = getattr(reference, "display_name", reference_id)
+        current_name = getattr(current, "display_name", robot_id)
+        self._comparison_title.setText(
+            tr("三维配准对比：蓝色 {reference}，红色 {current}",
+               reference=reference_name, current=current_name))
+        self._comparison_canvas.set_owner_name(
+            tr("参考 {reference} / 当前 {current}",
+               reference=reference_name, current=current_name))
+        reference_points = self._capture_maps[reference_id].snapshot(max_points=30000)
+        source = self._capture_maps[robot_id].snapshot(max_points=30000)
+        transformed = transform_points(source, self._correction_poses[robot_id])
+        self._comparison_canvas.set_cloud(reference_points, overlay=transformed)
+
+    def _apply_alignment(self):
+        if self._merged_map is None:
+            return
+        reference_id = self._reference_combo.currentData()
+        robot_ids = list(self._selected_robot_ids)
+        frames = {
+            robot_id: getattr(self._capture_maps[robot_id], "coordinate_frame", None)
+            for robot_id in robot_ids
+        }
+        self.alignment_confirmed.emit(reference_id, self._merged_map,
+                                      dict(self._map_poses), frames)
+        setter = getattr(self._mgr, "set_ground_alignment", None)
+        if callable(setter):
+            setter(reference_id, dict(self._map_poses), frames)
+        self._status.setText(tr("已确认联合点云配准，可用于相对位置编排"))
+
+    def compare_point_clouds(self):
+        return self._compare_clouds()
+
+    def confirm_alignment(self):
+        return self._apply_alignment()
 
     def _start_capture(self):
         if self._active_robot_ids:
@@ -233,23 +659,24 @@ class MappingDialog(QDialog):
             robot_ids = [self._target_combo.currentData()]
         if not robot_ids:
             return
-        self._map = PointCloudMap(voxel_size=0.05)
+        self._capture_maps = {
+            robot_id: PointCloudMap(voxel_size=0.05)
+            for robot_id in robot_ids
+        }
+        self._merged_map = None
+        self._apply_alignment_btn.setEnabled(False)
+        self._landmarks = {robot_id: [] for robot_id in robot_ids}
         self._active_robot_ids = set(robot_ids)
         self._active_robot_id = robot_ids[0]
         self._operations.clear()
         self._operation_kind.clear()
+        reference_id = self._reference_combo.currentData()
+        if reference_id not in robot_ids:
+            reference_id = robot_ids[0]
+        self._map_poses = {robot_id: (0.0, 0.0, 0.0, 0.0) for robot_id in robot_ids}
+        self._map = self._capture_maps[reference_id]
         for robot_id in robot_ids:
-            controls = self._target_rows.get(robot_id, {})
-            pose = (
-                controls.get(2).value() if controls.get(2) else 0.0,
-                controls.get(3).value() if controls.get(3) else 0.0,
-                controls.get(4).value() if controls.get(4) else 0.0,
-                math.radians(controls.get(5).value()) if controls.get(5) else 0.0,
-            )
-            self._poses[robot_id] = pose
-            future = (self._mgr.start_lidar_capture(robot_id, self._map)
-                      if pose == (0.0, 0.0, 0.0, 0.0)
-                      else self._mgr.start_lidar_capture(robot_id, self._map, pose))
+            future = self._mgr.start_lidar_capture(robot_id, self._capture_maps[robot_id])
             self._operations[robot_id] = future
             self._operation_kind[robot_id] = "start"
         self._target_table.setEnabled(False)
@@ -259,7 +686,12 @@ class MappingDialog(QDialog):
         self._import_btn.setEnabled(False)
         self._stats.setText(tr("尚未接收点云"))
         self._status.setText(tr("正在启动雷达采集…"))
+        self._mark_robot_combo.setEnabled(False)
+        self._reference_combo.setEnabled(False)
+        self._mark_clear_btn.setEnabled(False)
+        self._mark_canvas.set_marking(False)
         self._watch_future(next(iter(self._operations.values())))
+        self._update_mark_views()
 
     def _stop_capture(self):
         if not self._active_robot_ids or self._stopping:
@@ -278,8 +710,11 @@ class MappingDialog(QDialog):
         self._operation_timer.start()
 
     def _poll_operation(self):
+        if self._alignment_future is not None:
+            self._poll_alignment()
         if not self._operations:
-            self._operation_timer.stop()
+            if self._alignment_future is None:
+                self._operation_timer.stop()
             return
         failures = []
         completed = []
@@ -331,13 +766,18 @@ class MappingDialog(QDialog):
         self._operation_timer.stop()
         self._target_table.setEnabled(True)
         self._stop_btn.setEnabled(False)
+        self._mark_robot_combo.setEnabled(True)
+        self._reference_combo.setEnabled(True)
+        self._mark_clear_btn.setEnabled(True)
+        self._mark_canvas.set_marking(True)
         self._demo_btn.setEnabled(True)
         self._import_btn.setEnabled(True)
         self._status.setText(message)
         self._refresh_targets()
+        self._update_mark_views()
 
     def _on_capture_status(self, robot_id: str, point_map: PointCloudMap, running: bool, message: str):
-        if robot_id not in self._active_robot_ids or point_map is not self._map:
+        if robot_id not in self._active_robot_ids or point_map is not self._capture_maps.get(robot_id):
             return
         if not running:
             self._active_robot_ids.discard(robot_id)
@@ -353,14 +793,15 @@ class MappingDialog(QDialog):
 
     def _on_capture_frame(self, robot_id: str, point_map: PointCloudMap,
                           frame_points: int, accumulated_points: int):
-        if robot_id not in self._active_robot_ids or point_map is not self._map:
+        if robot_id not in self._active_robot_ids or point_map is not self._capture_maps.get(robot_id):
             return
         active = len(self._active_robot_ids)
         self._stats.setText(tr("{n} 台设备采集中，当前帧 {frame} 点，累计地图 {total} 点",
                                n=active, frame=frame_points, total=accumulated_points))
-        if self._map is not None and self._map.stats()["cap_reached"]:
+        if point_map.stats()["cap_reached"]:
             self._status.setText(tr("采集已达到点数上限 {limit}，后续点未写入",
-                                    limit=self._map.max_points))
+                                    limit=point_map.max_points))
+        self._update_mark_views()
 
     def _target_changed(self):
         """Compatibility hook for callers that used the old combo selector."""
@@ -371,6 +812,17 @@ class MappingDialog(QDialog):
 
     def _load_demo(self):
         self._map = PointCloudMap(voxel_size=0.08, points=synthetic_demo(2600, seed=7))
+        self._capture_maps = {"offline": self._map}
+        self._landmarks = {"offline": []}
+        self._merged_map = None
+        self._apply_alignment_btn.setEnabled(False)
+        self._mark_canvas.set_marking(True)
+        self._mark_robot_combo.blockSignals(True)
+        self._mark_robot_combo.clear()
+        self._mark_robot_combo.addItem(tr("离线示例"), "offline")
+        self._mark_robot_combo.blockSignals(False)
+        self._mark_robot_id = "offline"
+        self._update_mark_views()
         self._stats.setText(tr("已加载离线示例，共 {n} 点", n=self._map.point_count))
         self._status.setText(tr("离线示例用于没有实机时检查三维视图和导出流程"))
 
@@ -383,18 +835,34 @@ class MappingDialog(QDialog):
         except Exception as exc:
             QMessageBox.warning(self, tr("导入失败"), str(exc))
             return
+        self._capture_maps = {"imported": self._map}
+        self._landmarks = {"imported": []}
+        self._merged_map = None
+        self._apply_alignment_btn.setEnabled(False)
+        self._mark_canvas.set_marking(True)
+        self._mark_robot_combo.blockSignals(True)
+        self._mark_robot_combo.clear()
+        self._mark_robot_combo.addItem(Path(path).name, "imported")
+        self._mark_robot_combo.blockSignals(False)
+        self._mark_robot_id = "imported"
+        self._update_mark_views()
         self._stats.setText(tr("已导入 {name}，共 {n} 点", name=Path(path).name, n=self._map.point_count))
         self._status.setText(tr("PCD 已加载"))
 
     def _current_points(self) -> Optional[np.ndarray]:
-        if self._map is not None:
-            return self._map.snapshot(max_points=100000)
+        if len(self._capture_maps) > 1 and self._merged_map is None:
+            return None
+        map_obj = self._merged_map or self._map
+        if map_obj is not None:
+            return map_obj.snapshot(max_points=100000)
         return None
 
     def _open_viewer(self):
         points = self._current_points()
         if points is None or len(points) == 0:
-            QMessageBox.information(self, tr("没有点云"), tr("请先开始采集、加载离线示例或导入 PCD。"))
+            message = (tr("请先完成所有设备点云配准") if len(self._capture_maps) > 1
+                       else tr("请先开始采集、加载离线示例或导入 PCD。"))
+            QMessageBox.information(self, tr("没有点云"), message)
             return
         try:
             open_point_cloud_viewer(points, title=tr("三维点云"), parent=self)
@@ -404,19 +872,35 @@ class MappingDialog(QDialog):
         self._status.setText(tr("三维视图已打开，可拖拽旋转、滚轮缩放"))
 
     def _export_pcd(self):
-        if self._map is None or self._map.point_count == 0:
+        if len(self._capture_maps) > 1 and self._merged_map is None:
+            QMessageBox.information(self, tr("没有点云"), tr("请先完成所有设备点云配准"))
+            return
+        map_obj = self._merged_map or self._map
+        if map_obj is None or map_obj.point_count == 0:
             QMessageBox.information(self, tr("没有点云"), tr("请先开始采集、加载离线示例或导入 PCD。"))
             return
         path, _ = QFileDialog.getSaveFileName(self, tr("导出 PCD"), "unitree_map.pcd", "PCD (*.pcd)")
         if not path:
             return
         try:
-            self._map.export_pcd(path)
+            map_obj.export_pcd(path)
         except Exception as exc:
             QMessageBox.warning(self, tr("导出失败"), str(exc))
             return
         self._status.setText(tr("PCD 已导出：{name}", name=Path(path).name))
 
     def done(self, result: int):
+        if self._alignment_future is not None:
+            self._alignment_future.cancel()
+            self._alignment_future = None
+        if self._alignment_executor is not None:
+            self._alignment_executor.shutdown(wait=False, cancel_futures=True)
+        self._alignment_executor = None
         self._stop_capture()
         super().done(result)
+
+    def showEvent(self, event):
+        if self._alignment_executor is None:
+            self._alignment_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="pointcloud-align")
+        super().showEvent(event)

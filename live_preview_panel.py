@@ -1,0 +1,229 @@
+"""Camera and LiDAR views for the selected robot."""
+
+import math
+
+import numpy as np
+from PyQt6.QtCore import QPoint, QPointF, QRect, Qt
+from PyQt6.QtGui import QColor, QPainter, QPen
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
+
+from i18n import tr
+
+
+class _PreviewSurface(QWidget):
+    def __init__(self, title, parent=None):
+        super().__init__(parent)
+        self.setAccessibleName(title)
+        self.setMinimumHeight(130)
+        self.setMaximumHeight(180)
+        self.setMouseTracking(True)
+        self._yaw = 0.0
+        self._pitch = 0.58
+        self._zoom = 2.8
+        self._dragging = False
+        self._last_mouse = QPoint()
+        self._view_ready = False
+        self.clear("")
+
+    def clear(self, message):
+        self._frame = None
+        self._points = None
+        self._message = message
+        self._view_ready = False
+        self.update()
+
+    def set_frame(self, frame):
+        self._frame = frame
+        self.update()
+
+    def set_points(self, points):
+        values = np.asarray(points, dtype=np.float64)
+        if values.ndim != 2 or values.shape[1:] != (3,):
+            self._points = None
+        else:
+            self._points = values
+        if self._points is not None and len(self._points):
+            self._view_ready = True
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._last_mouse = event.position().toPoint()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            current = event.position().toPoint()
+            delta = current - self._last_mouse
+            self._last_mouse = current
+            self._yaw += delta.x() * 0.012
+            self._pitch = max(-1.35, min(1.35, self._pitch + delta.y() * 0.012))
+            self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta:
+            self._zoom = max(0.65, min(12.0, self._zoom * math.exp(-delta / 1200.0)))
+            self.update()
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#11111b"))
+        if self._frame is not None:
+            size = self._frame.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+            bounds = QRect(QPointF(0, 0).toPoint(), size)
+            bounds.moveCenter(self.rect().center())
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawImage(bounds, self._frame)
+        elif self._points is not None and len(self._points):
+            self._paint_points(painter)
+        else:
+            painter.setPen(QColor("#a6adc8"))
+            painter.drawText(self.rect().adjusted(8, 0, -8, 0),
+                             int(Qt.AlignmentFlag.AlignCenter) | int(Qt.TextFlag.TextWordWrap),
+                             self._message)
+
+    def _paint_points(self, painter):
+        pixels, depths, radius = self._project(self._points)
+        self._draw_grid(painter, radius)
+        heights = self._points[:, 2]
+        bins = np.searchsorted(np.percentile(heights, [33, 67]), heights, side="right")
+        order = np.argsort(depths)[::-1]
+        for index, color in enumerate(("#89b4fa", "#94e2d5", "#f9e2af")):
+            selected = order[bins[order] == index]
+            painter.setPen(QPen(QColor(color), 2))
+            for point in pixels[selected]:
+                painter.drawPoint(QPoint(round(float(point[0])), round(float(point[1]))))
+
+        # The sensor/body origin is the stable reference for this view.  It is
+        # drawn last so dense point returns cannot hide the marker.
+        origin = self._project(np.zeros((1, 3), dtype=np.float64), radius)[0][0]
+        ox, oy = round(float(origin[0])), round(float(origin[1]))
+        painter.setPen(QPen(QColor("#e6f7ff"), 2))
+        painter.setBrush(QColor("#74c7ec"))
+        painter.drawEllipse(QPoint(ox, oy), 5, 5)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor("#74c7ec"), 1))
+        painter.drawEllipse(QPoint(ox, oy), 9, 9)
+
+    def _project(self, points, radius=None):
+        values = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+        if radius is None:
+            radius = max(float(np.linalg.norm(values, axis=1).max(initial=0.0)), 0.5)
+        yaw, pitch = self._yaw, self._pitch
+        cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
+        horizontal = values[:, 0] * cos_yaw - values[:, 1] * sin_yaw
+        forward = values[:, 0] * sin_yaw + values[:, 1] * cos_yaw
+        cos_pitch, sin_pitch = math.cos(pitch), math.sin(pitch)
+        vertical = values[:, 2] * cos_pitch - forward * sin_pitch
+        depth = self._zoom * radius + forward * cos_pitch + values[:, 2] * sin_pitch
+        depth = np.maximum(depth, radius * 0.08)
+        focal = max(1.0, min(self.width(), self.height()) * 0.82)
+        pixels = np.column_stack((
+            self.width() * 0.5 + horizontal * focal / depth,
+            self.height() * 0.5 - vertical * focal / depth,
+        ))
+        return pixels, depth, radius
+
+    def _draw_grid(self, painter, radius):
+        grid_radius = max(radius, 0.5)
+        step = max(0.25, grid_radius / 4.0)
+        values = np.arange(-grid_radius, grid_radius + step * 0.5, step)
+        painter.setPen(QPen(QColor("#252538"), 1))
+        for value in values:
+            for line in (
+                np.array([[-grid_radius, value, 0.0], [grid_radius, value, 0.0]]),
+                np.array([[value, -grid_radius, 0.0], [value, grid_radius, 0.0]]),
+            ):
+                projected, _depth, _ = self._project(line, grid_radius)
+                painter.drawLine(QPointF(*projected[0]), QPointF(*projected[1]))
+        for axis, color in (((1.0, 0.0, 0.0), "#f38ba8"), ((0.0, 1.0, 0.0), "#a6e3a1")):
+            line = np.array([[0.0, 0.0, 0.0], [axis[0] * grid_radius, axis[1] * grid_radius, 0.0]])
+            projected, _depth, _ = self._project(line, grid_radius)
+            painter.setPen(QPen(QColor(color), 1))
+            painter.drawLine(QPointF(*projected[0]), QPointF(*projected[1]))
+
+
+class LivePreviewPanel(QWidget):
+    def __init__(self, manager, parent=None):
+        super().__init__(parent)
+        self._manager = manager
+        self._selection = None
+        self._active_robot_id = None
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(6, 5, 6, 2)
+        row.setSpacing(6)
+        self._camera = self._add_view(row, tr("摄像头"))
+        self._cloud = self._add_view(row, tr("实时三维点云"))
+        self.hide()
+
+        manager.live_preview_frame.connect(self._on_frame)
+        manager.live_preview_cloud.connect(self._on_cloud)
+        manager.live_preview_status.connect(self._on_status)
+
+    @staticmethod
+    def _add_view(row, title):
+        column = QVBoxLayout()
+        column.setSpacing(3)
+        heading = QLabel(title)
+        heading.setStyleSheet("color:#a6adc8; padding-left:2px;")
+        column.addWidget(heading)
+        surface = _PreviewSurface(title)
+        if title == tr("实时三维点云"):
+            surface.setToolTip(tr("拖动旋转，滚轮缩放"))
+        column.addWidget(surface)
+        row.addLayout(column, 1)
+        return surface
+
+    def set_robot(self, robot_id, connected, supports_lidar):
+        selection = (robot_id, connected, supports_lidar) if robot_id else None
+        if selection == self._selection:
+            return
+        self._selection = selection
+        self.setVisible(selection is not None)
+
+        waiting = tr("等待设备连接…")
+        self._camera.clear(tr("等待摄像头画面…") if connected else waiting)
+        cloud_message = tr("等待点云…") if connected else waiting
+        self._cloud.clear(cloud_message if supports_lidar else tr("该设备暂不支持点云预览"))
+
+        target = robot_id if connected else None
+        if target != self._active_robot_id:
+            self._active_robot_id = target
+            self._manager.set_live_preview(target)
+
+    def _on_frame(self, robot_id, frame):
+        if robot_id == self._active_robot_id:
+            self._camera.set_frame(frame)
+
+    def _on_cloud(self, robot_id, points):
+        if robot_id == self._active_robot_id:
+            self._cloud.set_points(points)
+
+    def _on_status(self, robot_id, channel, status):
+        if robot_id != self._active_robot_id:
+            return
+        view = self._camera if channel == "camera" else self._cloud
+        if status == "no_data":
+            view.clear(tr("暂未收到数据"))
+        elif status == "error":
+            view.clear(tr("预览连接失败"))

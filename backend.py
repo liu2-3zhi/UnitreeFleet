@@ -26,6 +26,7 @@ from itertools import count
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtGui import QImage
 
 # ──────────────────────────────────────────────────────────
 # 路径：让 PyInstaller 打包后也能找到库
@@ -561,6 +562,11 @@ class RobotManager(QObject):
     audio_delete_done     = pyqtSignal(str, str, bool, str)  # robot_id, audio_uuid, ok, error
     lidar_capture_status  = pyqtSignal(str, object, bool, str)  # robot_id, map, running, message
     lidar_capture_frame   = pyqtSignal(str, object, int, int)  # robot_id, map, frame points, accumulated points
+    live_preview_frame    = pyqtSignal(str, object)  # robot_id, QImage
+    live_preview_cloud    = pyqtSignal(str, object)  # robot_id, Nx3 ndarray
+    live_preview_status   = pyqtSignal(str, str, str)  # robot_id, channel, status
+    relative_position_status = pyqtSignal(str, str)  # hold_id, message
+    relative_position_failed = pyqtSignal(str, str)  # hold_id, error
 
     # 执行后会脱离行走模式的 sport 指令 api_id 集合。
     # 发送这些指令后，需要在下次摇杆移动前先发 RecoveryStand 恢复行走。
@@ -608,12 +614,25 @@ class RobotManager(QObject):
         self._connection_gen: Dict[str, int] = {}
         self._audio_playback_tasks: Dict[str, asyncio.Task] = {}
         self._precision_move_tasks: Dict[str, asyncio.Task] = {}
+        # A hold occupies its robots while the initial telemetry handshake is pending.
+        # Keeping the preparation task separate lets stop/disconnect cancel that wait.
+        self._relative_position_hold_start_tasks: Dict[str, asyncio.Task] = {}
+        self._relative_position_hold_tasks: Dict[str, asyncio.Task] = {}
+        self._relative_position_hold_robots: Dict[str, tuple[str, ...]] = {}
+        self._relative_position_hold_paused: Dict[str, set[str]] = {}
+        self._managed_topic_subscriptions: Dict[tuple[int, str], dict] = {}
         # 仅在后台事件循环访问；None 表示取消中，仍占用该机器人的上传位置。
         self._audio_uploads: Dict[str, Optional[asyncio.Task]] = {}
         # 每台机器人的独立 LiDAR 采集会话。会话只在后台 asyncio 线程读写。
         self._lidar_sessions: Dict[str, dict] = {}
         self._lidar_starting: Dict[str, asyncio.Task] = {}
         self._lidar_stopping: Dict[str, asyncio.Task] = {}
+        self._live_preview: Dict[str, dict] = {}
+        self._live_preview_lock = asyncio.Lock()
+        # Latest accepted multi-device ground alignment from the mapping dialog.
+        # Kept as a snapshot so choreography can use it without sharing mutable
+        # point-cloud objects across the Qt and asyncio threads.
+        self._ground_alignment = None
         # 录制钩子：(event, robot_ids, **kw) 可选回调
         self._rec_hook = None
 
@@ -654,6 +673,14 @@ class RobotManager(QObject):
         self._loop.call_soon_threadsafe(self._loop.stop)
 
     async def _disconnect_all(self):
+        await asyncio.gather(*(self._stop_live_preview_async(rid)
+                               for rid in tuple(self._live_preview)),
+                             return_exceptions=True)
+        await asyncio.gather(*(
+            self._stop_relative_position_hold_async(hold_id)
+            for hold_id in set(self._relative_position_hold_tasks)
+            | set(self._relative_position_hold_start_tasks)
+        ), return_exceptions=True)
         await asyncio.gather(*(self._stop_lidar_capture_async(rid)
                                for rid in (set(self._lidar_sessions)
                                            | set(self._lidar_starting)
@@ -688,6 +715,27 @@ class RobotManager(QObject):
 
     def get_robot(self, robot_id: str) -> Optional[RobotInfo]:
         return self._robots.get(robot_id)
+
+    @property
+    def ground_alignment(self):
+        """Return the latest accepted point-cloud alignment snapshot."""
+        with self._lock:
+            alignment = self._ground_alignment
+            if alignment is None:
+                return None
+            reference_id, transforms, frames = alignment
+            return (reference_id, dict(transforms), dict(frames))
+
+    def set_ground_alignment(self, reference_id: str, transforms: dict,
+                             frames: Optional[dict] = None):
+        """Store an accepted mapping alignment for subsequent choreography."""
+        with self._lock:
+            self._ground_alignment = (
+                str(reference_id), dict(transforms), dict(frames or {}))
+
+    def clear_ground_alignment(self):
+        with self._lock:
+            self._ground_alignment = None
 
     def add_robot(self, name: str, robot_type: str,
                   ip: Optional[str] = None,
@@ -774,14 +822,16 @@ class RobotManager(QObject):
                 self._pending_cleanup[cleanup_key] = robot.conn
                 self._submit(self._cleanup_conn_async(robot_id, cleanup_key, robot.conn))
             elif (robot_id in self._lidar_sessions or robot_id in self._lidar_starting
-                  or robot_id in self._lidar_stopping):
-                self._submit(self._stop_lidar_capture_async(robot_id))
+                  or robot_id in self._lidar_stopping or robot_id in self._live_preview):
+                self._submit(self._stop_robot_sensor_sessions_async(robot_id))
         self.robot_removed.emit(robot_id)
 
     async def _cleanup_conn_async(self, robot_id: str, cleanup_key: str, conn):
         """等待旧连接完全断开后，从 pending_cleanup 中移除。"""
         try:
+            await self._stop_live_preview_async(robot_id)
             await self._stop_lidar_capture_async(robot_id)
+            await self._stop_relative_position_holds_for_robot(robot_id)
             await self._cancel_precision_move_async(robot_id)
             await conn.disconnect()
             logger.info("旧连接已释放 [key=%s]", cleanup_key)
@@ -789,6 +839,10 @@ class RobotManager(QObject):
             logger.debug("旧连接清理异常 [%s]: %s", cleanup_key, e)
         finally:
             self._pending_cleanup.pop(cleanup_key, None)
+
+    async def _stop_robot_sensor_sessions_async(self, robot_id: str):
+        await self._stop_live_preview_async(robot_id)
+        await self._stop_lidar_capture_async(robot_id)
 
     def reconnect_robot(self, robot_id: str):
         robot = self._robots.get(robot_id)
@@ -838,6 +892,370 @@ class RobotManager(QObject):
     def cancel_precision_move(self, robot_id: str) -> Future:
         return self._submit(self._cancel_precision_move_async(robot_id))
 
+    def start_relative_position_hold(self, robot_ids: List[str], ground_markers: dict,
+                                     reference_id: str, hold_id: str = "choreography") -> Future:
+        """Hold Go2 robots at coarse ground-marked offsets while the reference moves."""
+        return self._submit(self._prepare_relative_position_hold(
+            list(robot_ids), dict(ground_markers), reference_id, hold_id))
+
+    def cancel_relative_position_hold(self, hold_id: str = "choreography") -> Future:
+        return self._submit(self._stop_relative_position_hold_async(hold_id))
+
+    def set_relative_position_hold_paused(self, hold_id: str, robot_id: str,
+                                          paused: bool):
+        return self._submit(self._set_relative_position_hold_paused_async(
+            hold_id, robot_id, paused))
+
+    async def _set_relative_position_hold_paused_async(self, hold_id: str,
+                                                       robot_id: str,
+                                                       paused: bool):
+        if (hold_id not in self._relative_position_hold_start_tasks
+                and hold_id not in self._relative_position_hold_tasks):
+            return
+        paused_ids = self._relative_position_hold_paused.setdefault(hold_id, set())
+        if paused:
+            paused_ids.add(robot_id)
+        else:
+            paused_ids.discard(robot_id)
+
+    def _add_shared_topic_callback(self, pub, topic: str, callback):
+        key = (id(pub), topic)
+        record = self._managed_topic_subscriptions.get(key)
+        if record is not None:
+            record["callbacks"].append(callback)
+            return
+
+        was_subscribed = topic in pub.subscriptions
+        previous_callback = pub.subscriptions.get(topic)
+        record = {
+            "pub": pub,
+            "callbacks": [callback],
+            "previous_callback": previous_callback,
+            "was_subscribed": was_subscribed,
+            "dispatch": None,
+        }
+
+        def dispatch(message):
+            if previous_callback is not None:
+                try:
+                    previous_callback(message)
+                except Exception:
+                    logger.exception("位姿订阅回调失败 [%s]", topic)
+            for subscriber in tuple(record["callbacks"]):
+                try:
+                    subscriber(message)
+                except Exception:
+                    logger.exception("位姿订阅回调失败 [%s]", topic)
+
+        record["dispatch"] = dispatch
+        self._managed_topic_subscriptions[key] = record
+        if was_subscribed:
+            pub.subscriptions[topic] = dispatch
+        else:
+            pub.subscribe(topic, dispatch)
+
+    def _remove_shared_topic_callback(self, pub, topic: str, callback):
+        key = (id(pub), topic)
+        record = self._managed_topic_subscriptions.get(key)
+        if record is None:
+            return
+        try:
+            record["callbacks"].remove(callback)
+        except ValueError:
+            return
+        if record["callbacks"]:
+            return
+
+        if pub.subscriptions.get(topic) is record["dispatch"]:
+            if record["was_subscribed"]:
+                pub.subscriptions[topic] = record["previous_callback"]
+            else:
+                pub.subscriptions.pop(topic, None)
+                if pub.channel.readyState == "open":
+                    try:
+                        pub.unsubscribe(topic)
+                    except Exception:
+                        logger.debug("取消位姿订阅失败 [%s]", topic, exc_info=True)
+        self._managed_topic_subscriptions.pop(key, None)
+
+    async def _stop_relative_position_holds_for_robot(self, robot_id: str):
+        hold_ids = [hold_id for hold_id, robot_ids in self._relative_position_hold_robots.items()
+                    if robot_id in robot_ids]
+        await asyncio.gather(*(
+            self._stop_relative_position_hold_async(hold_id) for hold_id in hold_ids
+        ), return_exceptions=True)
+
+    async def _stop_relative_position_hold_async(self, hold_id: str):
+        current_task = asyncio.current_task()
+        tasks = [
+            task for task in (
+                self._relative_position_hold_start_tasks.get(hold_id),
+                self._relative_position_hold_tasks.get(hold_id),
+            )
+            if task and task is not current_task and not task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _prepare_relative_position_hold(self, robot_ids: List[str], ground_markers: dict,
+                                              reference_id: str, hold_id: str):
+        if (hold_id in self._relative_position_hold_start_tasks
+                or hold_id in self._relative_position_hold_tasks):
+            raise RuntimeError(_t("相对位置保持已在执行"))
+        unique_ids = list(dict.fromkeys(robot_ids))
+        if len(unique_ids) < 2 or reference_id not in unique_ids:
+            raise ValueError(_t("相对位置保持至少需要两台设备和一个参考设备"))
+        robots = []
+        for robot_id in unique_ids:
+            robot = self._robots.get(robot_id)
+            if not robot or not robot.is_go2:
+                raise RuntimeError(_t("相对位置保持仅支持 Go2"))
+            if robot.status != STATUS_CONNECTED or not robot.conn:
+                raise RuntimeError(_t("相对位置保持需要所有设备已连接"))
+            if robot_id not in ground_markers:
+                raise ValueError(_t("缺少设备的地面标记"))
+            robots.append(robot)
+
+        from relative_position import ground_marker_values
+        from lidar_mapping import parse_pose_message
+        markers = {robot_id: ground_marker_values(ground_markers[robot_id])
+                   for robot_id in unique_ids}
+        # Prefer the robot's U-SLAM odometry because it is derived from the
+        # LiDAR map.  The sport-mode state remains a compatible fallback for
+        # firmware that does not publish either U-SLAM topic.
+        pose_topics = (
+            RTC_TOPIC["LIDAR_LOCALIZATION_ODOM"],
+            RTC_TOPIC["LIDAR_MAPPING_ODOM"],
+            RTC_TOPIC["ROBOTODOM"],
+            RTC_TOPIC["LF_SPORT_MOD_STATE"],
+        )
+        pose_priority = {topic: index for index, topic in enumerate(pose_topics)}
+        queues = {robot_id: asyncio.Queue(maxsize=1) for robot_id in unique_ids}
+        callbacks = {robot_id: {} for robot_id in unique_ids}
+        initial_poses = {}
+        latest_poses = {robot_id: None for robot_id in unique_ids}
+        pose_times = {robot_id: 0.0 for robot_id in unique_ids}
+        latest_by_topic = {robot_id: {} for robot_id in unique_ids}
+        selected_topics = {}
+        pubs = {}
+        loop = asyncio.get_running_loop()
+        current_task = asyncio.current_task()
+
+        # Reserve the hold before the first await.  This closes the race where a
+        # second start or a disconnect arrives while waiting for telemetry.
+        self._relative_position_hold_start_tasks[hold_id] = current_task
+        self._relative_position_hold_robots[hold_id] = tuple(unique_ids)
+        self._relative_position_hold_paused[hold_id] = set()
+
+        def make_callback(robot_id, topic):
+            def update_pose(pose):
+                now = loop.time()
+                latest_by_topic[robot_id][topic] = (now, pose)
+                # Before selecting a source, retain the newest sample from
+                # every topic.  Afterward, lock each robot to one coordinate
+                # source so a fallback cannot jump between odometry frames.
+                if (robot_id in selected_topics
+                        and selected_topics[robot_id] != topic):
+                    return
+                latest_poses[robot_id] = pose
+                pose_times[robot_id] = now
+                queue = queues[robot_id]
+                if queue.full():
+                    queue.get_nowait()
+                queue.put_nowait(pose)
+
+            def on_pose(message):
+                try:
+                    if topic == RTC_TOPIC["LF_SPORT_MOD_STATE"]:
+                        pose = read_pose(message)
+                    else:
+                        parsed = parse_pose_message(message)
+                        if parsed is None:
+                            return
+                        pose = (parsed[0], parsed[1], parsed[3])
+                except (KeyError, TypeError, ValueError, IndexError, OverflowError):
+                    return
+                loop.call_soon_threadsafe(update_pose, pose)
+            return on_pose
+
+        try:
+            for hold_id_existing, robot_ids_existing in self._relative_position_hold_robots.items():
+                if hold_id_existing == hold_id:
+                    continue
+                if set(unique_ids) & set(robot_ids_existing):
+                    raise RuntimeError(_t("设备已参与其他相对位置保持"))
+            for robot in robots:
+                if robot.id in self._precision_move_tasks:
+                    raise RuntimeError(_t("设备正在执行精细移动"))
+                pub = robot.conn.datachannel.pub_sub
+                pubs[robot.id] = pub
+                if pub.channel.readyState != "open":
+                    raise RuntimeError(_t("无法订阅相对位置位姿"))
+                for topic in pose_topics:
+                    callback = make_callback(robot.id, topic)
+                    callbacks[robot.id][topic] = callback
+                    self._add_shared_topic_callback(pub, topic, callback)
+
+            pose_tasks = {
+                robot_id: asyncio.create_task(queues[robot_id].get())
+                for robot_id in unique_ids
+            }
+            try:
+                _done, pending = await asyncio.wait(
+                    pose_tasks.values(), timeout=2.5,
+                    return_when=asyncio.ALL_COMPLETED,
+                )
+                if pending:
+                    raise asyncio.TimeoutError
+                first_poses = [pose_tasks[robot_id].result() for robot_id in unique_ids]
+            except BaseException:
+                for task in pose_tasks.values():
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*pose_tasks.values(), return_exceptions=True)
+                raise
+            # Give a faster sport-state stream a short window to be joined by
+            # the preferred U-SLAM stream before choosing each robot's source.
+            await asyncio.sleep(0.15)
+            now = loop.time()
+            for robot_id, fallback_pose in zip(unique_ids, first_poses):
+                candidates = {
+                    topic: sample
+                    for topic, sample in latest_by_topic[robot_id].items()
+                    if now - sample[0] <= _PRECISION_TELEMETRY_TIMEOUT
+                }
+                selected = min(
+                    candidates,
+                    key=lambda topic: pose_priority[topic],
+                    default=RTC_TOPIC["LF_SPORT_MOD_STATE"],
+                )
+                selected_topics[robot_id] = selected
+                if selected in candidates:
+                    _stamp, selected_pose = candidates[selected]
+                    latest_poses[robot_id] = selected_pose
+                else:
+                    latest_poses[robot_id] = fallback_pose
+                pose_times[robot_id] = loop.time()
+                initial_poses[robot_id] = latest_poses[robot_id]
+            state = {
+                "robot_ids": unique_ids,
+                "robots": robots,
+                "markers": markers,
+                "reference_id": reference_id,
+                "initial_poses": initial_poses,
+                "latest_poses": latest_poses,
+                "pose_times": pose_times,
+                "callbacks": callbacks,
+                "topics": pose_topics,
+                "selected_topics": selected_topics,
+                "pubs": pubs,
+                "paused": self._relative_position_hold_paused[hold_id],
+            }
+            task = asyncio.create_task(self._run_relative_position_hold(hold_id, state))
+            self._relative_position_hold_tasks[hold_id] = task
+            self._relative_position_hold_start_tasks.pop(hold_id, None)
+            localized_ids = [
+                robot_id for robot_id, topic in selected_topics.items()
+                if topic != RTC_TOPIC["LF_SPORT_MOD_STATE"]
+            ]
+            if localized_ids:
+                source_message = _t(
+                    "已收到位姿，正在使用 {lidar} 台设备的雷达定位数据保持相对位置。",
+                    lidar=len(localized_ids),
+                )
+            else:
+                source_message = _t(
+                    "未收到可用雷达定位数据，正在使用运动状态里程计保持相对位置。")
+            self.relative_position_status.emit(hold_id, source_message)
+            return hold_id
+        except BaseException:
+            for robot in robots:
+                pub = pubs.get(robot.id)
+                if pub is None:
+                    continue
+                for topic, callback in callbacks.get(robot.id, {}).items():
+                    self._remove_shared_topic_callback(pub, topic, callback)
+            self._relative_position_hold_start_tasks.pop(hold_id, None)
+            self._relative_position_hold_robots.pop(hold_id, None)
+            self._relative_position_hold_paused.pop(hold_id, None)
+            raise
+
+    async def _run_relative_position_hold(self, hold_id: str, state: dict):
+        from relative_position import estimate_ground_pose, formation_target_pose, formation_velocity
+
+        correcting = set()
+        try:
+            while True:
+                await asyncio.sleep(0.08)
+                now = asyncio.get_running_loop().time()
+                if any(now - state["pose_times"][robot_id] > _PRECISION_TELEMETRY_TIMEOUT
+                       for robot_id in state["robot_ids"]):
+                    raise RuntimeError(_t("相对位置保持缺少位姿反馈"))
+                reference_id = state["reference_id"]
+                reference_pose = estimate_ground_pose(
+                    state["markers"][reference_id],
+                    state["initial_poses"][reference_id],
+                    state["latest_poses"][reference_id],
+                )
+                for robot in state["robots"]:
+                    if robot.id == reference_id:
+                        continue
+                    if (self._robots.get(robot.id) is not robot
+                            or robot.status != STATUS_CONNECTED
+                            or not robot.conn
+                            or robot.conn.datachannel.pub_sub.channel.readyState != "open"):
+                        raise RuntimeError(_t("相对位置保持设备连接已变化"))
+                    current_pose = estimate_ground_pose(
+                        state["markers"][robot.id], state["initial_poses"][robot.id],
+                        state["latest_poses"][robot.id],
+                    )
+                    target_pose = formation_target_pose(
+                        reference_pose, state["markers"][reference_id],
+                        state["markers"][robot.id],
+                    )
+                    command = formation_velocity(current_pose, target_pose)
+                    pub = robot.conn.datachannel.pub_sub
+                    if robot.id in state.get("paused", set()):
+                        if robot.id in correcting:
+                            self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
+                            correcting.discard(robot.id)
+                        continue
+                    if command == (0.0, 0.0, 0.0):
+                        if robot.id in correcting:
+                            self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
+                            correcting.discard(robot.id)
+                    else:
+                        self._send_precision_command(
+                            pub, SPORT_CMD["Move"],
+                            {"x": command[0], "y": command[1], "z": command[2]},
+                        )
+                        correcting.add(robot.id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("相对位置保持停止 [%s]: %s", hold_id, exc)
+            self.relative_position_failed.emit(hold_id, str(exc))
+            self.relative_position_status.emit(
+                hold_id, _t("相对位置保持已停止：{error}", error=str(exc)))
+        finally:
+            self._relative_position_hold_tasks.pop(hold_id, None)
+            self._relative_position_hold_robots.pop(hold_id, None)
+            self._relative_position_hold_paused.pop(hold_id, None)
+            for robot in state["robots"]:
+                pub = state["pubs"].get(robot.id)
+                if pub is None:
+                    continue
+                for topic, callback in state["callbacks"].get(robot.id, {}).items():
+                    self._remove_shared_topic_callback(pub, topic, callback)
+                if robot.id in correcting and pub.channel.readyState == "open":
+                    try:
+                        self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
+                    except Exception:
+                        pass
+            self.relative_position_status.emit(hold_id, _t("相对位置保持已停止"))
+
     def start_lidar_capture(self, robot_id: str, map_obj=None,
                             map_pose=None) -> Future:
         """Start a manual LiDAR capture session for one connected Go2.
@@ -847,11 +1265,142 @@ class RobotManager(QObject):
         """
         return self._submit(self._start_lidar_capture_async(robot_id, map_obj, map_pose))
 
+    def set_live_preview(self, robot_id: Optional[str]) -> Future:
+        """Select one robot for a passive camera and LiDAR preview.
+
+        The preview owns no robot motion and shares the LiDAR subscription with an
+        active capture session. Passing ``None`` releases the current preview.
+        """
+        return self._submit(self._set_live_preview_async(robot_id))
+
     def stop_lidar_capture(self, robot_id: str) -> Future:
         return self._submit(self._stop_lidar_capture_async(robot_id))
 
+    async def _set_live_preview_async(self, robot_id: Optional[str]):
+        async with self._live_preview_lock:
+            await self._set_live_preview_locked_async(robot_id)
+
+    async def _set_live_preview_locked_async(self, robot_id: Optional[str]):
+        current = next(iter(self._live_preview), None)
+        if current and current != robot_id:
+            await self._stop_live_preview_locked_async(current)
+        if not robot_id:
+            return
+        if robot_id in self._live_preview:
+            return
+        robot = self._robots.get(robot_id)
+        if not robot or robot.status != STATUS_CONNECTED or not robot.conn:
+            self.live_preview_status.emit(robot_id, "camera", "waiting")
+            self.live_preview_status.emit(robot_id, "cloud", "waiting")
+            return
+        conn = robot.conn
+        state = {"robot": robot, "conn": conn, "video_task": None,
+                 "video_callback": None, "cloud_callback": None}
+        self._live_preview[robot_id] = state
+        try:
+            video = getattr(conn, "video", None)
+            switch = getattr(video, "switchVideoChannel", None)
+            if switch is None:
+                switch = getattr(conn.datachannel, "switchVideoChannel", None)
+            if callable(switch):
+                switch(True)
+
+            async def read_track(track):
+                try:
+                    while self._live_preview.get(robot_id) is state:
+                        frame = await track.recv()
+                        array = frame.to_ndarray(format="rgb24")
+                        height, width = array.shape[:2]
+                        image = QImage(array.data, width, height,
+                                        int(array.strides[0]),
+                                        QImage.Format.Format_RGB888).copy()
+                        self.live_preview_frame.emit(robot_id, image)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("[%s] 摄像头预览结束：%s", robot.name, exc)
+                    if self._live_preview.get(robot_id) is state:
+                        self.live_preview_status.emit(robot_id, "camera", "error")
+
+            callback = read_track
+            state["video_callback"] = callback
+            if video is not None and callable(getattr(video, "add_track_callback", None)):
+                state["video_task"] = video.add_track_callback(callback)
+            else:
+                receivers = getattr(getattr(conn, "pc", None), "getReceivers", lambda: [])()
+                track = next((item.track for item in receivers
+                              if getattr(getattr(item, "track", None), "kind", None) == "video"), None)
+                if track is not None:
+                    state["video_task"] = asyncio.create_task(read_track(track))
+                else:
+                    self.live_preview_status.emit(robot_id, "camera", "no_data")
+
+            def cloud_callback(points):
+                if self._live_preview.get(robot_id) is state:
+                    self.live_preview_cloud.emit(robot_id, points)
+
+            state["cloud_callback"] = cloud_callback
+            session = self._lidar_sessions.get(robot_id)
+            if session is not None:
+                session.setdefault("preview_callbacks", set()).add(cloud_callback)
+            elif robot.is_go2:
+                from lidar_mapping import PointCloudMap
+                await self._start_lidar_capture_async(
+                    robot_id, PointCloudMap(voxel_size=0.06), None,
+                    _preview_only=True)
+                session = self._lidar_sessions.get(robot_id)
+                if session is not None:
+                    session.setdefault("preview_callbacks", set()).add(cloud_callback)
+            else:
+                self.live_preview_status.emit(robot_id, "cloud", "no_data")
+        except asyncio.CancelledError:
+            await self._stop_live_preview_locked_async(robot_id)
+            raise
+        except Exception:
+            await self._stop_live_preview_locked_async(robot_id)
+            self.live_preview_status.emit(robot_id, "camera", "error")
+            self.live_preview_status.emit(robot_id, "cloud", "error")
+            logger.exception("[%s] 启动传感器预览失败", robot.name)
+
+    async def _stop_live_preview_async(self, robot_id: str):
+        async with self._live_preview_lock:
+            await self._stop_live_preview_locked_async(robot_id)
+
+    async def _stop_live_preview_locked_async(self, robot_id: str):
+        state = self._live_preview.pop(robot_id, None)
+        if not state:
+            return
+        video_tasks = set()
+        task = state.get("video_task")
+        if task:
+            task.cancel()
+            video_tasks.add(task)
+        session = self._lidar_sessions.get(robot_id)
+        callback = state.get("cloud_callback")
+        if session is not None and callback is not None:
+            session.setdefault("preview_callbacks", set()).discard(callback)
+        if (session and session.get("preview_only")
+                and not session.get("preview_callbacks")):
+            await self._stop_lidar_capture_async(robot_id)
+        video = getattr(state["conn"], "video", None)
+        remove_track_callback = getattr(video, "remove_track_callback", None)
+        if callable(remove_track_callback) and state.get("video_callback"):
+            tasks = remove_track_callback(state["video_callback"])
+            if tasks:
+                video_tasks.update(tasks)
+        if video_tasks:
+            await asyncio.gather(*video_tasks, return_exceptions=True)
+        switch = getattr(video, "switchVideoChannel", None)
+        if switch is None:
+            switch = getattr(state["conn"].datachannel, "switchVideoChannel", None)
+        if callable(switch):
+            try:
+                switch(False)
+            except Exception:
+                pass
+
     async def _start_lidar_capture_async(self, robot_id: str, map_obj=None,
-                                         map_pose=None):
+                                         map_pose=None, _preview_only: bool = False):
         from lidar_mapping import PointCloudMap, parse_native_lidar_message
 
         robot = self._robots.get(robot_id)
@@ -859,8 +1408,20 @@ class RobotManager(QObject):
             raise RuntimeError(_t("三维建图仅支持 Go2"))
         if robot.status != STATUS_CONNECTED or not robot.conn:
             raise RuntimeError(_t("未连接"))
-        if (robot_id in self._lidar_sessions or robot_id in self._lidar_starting
-                or robot_id in self._lidar_stopping):
+        existing = self._lidar_sessions.get(robot_id)
+        if existing is not None:
+            if not _preview_only and existing.get("preview_only"):
+                existing["preview_only"] = False
+                existing["capture"] = True
+                existing["map"] = map_obj if map_obj is not None else existing["map"]
+                existing["map_pose"] = tuple(map_pose) if map_pose is not None else None
+                self.lidar_capture_status.emit(robot_id, existing["map"], True,
+                                               _t("已开始采集，请手动绕场移动机器人"))
+                return
+            if _preview_only:
+                return
+            raise RuntimeError(_t("该机器人已有三维采集在执行"))
+        if (robot_id in self._lidar_starting or robot_id in self._lidar_stopping):
             raise RuntimeError(_t("该机器人已有三维采集在执行"))
 
         conn = robot.conn
@@ -882,6 +1443,10 @@ class RobotManager(QObject):
             "discarded_frames": 0,
             "frame_change_reported": False,
             "traffic_saving_disabled": False,
+            "preview_only": bool(_preview_only),
+            "capture": not _preview_only,
+            "preview_callbacks": set(),
+            "last_preview_emit": 0.0,
         }
 
         def on_lidar(message):
@@ -890,6 +1455,20 @@ class RobotManager(QObject):
             try:
                 points, metadata = parse_native_lidar_message(message)
                 if points is None or len(points) == 0:
+                    return
+                for preview_callback in tuple(session.get("preview_callbacks", ())):
+                    try:
+                        now = time.monotonic()
+                        if now - session["last_preview_emit"] < 0.25:
+                            break
+                        session["last_preview_emit"] = now
+                        step = max(1, int(len(points) / 5000))
+                        preview_callback(points[::step])
+                    except Exception:
+                        logger.debug("[%s] 点云预览回调失败", robot.name, exc_info=True)
+                if session["preview_only"]:
+                    session["frames"] += 1
+                    session["points"] += len(points)
                     return
                 frame_id = str(metadata.get("frame_id", "")).lower()
                 world_frame = frame_id in {"odom", "map", "world"}
@@ -910,6 +1489,8 @@ class RobotManager(QObject):
                             robot_id, session["map"], True,
                             _t("坐标帧发生变化，已跳过：{frame}", frame=frame_id))
                     return
+                if getattr(session["map"], "coordinate_frame", None) is None:
+                    session["map"].coordinate_frame = frame_id
                 session["map"].add_frame(points, pose=session["map_pose"])
                 session["frames"] += 1
                 session["points"] += len(points)
@@ -917,7 +1498,7 @@ class RobotManager(QObject):
                     self.lidar_capture_status.emit(
                         robot_id, session["map"], True, _t("已收到注册坐标帧，正在累计"))
                 now = time.monotonic()
-                if now - session["last_emit"] >= 0.25:
+                if session["capture"] and now - session["last_emit"] >= 0.25:
                     session["last_emit"] = now
                     self.lidar_capture_frame.emit(
                         robot_id, session["map"], len(points), session["map"].point_count)
@@ -948,8 +1529,9 @@ class RobotManager(QObject):
             pub.publish_without_callback(RTC_TOPIC["ULIDAR_SWITCH"], "on")
             stream_started = True
             pub.subscribe(lidar_topic, on_lidar)
-            self.lidar_capture_status.emit(robot_id, session["map"], True,
-                                           _t("已开始采集，请手动绕场移动机器人"))
+            if not _preview_only:
+                self.lidar_capture_status.emit(robot_id, session["map"], True,
+                                               _t("已开始采集，请手动绕场移动机器人"))
             logger.info("[%s] 三维采集已开始", robot.name)
         except BaseException:
             self._lidar_sessions.pop(robot_id, None)
@@ -989,6 +1571,15 @@ class RobotManager(QObject):
             await asyncio.gather(starting, return_exceptions=True)
         session = self._lidar_sessions.pop(robot_id, None)
         if not session:
+            return
+        if session.get("capture") and session.get("preview_callbacks"):
+            # Keep the shared stream alive for the passive preview after a
+            # capture dialog is closed.
+            session["capture"] = False
+            session["preview_only"] = True
+            self._lidar_sessions[robot_id] = session
+            self.lidar_capture_status.emit(
+                robot_id, session["map"], False, _t("三维采集已停止"))
             return
         self._lidar_stopping[robot_id] = current_task
         pub = session["pub"]
@@ -1074,7 +1665,13 @@ class RobotManager(QObject):
             logger.info("🚨 全体 G1 紧急停止：当前无已连接 G1")
 
     def stop_choreography(self, robot_ids: List[str]):
-        self.stop_go2_actions(robot_ids)
+        self._submit(self._stop_choreography_async(list(robot_ids)))
+
+    async def _stop_choreography_async(self, robot_ids: List[str]):
+        # Cancel the formation loop before the normal StopMove/mode reset so
+        # its periodic Move command cannot race with choreography cleanup.
+        await self._stop_relative_position_hold_async("choreography")
+        await self._stop_go2_actions_async(robot_ids)
 
     def stop_go2_actions(self, robot_ids: List[str]):
         """停止 Go2 当前动作并恢复可控站立。"""
@@ -1592,7 +2189,11 @@ class RobotManager(QObject):
         names = []
         tasks = []
 
-        await asyncio.gather(*(self._cancel_precision_move_async(rid) for rid in robot_ids))
+        await asyncio.gather(
+            *(self._stop_relative_position_holds_for_robot(rid)
+              for rid in robot_ids),
+            *(self._cancel_precision_move_async(rid) for rid in robot_ids),
+        )
         for robot_id in robot_ids:
             robot = self._robots.get(robot_id)
             if not robot or not robot.is_go2 or robot.status != STATUS_CONNECTED or not robot.conn:
@@ -1751,8 +2352,6 @@ class RobotManager(QObject):
         if pub.channel.readyState != "open":
             raise RuntimeError(_t("未连接"))
         topic = RTC_TOPIC["LF_SPORT_MOD_STATE"]
-        if topic in pub.subscriptions:
-            raise RuntimeError(_t("无法订阅运动状态"))
         loop = asyncio.get_running_loop()
         telemetry = asyncio.Queue(maxsize=1)
 
@@ -1770,7 +2369,7 @@ class RobotManager(QObject):
                     robot.name, distance_m, lateral_m, angle_deg, speed_mps)
         motion_started = False
         try:
-            pub.subscribe(topic, on_pose)
+            self._add_shared_topic_callback(pub, topic, on_pose)
             controller = None
             previous_pose = None
             last_phase = None
@@ -1829,10 +2428,7 @@ class RobotManager(QObject):
                 if motion_started and pub.channel.readyState == "open":
                     self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
             finally:
-                if pub.subscriptions.get(topic) is on_pose:
-                    pub.subscriptions.pop(topic, None)
-                    if pub.channel.readyState == "open":
-                        pub.unsubscribe(topic)
+                self._remove_shared_topic_callback(pub, topic, on_pose)
 
     async def _cancel_precision_move_async(self, robot_id: str):
         task = self._precision_move_tasks.get(robot_id)

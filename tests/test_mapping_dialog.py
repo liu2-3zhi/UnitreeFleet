@@ -6,15 +6,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotManager
-from lidar_mapping import PointCloudMap
-from mapping_dialog import MappingDialog
+from lidar_mapping import PointCloudMap, transform_points
+from mapping_dialog import GroundCloudCanvas, MappingDialog
 
 
 class MappingDialogTests(unittest.TestCase):
@@ -39,12 +41,156 @@ class MappingDialogTests(unittest.TestCase):
             self.dialog._open_viewer()
         viewer.assert_called_once()
 
-    def _add_mock_robot(self):
-        self.manager.robots["go2"] = SimpleNamespace(
-            id="go2", display_name="Go2", robot_type=ROBOT_TYPE_GO2, status=STATUS_CONNECTED,
+    def _add_mock_robot(self, robot_id="go2", name="Go2"):
+        self.manager.robots[robot_id] = SimpleNamespace(
+            id=robot_id, display_name=name, robot_type=ROBOT_TYPE_GO2, status=STATUS_CONNECTED,
         )
-        self.addCleanup(self.manager.robots.pop, "go2")
+        self.addCleanup(self.manager.robots.pop, robot_id)
         self.dialog._refresh_targets()
+
+    def test_joint_capture_transforms_manual_ground_markers_to_reference(self):
+        self._add_mock_robot("go2-a", "设备甲")
+        self._add_mock_robot("go2-b", "设备乙")
+        self.dialog._refresh_targets()
+        self.dialog._target_rows["go2-b"][0].setChecked(True)
+        started = Future()
+        started.set_result(None)
+
+        with patch.object(self.manager, "start_lidar_capture", return_value=started) as capture:
+            self.dialog._start_capture()
+
+        calls = {call.args[0]: call for call in capture.call_args_list}
+        self.assertEqual(len(calls["go2-a"].args), 2)
+        self.assertEqual(len(calls["go2-b"].args), 2)
+        self.assertIsNot(calls["go2-a"].args[1], calls["go2-b"].args[1])
+        self.assertIs(self.dialog._capture_maps["go2-a"], calls["go2-a"].args[1])
+        self.assertIs(self.dialog._capture_maps["go2-b"], calls["go2-b"].args[1])
+        self.manager.lidar_capture_status.emit("go2-a", self.dialog._map, False, "stop")
+        self.manager.lidar_capture_status.emit("go2-b", self.dialog._capture_maps["go2-b"], False, "stop")
+
+    def test_ground_cloud_canvas_mouse_click_marks_nearest_xyz_point(self):
+        canvas = GroundCloudCanvas()
+        canvas.resize(320, 240)
+        points = np.array([[-1.0, 0.0, 0.2], [1.0, 0.0, 0.4], [1.0, 0.0, 1.4]])
+        canvas.set_cloud(points)
+        canvas.set_marking(True)
+        selected = []
+        canvas.landmark_clicked.connect(lambda x, y, z: selected.append((x, y, z)))
+
+        pixel = canvas._project(points[[2]])[0][0]
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=QPoint(int(pixel[0]), int(pixel[1])))
+
+        self.assertEqual(selected, [(1.0, 0.0, 1.4)])
+
+    def test_ground_cloud_canvas_renders_origin_at_center_and_supports_orbit(self):
+        canvas = GroundCloudCanvas()
+        canvas.resize(320, 240)
+        canvas.set_cloud(np.array([[1.0, 0.0, 0.0]]))
+        canvas.show()
+        self.app.processEvents()
+
+        projected, _depth, _radius = canvas._project(np.zeros((1, 3)))
+        np.testing.assert_allclose(projected[0], [160.0, 120.0])
+        image = canvas.grab().toImage()
+        self.assertEqual(image.pixelColor(160, 120).name(), "#74c7ec")
+
+        initial, _depth, _radius = canvas._project(np.array([[1.0, 0.0, 0.0]]))
+        QTest.mousePress(canvas, Qt.MouseButton.RightButton, pos=QPoint(100, 80))
+        QTest.mouseMove(canvas, QPoint(130, 100))
+        QTest.mouseRelease(canvas, Qt.MouseButton.RightButton, pos=QPoint(130, 100))
+        rotated, _depth, _radius = canvas._project(np.array([[1.0, 0.0, 0.0]]))
+
+        self.assertNotEqual(canvas._yaw, 0.0)
+        self.assertFalse(np.allclose(initial, rotated))
+        canvas.close()
+
+    def test_three_robot_landmark_and_comparison_views_show_device_names(self):
+        self._add_mock_robot("go2-a", "设备甲")
+        self._add_mock_robot("go2-b", "设备乙")
+        self._add_mock_robot("go2-c", "设备丙")
+        self.dialog._target_rows["go2-b"][0].setChecked(True)
+        self.dialog._target_rows["go2-c"][0].setChecked(True)
+        self.dialog._capture_maps = {
+            robot_id: PointCloudMap(voxel_size=None, points=[[index, 0, 0]])
+            for index, robot_id in enumerate(("go2-a", "go2-b", "go2-c"))
+        }
+        self.dialog._correction_poses = {
+            robot_id: (0, 0, 0, 0) for robot_id in self.dialog._capture_maps
+        }
+        self.dialog._merged_map = PointCloudMap(voxel_size=None, points=[[0, 0, 0]])
+        self.dialog._mark_robot_combo.setCurrentIndex(
+            self.dialog._mark_robot_combo.findData("go2-c"))
+
+        self.assertEqual(self.dialog._mark_title.text(),
+                         "设备 设备丙 的三维点云，点击相同地面特征")
+        self.assertEqual(self.dialog._mark_canvas._owner_name, "设备丙")
+        self.assertIn("蓝色 设备甲", self.dialog._comparison_title.text())
+        self.assertIn("红色 设备丙", self.dialog._comparison_title.text())
+        self.assertIn("设备甲", self.dialog._comparison_canvas._owner_name)
+        self.assertIn("设备丙", self.dialog._comparison_canvas._owner_name)
+
+    def test_mouse_landmark_pairs_provide_planar_seed(self):
+        source = [(0.0, 0.0, 0.1), (1.0, 0.0, 0.2), (0.0, 1.0, 0.3)]
+        target = [(2.0, -1.0, 0.4), (2.0, 0.0, 0.5), (1.0, -1.0, 0.6)]
+
+        pose = self.dialog._initial_pose(source, target)
+
+        self.assertAlmostEqual(pose[0], 2.0)
+        self.assertAlmostEqual(pose[1], -1.0)
+        self.assertAlmostEqual(pose[2], 0.3)
+        self.assertAlmostEqual(pose[3], np.pi / 2)
+
+    def test_registration_composes_rough_capture_pose_for_choreography(self):
+        rng = np.random.default_rng(31)
+        local = np.column_stack((
+            rng.uniform(-3.0, 3.0, 1200),
+            rng.uniform(-2.0, 2.0, 1200),
+            rng.uniform(0.0, 1.0, 1200),
+        ))
+        true_pose = (2.0, -1.0, 0.2, np.radians(15))
+        rough_pose = (2.18, -0.86, 0.2, np.radians(18))
+        source = transform_points(local, rough_pose)
+        target = transform_points(local, true_pose)
+        landmark_indices = [0, 111, 444, 888]
+        marks = {
+            "reference": target[landmark_indices],
+            "source": source[landmark_indices],
+        }
+
+        merged, transforms, corrections = MappingDialog._align_clouds(
+            {"reference": target, "source": source}, marks, "reference", ["source"],
+            {"reference": (0, 0, 0, 0), "source": rough_pose},
+        )
+
+        self.assertGreater(merged.point_count, int(len(target) * 0.85))
+        np.testing.assert_allclose(transforms["source"], true_pose, atol=0.01)
+        self.assertLess(np.linalg.norm(corrections["source"][:2]), 0.2)
+
+    def test_apply_alignment_emits_confirmed_map_and_saves_transform(self):
+        self._add_mock_robot("go2-a", "设备甲")
+        self._add_mock_robot("go2-b", "设备乙")
+        self.dialog._selected_robot_ids = {"go2-a", "go2-b"}
+        self.dialog._capture_maps = {
+            robot_id: PointCloudMap(voxel_size=None, points=[[0, 0, 0]])
+            for robot_id in self.dialog._selected_robot_ids
+        }
+        self.dialog._reference_combo.setCurrentIndex(
+            self.dialog._reference_combo.findData("go2-a"))
+        self.dialog._merged_map = PointCloudMap(voxel_size=None, points=[[1, 2, 3]])
+        self.dialog._map_poses = {
+            "go2-a": (0, 0, 0, 0), "go2-b": (1, 2, 0, 0.2),
+        }
+        observed = []
+        self.dialog.alignment_confirmed.connect(lambda *args: observed.append(args))
+
+        self.dialog._apply_alignment()
+
+        self.assertEqual(len(observed), 1)
+        reference_id, aligned_map, transforms, frames = observed[0]
+        self.assertEqual(reference_id, "go2-a")
+        self.assertIs(aligned_map, self.dialog._merged_map)
+        self.assertEqual(transforms["go2-b"], (1, 2, 0, 0.2))
+        self.assertIsNone(frames["go2-b"])
 
     def test_close_and_escape_stop_capture_and_reopened_dialog_receives_frames(self):
         self._add_mock_robot()
