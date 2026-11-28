@@ -524,12 +524,8 @@ _EN: dict[str, str] = {
     "机器人返回了无效的音频列表": "The robot returned an invalid audio list",
     "机器人中已存在同名音频「{name}」，请先删除或更改文件名":
         "The robot already has an audio file named ‘{name}’. Delete it or choose another name.",
-    "机器人音频列表已满（{limit} 首），请先删除已有音频":
-        "The robot's audio list is full ({limit} files). Delete an existing file first.",
     "非 Go2 机器人": "The robot is not a Go2",
-    "无法转换 MP3，请将 FFmpeg 和 FFprobe 加入 PATH":
-        "Could not convert MP3. Add FFmpeg and FFprobe to PATH.",
-    "缺少 pydub 库，无法转换 MP3": "Could not convert MP3 because pydub is missing",
+    "无法解码音频文件，请检查文件格式": "Could not decode the audio file. Check its format.",
     "音频文件为空": "The audio file is empty",
     "选择音频文件": "Choose audio file",
     "音频文件 (*.mp3 *.wav);;MP3 (*.mp3);;WAV (*.wav)":

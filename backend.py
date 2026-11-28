@@ -14,12 +14,12 @@ import logging
 import logging.handlers
 import math
 import os
-import shutil
 import socket
 import sys
 import threading
 import time
 import uuid
+import wave
 from concurrent.futures import Future
 from io import BytesIO
 from itertools import count
@@ -160,7 +160,6 @@ STATUS_ERROR         = "error"
 
 _AUDIO_REQUEST_TIMEOUT = 10.0
 _AUDIO_STATE_TIMEOUT = 10.0
-_AUDIO_HUB_MAX_FILES = 16
 _audio_list_request_ids = count(1)
 
 GO2_SN_PREFIXES = ("B42D",)
@@ -2233,23 +2232,39 @@ class RobotManager(QObject):
 
     @staticmethod
     def _read_audio_for_upload(file_path: str) -> bytes:
-        if not file_path.lower().endswith(".mp3"):
-            with open(file_path, "rb") as source:
-                return source.read()
+        with open(file_path, "rb") as source:
+            data = source.read()
+        if not data:
+            return b""
 
-        if not (shutil.which("ffmpeg") or shutil.which("avconv")) or not (
-            shutil.which("ffprobe") or shutil.which("avprobe")
-        ):
-            raise RuntimeError(_t("无法转换 MP3，请将 FFmpeg 和 FFprobe 加入 PATH"))
         try:
-            from pydub import AudioSegment
-        except ImportError as e:
-            raise RuntimeError(_t("缺少 pydub 库，无法转换 MP3")) from e
+            with wave.open(BytesIO(data)) as wav:
+                if not wav.getnframes():
+                    return b""
+                if wav.getsampwidth() == 2:
+                    return data
+        except (wave.Error, EOFError):
+            pass
 
-        audio = AudioSegment.from_mp3(file_path).set_frame_rate(44100)
-        with BytesIO() as wav_file:
-            audio.export(wav_file, format="wav")
-            return wav_file.getvalue()
+        import av
+
+        wav_file = BytesIO()
+        try:
+            # Some players accept mislabeled files, but AudioHub expects PCM WAV.
+            with av.open(BytesIO(data)) as source:
+                if not source.streams.audio:
+                    return b""
+                audio = source.streams.audio[0]
+                rate = 44100 if audio.codec_context.name.startswith("mp3") else audio.rate
+                with av.open(wav_file, "w", format="wav") as output:
+                    pcm = output.add_stream("pcm_s16le", rate=rate)
+                    pcm.layout = audio.layout
+                    for frame in source.decode(audio):
+                        output.mux(pcm.encode(frame))
+                    output.mux(pcm.encode(None))
+        except av.FFmpegError as exc:
+            raise ValueError(_t("无法解码音频文件，请检查文件格式")) from exc
+        return wav_file.getvalue()
 
     async def _cancel_audio_upload_async(self, robot_id: str):
         task = self._audio_uploads.get(robot_id)
@@ -2279,11 +2294,6 @@ class RobotManager(QObject):
                 raise ValueError(_t(
                     "机器人中已存在同名音频「{name}」，请先删除或更改文件名",
                     name=file_name))
-            if len(audio_list) >= _AUDIO_HUB_MAX_FILES:
-                raise ValueError(_t(
-                    "机器人音频列表已满（{limit} 首），请先删除已有音频",
-                    limit=_AUDIO_HUB_MAX_FILES))
-
             audio_data = await asyncio.to_thread(self._read_audio_for_upload, file_path)
             if not audio_data:
                 raise ValueError(_t("音频文件为空"))

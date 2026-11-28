@@ -1,16 +1,21 @@
 import asyncio
+import base64
 import json
 import logging
 import logging.handlers
 import os
 import time
 import unittest
+import wave
 from concurrent.futures import Future
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import av
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -36,6 +41,14 @@ def robot_reply(payload, *, code=0, api_id=1001, request_id=1):
             "data": json.dumps(payload),
         },
     }
+
+
+def pcm_wav(frame_count):
+    output = BytesIO()
+    with wave.open(output, "wb") as wav:
+        wav.setparams((2, 2, 40000, 0, "NONE", "not compressed"))
+        wav.writeframes(bytes(frame_count * 4))
+    return output.getvalue()
 
 
 class AudioHubTests(unittest.TestCase):
@@ -134,7 +147,7 @@ class AudioHubTests(unittest.TestCase):
         self.manager.audio_upload_done.connect(lambda *args: results.append(args))
         with TemporaryDirectory() as temp_dir:
             audio_path = Path(temp_dir) / "sample.wav"
-            audio_path.write_bytes(b"\x00" * 4096)
+            audio_path.write_bytes(pcm_wav(1024))
             asyncio.run(self.manager._upload_audio_async(self.robot.id, str(audio_path)))
 
         self.assertFalse(results[0][1])
@@ -163,24 +176,48 @@ class AudioHubTests(unittest.TestCase):
         )
         self.pub_sub.publish_request_new.assert_awaited_once()
 
-    def test_full_audio_list_is_rejected_before_sending_file(self):
-        self.pub_sub.publish_request_new.return_value = robot_reply({
+    def test_wma_with_wav_extension_uploads_as_pcm_to_a_robot_with_16_other_files(self):
+        listing = robot_reply({
             "audio_list": [
                 {"CUSTOM_NAME": f"track-{index}", "UNIQUE_ID": f"id-{index}"}
                 for index in range(16)
             ]
         })
+        encoded = BytesIO()
+        with av.open(encoded, "w", format="asf") as output:
+            stream = output.add_stream("wmav2", rate=40000)
+            stream.layout = "stereo"
+            stream.bit_rate = 128000
+            frame = av.AudioFrame(format="fltp", layout="stereo", samples=8192)
+            frame.sample_rate = 40000
+            for plane in frame.planes:
+                plane.update(bytes(plane.buffer_size))
+            output.mux(stream.encode(frame))
+            output.mux(stream.encode(None))
+
+        chunks = []
+
+        async def reply(topic, request):
+            if request["api_id"] == AUDIO_API["GET_AUDIO_LIST"]:
+                return listing
+            params = json.loads(request["parameter"])
+            self.assertEqual(params["file_type"], "wav")
+            chunks.append(params["block_content"])
+            return robot_reply({}, api_id=AUDIO_API["UPLOAD_AUDIO_FILE"])
+
+        self.pub_sub.publish_request_new.side_effect = reply
         results = []
         self.manager.audio_upload_done.connect(lambda *args: results.append(args))
         with TemporaryDirectory() as temp_dir:
             audio_path = Path(temp_dir) / "new-track.wav"
-            audio_path.write_bytes(b"RIFF")
+            audio_path.write_bytes(encoded.getvalue())
             asyncio.run(self.manager._upload_audio_async(self.robot.id, str(audio_path)))
 
-        self.assertFalse(results[0][1])
-        self.assertIn("已满", results[0][2])
-        self.assertIn("16", results[0][2])
-        self.pub_sub.publish_request_new.assert_awaited_once()
+        self.assertEqual(results, [(self.robot.id, True, "")])
+        with wave.open(BytesIO(base64.b64decode("".join(chunks)))) as wav:
+            self.assertEqual((wav.getnchannels(), wav.getsampwidth(), wav.getframerate()),
+                             (2, 2, 40000))
+            self.assertGreater(wav.getnframes(), 0)
 
     def test_cancelled_upload_ignores_late_reply_and_restarts_from_first_block(self):
         blocks = []
@@ -209,7 +246,7 @@ class AudioHubTests(unittest.TestCase):
         finished = QSignalSpy(self.manager.audio_upload_done)
         with TemporaryDirectory() as temp_dir, patch.object(QMessageBox, "warning") as warning:
             audio_path = Path(temp_dir) / "sample.wav"
-            audio_path.write_bytes(b"\x00" * 8192)
+            audio_path.write_bytes(pcm_wav(2048))
             with patch.object(QFileDialog, "getOpenFileName", return_value=(str(audio_path), "")):
                 tab._music_upload_btn.click()
                 self.assertTrue(awaiting_reply.wait(2))
