@@ -7,6 +7,7 @@ from lidar_mapping import (
     PointCloudMap,
     estimate_planar_candidates,
     estimate_planar_frame,
+    registration_attempt,
     register_planar_frame,
     parse_native_lidar_message,
     parse_pose_message,
@@ -59,10 +60,27 @@ class LidarMappingTests(unittest.TestCase):
         ))
         distant_target = transform_points(source, (10.0, 0.0, 0.0, 0.0))
 
-        self.assertIsNone(register_planar_frame(source, distant_target, (0.0, 0.0, 0.0, 0.0)))
+        with self.assertLogs("unitree.mapping.solver", level="DEBUG") as logs:
+            self.assertIsNone(register_planar_frame(source, distant_target, (0.0, 0.0, 0.0, 0.0)))
+        self.assertIn("reason=insufficient_correspondences", "\n".join(logs.output))
 
         line = np.column_stack((np.linspace(-2.0, 2.0, 100), np.zeros(100), np.linspace(0.0, 1.0, 100)))
-        self.assertIsNone(register_planar_frame(line, line, (0.0, 0.0, 0.0, 0.0)))
+        with self.assertLogs("unitree.mapping.solver", level="DEBUG") as logs:
+            self.assertIsNone(register_planar_frame(line, line, (0.0, 0.0, 0.0, 0.0)))
+        self.assertIn("reason=degenerate_geometry", "\n".join(logs.output))
+
+    def test_estimate_logs_sparse_cloud_rejection_with_attempt(self):
+        token = registration_attempt.set("test-pair")
+        try:
+            with self.assertLogs("unitree.mapping.solver", level="INFO") as logs:
+                self.assertEqual(estimate_planar_candidates([], []), ())
+        finally:
+            registration_attempt.reset(token)
+
+        summary = "\n".join(logs.output)
+        self.assertIn("attempt=test-pair", summary)
+        self.assertIn("reason=insufficient_downsampled_points", summary)
+        self.assertIn("source_points=0 target_points=0", summary)
 
     def test_automatic_planar_estimate_finds_offset_and_heading_with_partial_overlap(self):
         rng = np.random.default_rng(27)
@@ -90,8 +108,10 @@ class LidarMappingTests(unittest.TestCase):
         target = transform_points(points, (0.6, -2.0, 0.15, math.radians(38)))
 
         self.assertIsNone(estimate_planar_frame(points, target))
-        candidates = estimate_planar_candidates(points, target)
+        with self.assertLogs("unitree.mapping.solver", level="INFO") as logs:
+            candidates = estimate_planar_candidates(points, target)
         self.assertEqual(len(candidates), 2)
+        self.assertIn("outcome=ambiguous candidates=2", "\n".join(logs.output))
         for x, y, z, _ in candidates:
             np.testing.assert_allclose((x, y, z), (0.6, -2.0, 0.15), atol=0.05)
         separation = math.remainder(candidates[0][3] - candidates[1][3], math.tau)

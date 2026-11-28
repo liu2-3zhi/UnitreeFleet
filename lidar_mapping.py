@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import threading
+import time
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+
+logger = logging.getLogger("unitree.mapping.solver")
+registration_attempt = ContextVar("registration_attempt", default="-")
 
 
 __all__ = [
@@ -316,6 +323,8 @@ def register_planar_frame(
     ``None`` means the clouds were too small, degenerate, out of range, or failed
     overlap/residual checks.  The initial pose should come from rough mouse marks.
     """
+    started = time.perf_counter()
+    attempt = registration_attempt.get()
     source = _as_points(source_points)
     target = _as_points(target_points)
     pose = np.asarray(initial_pose, dtype=np.float64).reshape(-1)
@@ -327,12 +336,23 @@ def register_planar_frame(
         raise ValueError("max_translation_correction must be positive and finite")
     if max_yaw_correction is None or max_yaw_correction <= 0:
         raise ValueError("max_yaw_correction must be positive and finite")
+
+    def reject(reason, **details):
+        logger.debug(
+            "点云精配准 attempt=%s outcome=rejected reason=%s source_points=%d "
+            "target_points=%d elapsed_ms=%.1f details=%s",
+            attempt, reason, len(source), len(target), (time.perf_counter() - started) * 1000,
+            details,
+        )
+
     if len(source) < 30 or len(target) < 30:
+        reject("insufficient_input_points", minimum=30)
         return None
 
     source = voxel_downsample(source, 0.08)
     target = voxel_downsample(target, 0.08)
     if len(source) < 30 or len(target) < 30:
+        reject("insufficient_downsampled_points", minimum=30)
         return None
     if len(source) > 4_000:
         source = source[np.linspace(0, len(source) - 1, 4_000, dtype=np.int64)]
@@ -341,19 +361,23 @@ def register_planar_frame(
 
     target_xy_spread = np.linalg.eigvalsh(np.cov(target[:, :2], rowvar=False))
     if target_xy_spread[-1] < 0.08 or target_xy_spread[0] < 1e-4:
+        reject("degenerate_geometry", xy_variance=target_xy_spread.tolist())
         return None
 
     original_pose = pose.copy()
     current_pose = pose.copy()
     target_z_range = float(np.ptp(target[:, 2]))
     target_index = _neighbor_index(target)
-    for _ in range(35):
+    for iteration in range(1, 36):
         transformed = _transform_points(source, current_pose)
         neighbor_indices, squared_distances = _nearest_neighbors(transformed, target_index)
         distances = np.sqrt(np.maximum(squared_distances, 0.0))
         distance_limit = 0.60 if target_z_range > 0.25 else 0.30
         accepted = distances <= distance_limit
-        if np.count_nonzero(accepted) < 30:
+        accepted_count = int(np.count_nonzero(accepted))
+        if accepted_count < 30:
+            reject("insufficient_correspondences", iteration=iteration,
+                   correspondences=accepted_count, distance_limit_m=distance_limit)
             return None
 
         accepted_indices = np.flatnonzero(accepted)
@@ -387,16 +411,36 @@ def register_planar_frame(
     ))
     correction_z = abs(float(current_pose[2] - original_pose[2]))
     if correction_xy > max_translation_correction or correction_yaw > max_yaw_correction or correction_z > 0.35:
+        reject("correction_limit", translation_m=round(correction_xy, 3),
+               translation_limit_m=max_translation_correction,
+               yaw_deg=round(math.degrees(correction_yaw), 2),
+               yaw_limit_deg=math.degrees(max_yaw_correction),
+               height_m=round(correction_z, 3), height_limit_m=0.35)
         return None
 
     transformed = _transform_points(source, current_pose)
     _, squared_distances = _nearest_neighbors(transformed, target_index)
     distances = np.sqrt(np.maximum(squared_distances, 0.0))
     inliers = distances <= 0.22
-    if np.count_nonzero(inliers) < 30 or float(np.median(distances[inliers])) > 0.13:
+    inlier_count = int(np.count_nonzero(inliers))
+    if inlier_count < 30:
+        reject("insufficient_inliers", inliers=inlier_count, minimum=30)
         return None
-    if float(np.count_nonzero(inliers) / len(source)) < 0.15:
+    median_error = float(np.median(distances[inliers]))
+    if median_error > 0.13:
+        reject("high_residual", median_error_m=round(median_error, 4), limit_m=0.13)
         return None
+    inlier_ratio = inlier_count / len(source)
+    if inlier_ratio < 0.15:
+        reject("low_inlier_ratio", inliers=inlier_count, ratio=round(inlier_ratio, 4),
+               minimum_ratio=0.15)
+        return None
+    logger.debug(
+        "点云精配准 attempt=%s outcome=accepted source_points=%d target_points=%d "
+        "iterations=%d inliers=%d inlier_ratio=%.3f median_error_m=%.3f elapsed_ms=%.1f",
+        attempt, len(source), len(target), iteration, inlier_count, inlier_ratio,
+        median_error, (time.perf_counter() - started) * 1000,
+    )
     return tuple(float(value) for value in current_pose)
 
 
@@ -498,6 +542,8 @@ def estimate_planar_candidates(
     seen by only one device cannot suppress lower shared features.
     Multiple poses represent distinct matches with similar geometric support.
     """
+    started = time.perf_counter()
+    attempt = registration_attempt.get()
     try:
         import cv2
     except ImportError as exc:
@@ -506,10 +552,20 @@ def estimate_planar_candidates(
     source = voxel_downsample(source_points, 0.10)
     target = voxel_downsample(target_points, 0.10)
     if min(len(source), len(target)) < 30:
+        logger.info(
+            "点云位置估算 attempt=%s outcome=rejected reason=insufficient_downsampled_points "
+            "source_points=%d target_points=%d minimum=30 elapsed_ms=%.1f",
+            attempt, len(source), len(target), (time.perf_counter() - started) * 1000,
+        )
         return ()
-    for points in (source, target):
+    for role, points in (("source", source), ("target", target)):
         spread = np.linalg.eigvalsh(np.cov(points[:, :2], rowvar=False))
         if spread[0] < 1e-4 or spread[1] < 0.08:
+            logger.info(
+                "点云位置估算 attempt=%s outcome=rejected reason=degenerate_geometry "
+                "cloud=%s points=%d xy_variance=%s elapsed_ms=%.1f",
+                attempt, role, len(points), spread.tolist(), (time.perf_counter() - started) * 1000,
+            )
             return ()
 
     source_ground = float(np.quantile(source[:, 2], 0.10))
@@ -523,19 +579,31 @@ def estimate_planar_candidates(
     source_heights = source_bands[:, 2] - source_ground
     target_heights = target_bands[:, 2] - target_ground
     bands = []
-    for low, high in ((0.055, 0.30), (0.30, math.inf)):
+    for band, low, high in (("low", 0.055, 0.30), ("high", 0.30, math.inf)):
         source_band = source_bands[(source_heights >= low) & (source_heights < high)]
         target_band = target_bands[(target_heights >= low) & (target_heights < high)]
         if min(len(source_band), len(target_band)) >= 30:
-            bands.append((_registration_sample(source_band, 2400),
+            bands.append((band, _registration_sample(source_band, 2400),
                           _registration_sample(target_band, 3500)))
+        else:
+            logger.debug(
+                "点云高度段 attempt=%s band=%s outcome=skipped reason=insufficient_points "
+                "source_points=%d target_points=%d",
+                attempt, band, len(source_band), len(target_band),
+            )
 
-    searches = [*bands, (source, target)]
+    searches = [*bands, ("all", source, target)]
     source_center = np.median(source[:, :2], axis=0)
     refined = []
-    for search_source, search_target in searches:
+    seed_count = refined_count = 0
+    best_overlap = best_feature_overlap = 0.0
+    for band, search_source, search_target in searches:
+        search_started = time.perf_counter()
+        refined_before = refined_count
+        passed_before = len(refined)
         seeds, translation_limit = _registration_seeds(
             cv2, search_source[:, :2], search_target[:, :2], limit=6)
+        seed_count += len(seeds)
         for x, y, yaw in seeds:
             pose = register_planar_frame(
                 search_source, search_target, (x, y, dz, yaw),
@@ -544,26 +612,46 @@ def estimate_planar_candidates(
             )
             if pose is None:
                 continue
+            refined_count += 1
             overlap = _registration_overlap(_transform_points(source, pose), target)
             feature_overlap = max(
                 (_registration_overlap(_transform_points(a, pose), b, distance_limit=0.18)
-                 for a, b in bands),
+                 for _, a, b in bands),
                 default=0.0,
             )
+            best_overlap = max(best_overlap, overlap)
+            best_feature_overlap = max(best_feature_overlap, feature_overlap)
             if overlap >= 0.23 or (overlap >= 0.12 and feature_overlap >= 0.38):
                 refined.append((overlap, feature_overlap, pose))
+        logger.debug(
+            "点云高度段 attempt=%s band=%s source_points=%d target_points=%d seeds=%d "
+            "refined=%d overlap_passed=%d elapsed_ms=%.1f",
+            attempt, band, len(search_source), len(search_target), len(seeds),
+            refined_count - refined_before, len(refined) - passed_before,
+            (time.perf_counter() - search_started) * 1000,
+        )
 
     if not refined:
+        if refined_count:
+            reason = "weak_overlap"
+        else:
+            reason = "refinement_failed" if seed_count else "no_seeds"
+        logger.info(
+            "点云位置估算 attempt=%s outcome=rejected reason=%s seeds=%d refined=%d "
+            "best_overlap=%.3f best_feature_overlap=%.3f elapsed_ms=%.1f",
+            attempt, reason, seed_count, refined_count, best_overlap, best_feature_overlap,
+            (time.perf_counter() - started) * 1000,
+        )
         return ()
     # Overlap across different views of a floor can favor the wrong crop.
     # Give a strong shared feature match more weight than coverage of the floor.
     feature_weight = 1.5 if max(features for _, features, _ in refined) >= 0.38 else 0.0
-    ranked = sorted(((overlap + feature_weight * features, pose)
+    ranked = sorted(((overlap + feature_weight * features, pose, overlap, features)
                      for overlap, features, pose in refined), reverse=True)
     best_score = ranked[0][0]
     source_anchor = np.array([[*source_center, 0.0]])
     distinct = []
-    for score, pose in ranked:
+    for score, pose, overlap, features in ranked:
         if score < best_score * 0.92:
             break
         center = _transform_points(source_anchor, pose)[0, :2]
@@ -573,8 +661,20 @@ def estimate_planar_candidates(
                for other_center, other_pose in distinct):
             continue
         distinct.append((center, (*pose[:3], yaw)))
+        logger.debug(
+            "点云配准候选 attempt=%s candidate=%d score=%.3f overlap=%.3f "
+            "feature_overlap=%.3f x_m=%.3f y_m=%.3f z_m=%.3f yaw_deg=%.2f",
+            attempt, len(distinct), score, overlap, features, *pose[:3], math.degrees(yaw),
+        )
         if len(distinct) == 4:
             break
+    logger.info(
+        "点云位置估算 attempt=%s outcome=%s candidates=%d source_points=%d target_points=%d "
+        "seeds=%d refined=%d overlap_passed=%d best_score=%.3f elapsed_ms=%.1f",
+        attempt, "ambiguous" if len(distinct) > 1 else "unique", len(distinct),
+        len(source), len(target), seed_count, refined_count, len(refined), best_score,
+        (time.perf_counter() - started) * 1000,
+    )
     return tuple(pose for _, pose in distinct)
 
 

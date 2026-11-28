@@ -42,6 +42,22 @@ class MappingDialogTests(unittest.TestCase):
             self.dialog._open_viewer()
         viewer.assert_called_once()
 
+    def test_viewer_logs_why_unmerged_point_clouds_are_blocked(self):
+        self._add_mock_robot("a", "Alpha")
+        self._add_mock_robot("b", "Beta")
+        for robot_id in ("a", "b"):
+            self.dialog._target_rows[robot_id][0].setChecked(True)
+        self.dialog._capture_maps = {
+            "a": PointCloudMap(points=[(0, 0, 0)]),
+            "b": PointCloudMap(),
+        }
+        with patch("mapping_dialog.QMessageBox.information"), self.assertLogs("unitree.mapping", "INFO") as logs:
+            self.dialog._open_viewer()
+        log = "\n".join(logs.output)
+        self.assertIn("pointcloud_output_blocked operation=view reason=unmerged", log)
+        self.assertIn("'name': 'Alpha'", log)
+        self.assertIn("'points': 0", log)
+
     def _add_mock_robot(self, robot_id="go2", name="Go2"):
         self.manager.robots[robot_id] = SimpleNamespace(
             id=robot_id, display_name=name, robot_type=ROBOT_TYPE_GO2, status=STATUS_CONNECTED,
@@ -254,10 +270,15 @@ class MappingDialogTests(unittest.TestCase):
         dialog = self.dialog
         dialog._capture_maps = {rid: PointCloudMap(points=[(0, 0, 0)]) for rid in ("a", "b")}
         dialog._update_mark_views()
-        with patch("mapping_dialog.estimate_planar_candidates", return_value=()):
+        with self.assertLogs("unitree.mapping", "INFO") as logs:
             dialog._guess_btn.click()
+            attempt = dialog._alignment_job[2]
             dialog._alignment_future.result(timeout=3)
             dialog._poll_alignment()
+        log = "\n".join(logs.output)
+        self.assertIn(f"pointcloud_alignment_started attempt={attempt}", log)
+        self.assertIn(f"attempt={attempt} outcome=rejected reason=insufficient_downsampled_points", log)
+        self.assertIn(f"pointcloud_alignment_finished attempt={attempt} kind=pair candidates=0", log)
         self.assertFalse(dialog._confirm_pair_btn.isEnabled())
         self.assertFalse(dialog._apply_alignment_btn.isEnabled())
         self.assertIn("无法可靠估算", dialog._status.text())
