@@ -16,7 +16,8 @@ from typing import Any
 
 from PyQt6.QtCore import QUrl
 from PyQt6.QtGui import QDesktopServices
-from i18n import get_language
+from i18n import get_language, tr
+from point_cloud_colors import HEIGHT_COLORS
 
 logger = logging.getLogger(__name__)
 _VIEWER_FILES: set[Path] = set()
@@ -87,6 +88,25 @@ def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") ->
     zoom_in_label = "Zoom in" if english else "放大"
     zoom_out_label = "Zoom out" if english else "缩小"
     reset_label = "Reset view" if english else "重置视图"
+    height_label = tr("高度 (m)")
+    palette_json = json.dumps(HEIGHT_COLORS)
+    height_legend = ""
+    if normalized:
+        low = min(point[2] for point in normalized)
+        high = max(point[2] for point in normalized)
+        if high > low:
+            decimals = min(8, max(2, math.ceil(-math.log10(high - low)) + 1))
+            values = [high, (low + high) / 2, low]
+            gradient = "linear-gradient(to top, " + ", ".join(HEIGHT_COLORS) + ")"
+        else:
+            decimals = 2
+            values = [low]
+            gradient = HEIGHT_COLORS[len(HEIGHT_COLORS) // 2]
+        ticks = "".join(f"<span>{value:.{decimals}f}</span>" for value in values)
+        height_legend = f"""<div id="height-scale" aria-label="{height_label}">
+  <span>{height_label}</span>
+  <div id="height-ramp"><div id="height-strip" style="background:{gradient}"></div><div id="height-ticks">{ticks}</div></div>
+</div>"""
     title_json = (json.dumps(safe_title, ensure_ascii=False)
                   .replace("<", "\\u003c")
                   .replace(">", "\\u003e")
@@ -106,6 +126,12 @@ def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") ->
     #canvas.dragging {{ cursor: grabbing; }}
     #hud {{ position: fixed; top: 12px; left: 14px; padding: 8px 10px; background: rgba(16,21,28,.78); border: 1px solid #354454; border-radius: 4px; pointer-events: none; line-height: 1.45; }}
     #status {{ color: #f0c674; }}
+    #height-scale {{ margin-top: 6px; }}
+    #height-ramp {{ display: flex; gap: 6px; margin-top: 4px; font-variant-numeric: tabular-nums; }}
+    #height-strip {{ width: 10px; height: clamp(56px, 24vh, 144px); }}
+    #height-ticks {{ display: flex; flex-direction: column; justify-content: space-between; line-height: 1; }}
+    #height-ticks:has(:only-child) {{ justify-content: center; }}
+    #origin-marker {{ position: fixed; top: 50%; left: 50%; width: 8px; height: 8px; box-sizing: content-box; transform: translate(-50%, -50%); border: 1px solid #e6f7ff; border-radius: 50%; background: #74c7ec; pointer-events: none; }}
     #controls {{ position: fixed; top: 12px; right: 14px; display: flex; gap: 6px; }}
     .control {{ width: 34px; height: 34px; padding: 0; border: 1px solid #526273; border-radius: 4px; background: #1b2733; color: #e5edf5; font: 20px "Segoe UI Symbol", sans-serif; cursor: pointer; }}
     .control:hover {{ background: #2a3948; }}
@@ -114,7 +140,8 @@ def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") ->
 </head>
 <body>
 <canvas id="canvas" aria-label="3D point cloud"></canvas>
-<div id="hud"><strong id="title"></strong><br><span id="count"></span><br><span id="status" role="status" aria-live="polite"></span></div>
+{"<div id='origin-marker' aria-hidden='true'></div>" if normalized else ""}
+<div id="hud"><strong id="title"></strong><br><span id="count"></span><br><span id="status" role="status" aria-live="polite"></span>{height_legend}</div>
 <div id="controls">
   <button class="control" id="zoom-in" type="button" aria-label="{zoom_in_label}" title="{zoom_in_label}">+</button>
   <button class="control" id="zoom-out" type="button" aria-label="{zoom_out_label}" title="{zoom_out_label}">−</button>
@@ -138,20 +165,40 @@ scene.background = new THREE.Color(0x10151c);
 const camera = new THREE.PerspectiveCamera(45, 1, 0.001, 1000);
 const positions = new Float32Array(POINTS.length * 3);
 const colors = new Float32Array(POINTS.length * 3);
-let min = new THREE.Vector3(Infinity, Infinity, Infinity);
-let max = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
+const heightColors = {palette_json}.map(hex => {{
+  const value = Number.parseInt(hex.slice(1), 16);
+  return [(value >> 16) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255];
+}});
+let minZ = Infinity;
+let maxZ = -Infinity;
+let boundingRadius = 0.001;
 for (let index = 0; index < POINTS.length; index++) {{
   const point = POINTS[index];
   const displayPoint = [point[0], point[2], -point[1]];
   positions.set(displayPoint, index * 3);
-  min.min(new THREE.Vector3(...displayPoint)); max.max(new THREE.Vector3(...displayPoint));
+  minZ = Math.min(minZ, point[2]);
+  maxZ = Math.max(maxZ, point[2]);
+  boundingRadius = Math.max(boundingRadius, Math.hypot(...displayPoint));
 }}
-if (!POINTS.length) {{ min.set(-1, -1, -1); max.set(1, 1, 1); }}
-const center = min.clone().add(max).multiplyScalar(0.5);
-const extent = Math.max(max.x - min.x, max.y - min.y, max.z - min.z, 0.001);
+if (!POINTS.length) boundingRadius = 1;
+const center = new THREE.Vector3();
+const extent = boundingRadius * 2;
+const zSpan = maxZ - minZ;
+const color = new THREE.Color();
 for (let index = 0; index < POINTS.length; index++) {{
-  const height = (POINTS[index][2] - min.y) / Math.max(max.y - min.y, 0.000001);
-  colors.set([0.18 + 0.78 * height, 0.82 - 0.48 * height, 1.0 - 0.62 * height], index * 3);
+  const height = zSpan > 0 ? (POINTS[index][2] - minZ) / zSpan : 0.5;
+  const position = height * (heightColors.length - 1);
+  const start = Math.floor(position);
+  const amount = position - start;
+  const from = heightColors[start];
+  const to = heightColors[Math.min(start + 1, heightColors.length - 1)];
+  color.setRGB(
+    from[0] + (to[0] - from[0]) * amount,
+    from[1] + (to[1] - from[1]) * amount,
+    from[2] + (to[2] - from[2]) * amount,
+    THREE.SRGBColorSpace
+  );
+  colors.set([color.r, color.g, color.b], index * 3);
 }}
 const geometry = new THREE.BufferGeometry();
 geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
@@ -159,8 +206,8 @@ geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
 const material = new THREE.PointsMaterial({{size: 3, vertexColors: true, sizeAttenuation: false}});
 scene.add(new THREE.Points(geometry, material));
 scene.add(new THREE.AxesHelper(extent * 0.35));
-let yaw = 0.7, pitch = 0.45, distance = extent * 2.8;
-const boundingRadius = Math.max(max.clone().sub(min).length() * 0.5, 0.001);
+const TOP_PITCH = Math.PI / 2;
+let yaw = 0, pitch = TOP_PITCH, distance = extent * 2.8;
 let renderPending = false;
 let fitted = false;
 function render() {{
@@ -172,9 +219,12 @@ function render() {{
   const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * camera.aspect);
   const limitingFov = Math.min(verticalFov, horizontalFov);
   const fitDistance = boundingRadius / Math.sin(limitingFov / 2) * 1.08;
-  if (!fitted || distance < fitDistance) distance = fitDistance;
+  if (!fitted) distance = fitDistance;
   fitted = true;
-  camera.position.set(center.x + distance * Math.cos(pitch) * Math.sin(yaw), center.y + distance * Math.sin(pitch), center.z + distance * Math.cos(pitch) * Math.cos(yaw));
+  const sinPitch = Math.sin(pitch), cosPitch = Math.cos(pitch);
+  const sinYaw = Math.sin(yaw), cosYaw = Math.cos(yaw);
+  camera.position.set(distance * cosPitch * sinYaw, distance * sinPitch, distance * cosPitch * cosYaw);
+  camera.up.set(-sinPitch * sinYaw, cosPitch, -sinPitch * cosYaw);
   camera.lookAt(center); renderer.render(scene, camera); renderPending = false;
 }}
 function requestRender() {{
@@ -187,7 +237,7 @@ canvas.addEventListener("pointerdown", event => {{ dragging = true; lastX = even
 canvas.addEventListener("pointermove", event => {{
   if (!dragging) return;
   yaw -= (event.clientX - lastX) * 0.01;
-  pitch = Math.max(-1.45, Math.min(1.45, pitch + (event.clientY - lastY) * 0.01));
+  pitch = Math.max(-TOP_PITCH, Math.min(TOP_PITCH, pitch + (event.clientY - lastY) * 0.01));
   lastX = event.clientX; lastY = event.clientY; requestRender();
 }});
 function stopDragging(event) {{
@@ -200,7 +250,7 @@ canvas.addEventListener("pointercancel", stopDragging);
 canvas.addEventListener("wheel", event => {{ event.preventDefault(); distance = Math.max(extent * 0.08, Math.min(extent * 100, distance * Math.exp(event.deltaY * 0.001))); requestRender(); }}, {{passive: false}});
 document.getElementById("zoom-in").addEventListener("click", () => {{ distance = Math.max(extent * 0.08, distance * 0.8); requestRender(); }});
 document.getElementById("zoom-out").addEventListener("click", () => {{ distance = Math.min(extent * 100, distance * 1.25); requestRender(); }});
-document.getElementById("reset-view").addEventListener("click", () => {{ yaw = 0.7; pitch = 0.45; distance = extent * 2.8; fitted = false; requestRender(); }});
+document.getElementById("reset-view").addEventListener("click", () => {{ yaw = 0; pitch = TOP_PITCH; fitted = false; requestRender(); }});
 window.addEventListener("resize", requestRender);
 canvas.addEventListener("webglcontextlost", event => {{ event.preventDefault(); document.getElementById("status").textContent = "{context_lost_label}"; }});
 requestRender();

@@ -56,6 +56,16 @@ class MappingViewerTests(unittest.TestCase):
         self.assertIn("window.addEventListener(\"resize\", requestRender)", html)
         self.assertNotIn("renderer.render(scene, camera); requestAnimationFrame(render)", html)
 
+    def test_html_has_metric_height_legend_and_top_down_reset(self):
+        html = build_point_cloud_html([(1, 2, -0.6), (4, 5, 2.4)])
+
+        self.assertIn('id="height-scale"', html)
+        self.assertIn('aria-label="高度 (m)"', html)
+        self.assertIn("2.40", html)
+        self.assertIn("-0.60", html)
+        self.assertIn("const TOP_PITCH = Math.PI / 2", html)
+        self.assertIn("yaw = 0; pitch = TOP_PITCH;", html)
+
     def test_cleanup_viewer_removes_temporary_file(self):
         with patch("mapping_viewer.QDesktopServices.openUrl", return_value=True):
             output = open_point_cloud_viewer([(0, 0, 0)])

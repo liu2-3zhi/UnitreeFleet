@@ -14,6 +14,7 @@ import numpy as np
 
 __all__ = [
     "PointCloudMap",
+    "estimate_planar_frame",
     "parse_native_lidar_message",
     "parse_pose_message",
     "register_planar_frame",
@@ -259,17 +260,20 @@ def transform_points(points: Any, pose: Sequence[float]) -> np.ndarray:
     return _transform_points(_as_points(points), pose)
 
 
-def _nearest_neighbors(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return target indices and squared distances for each source point."""
+def _neighbor_index(target: np.ndarray):
     try:
         import cv2
     except ImportError as exc:
         raise RuntimeError("OpenCV is required for point-cloud registration") from exc
 
-    index = cv2.flann_Index(
+    return cv2.flann_Index(
         np.ascontiguousarray(target, dtype=np.float32),
         dict(algorithm=1, trees=4),
     )
+
+
+def _nearest_neighbors(source: np.ndarray, index) -> tuple[np.ndarray, np.ndarray]:
+    """Return target indices and squared distances for each source point."""
     indices, distances = index.knnSearch(
         np.ascontiguousarray(source, dtype=np.float32),
         1,
@@ -341,9 +345,10 @@ def register_planar_frame(
     original_pose = pose.copy()
     current_pose = pose.copy()
     target_z_range = float(np.ptp(target[:, 2]))
+    target_index = _neighbor_index(target)
     for _ in range(35):
         transformed = _transform_points(source, current_pose)
-        neighbor_indices, squared_distances = _nearest_neighbors(transformed, target)
+        neighbor_indices, squared_distances = _nearest_neighbors(transformed, target_index)
         distances = np.sqrt(np.maximum(squared_distances, 0.0))
         distance_limit = 0.60 if target_z_range > 0.25 else 0.30
         accepted = distances <= distance_limit
@@ -384,7 +389,7 @@ def register_planar_frame(
         return None
 
     transformed = _transform_points(source, current_pose)
-    neighbor_indices, squared_distances = _nearest_neighbors(transformed, target)
+    _, squared_distances = _nearest_neighbors(transformed, target_index)
     distances = np.sqrt(np.maximum(squared_distances, 0.0))
     inliers = distances <= 0.22
     if np.count_nonzero(inliers) < 30 or float(np.median(distances[inliers])) > 0.13:
@@ -392,6 +397,135 @@ def register_planar_frame(
     if float(np.count_nonzero(inliers) / len(source)) < 0.15:
         return None
     return tuple(float(value) for value in current_pose)
+
+
+def _registration_occupancy(xy: np.ndarray, half_size: int, cell_size: float) -> np.ndarray:
+    pixels = np.rint(xy / cell_size).astype(np.int64) + half_size
+    image = np.zeros((2 * half_size + 1, 2 * half_size + 1), dtype=np.float32)
+    visible = np.all((pixels >= 0) & (pixels < image.shape[0]), axis=1)
+    x, y = pixels[visible].T
+    image[y, x] = 1.0
+    return image
+
+
+def _registration_overlap(source: np.ndarray, target: np.ndarray) -> float:
+    # Check both directions to penalize accidental matches to small subsets.
+    scores = []
+    for sample, reference in ((source, target), (target, source)):
+        _, squared_distances = _nearest_neighbors(sample, _neighbor_index(reference))
+        distances = np.sqrt(np.maximum(squared_distances, 0.0))
+        scores.append(float(np.maximum(0.0, 1.0 - distances / 0.25).mean()))
+    return math.sqrt(scores[0] * scores[1])
+
+
+def estimate_planar_frame(
+    source_points: Any, target_points: Any,
+) -> tuple[float, float, float, float] | None:
+    """Find a likely source-to-target pose without manual point correspondences.
+
+    Search all headings and translations on a bounded occupancy grid, then
+    refine and verify distinct guesses using the original XYZ geometry.
+    """
+    try:
+        import cv2
+    except ImportError as exc:
+        raise RuntimeError("OpenCV is required for point-cloud registration") from exc
+
+    source = voxel_downsample(source_points, 0.10)
+    target = voxel_downsample(target_points, 0.10)
+    if min(len(source), len(target)) < 30:
+        return None
+    source = source[np.linspace(0, len(source) - 1, min(len(source), 3000), dtype=np.int64)]
+    target = target[np.linspace(0, len(target) - 1, min(len(target), 5000), dtype=np.int64)]
+    for points in (source, target):
+        spread = np.linalg.eigvalsh(np.cov(points[:, :2], rowvar=False))
+        if spread[0] < 1e-4 or spread[1] < 0.08:
+            return None
+
+    source_ground = float(np.quantile(source[:, 2], 0.10))
+    target_ground = float(np.quantile(target[:, 2], 0.10))
+    source_structure = source[source[:, 2] > source_ground + 0.16]
+    target_structure = target[target[:, 2] > target_ground + 0.16]
+    if min(len(source_structure), len(target_structure)) >= 30:
+        source_xy, target_xy = source_structure[:, :2], target_structure[:, :2]
+    else:
+        source_xy, target_xy = source[:, :2], target[:, :2]
+
+    source_center = np.median(source_xy, axis=0)
+    target_center = np.median(target_xy, axis=0)
+    source_xy = source_xy - source_center
+    target_xy = target_xy - target_center
+    source_radius = float(np.quantile(np.linalg.norm(source_xy, axis=1), 0.99))
+    target_radius = float(np.quantile(np.linalg.norm(target_xy, axis=1), 0.99))
+    cell_size = max(0.12, source_radius / 64, target_radius / 64)
+    source_half = math.ceil(source_radius / cell_size) + 1
+    target_half = math.ceil(target_radius / cell_size) + 1
+    target_image = _registration_occupancy(target_xy, target_half, cell_size)
+    padding = 2 * source_half
+    # Pad for every partial overlap, including a source edge meeting a target edge.
+    target_image = np.pad(target_image, padding)
+    target_image = cv2.GaussianBlur(target_image, (5, 5), 0.9)
+
+    candidates = []
+    exclusion_cells = max(2, math.ceil(0.40 / cell_size))
+    for yaw in np.linspace(-math.pi, math.pi, 72, endpoint=False):
+        cosine, sine = math.cos(yaw), math.sin(yaw)
+        rotation = np.array([[cosine, -sine], [sine, cosine]])
+        template = _registration_occupancy(source_xy @ rotation.T, source_half, cell_size)
+        occupied = np.count_nonzero(template)
+        if occupied < 12:
+            continue
+        overlap = cv2.matchTemplate(target_image, template, cv2.TM_CCORR)
+        for _ in range(3):
+            _, score, _, (px, py) = cv2.minMaxLoc(overlap)
+            if score <= 0:
+                break
+            offset = (np.array([px, py]) + source_half - target_half - padding) * cell_size
+            candidates.append((float(score) / math.sqrt(occupied), yaw, offset))
+            overlap[max(0, py - exclusion_cells):py + exclusion_cells + 1,
+                    max(0, px - exclusion_cells):px + exclusion_cells + 1] = 0
+
+    seeds = []
+    for _score, yaw, offset in sorted(candidates, key=lambda item: item[0], reverse=True):
+        if any(np.linalg.norm(offset - existing_offset) <= max(0.40, 2 * cell_size)
+               and abs(math.remainder(yaw - existing_yaw, math.tau)) <= math.radians(10)
+               for existing_yaw, existing_offset in seeds):
+            continue
+        seeds.append((yaw, offset))
+        if len(seeds) == 8:
+            break
+
+    refined = []
+    for yaw, offset in seeds:
+        cosine, sine = math.cos(yaw), math.sin(yaw)
+        rotated_center = np.array([
+            cosine * source_center[0] - sine * source_center[1],
+            sine * source_center[0] + cosine * source_center[1],
+        ])
+        x, y = target_center + offset - rotated_center
+        pose = register_planar_frame(
+            source, target, (x, y, target_ground - source_ground, yaw),
+            max_translation_correction=max(0.60, 3 * cell_size),
+            max_yaw_correction=math.radians(16),
+        )
+        if pose is None:
+            continue
+        score = _registration_overlap(_transform_points(source, pose), target)
+        if score >= 0.23:
+            refined.append((score, pose))
+
+    if not refined:
+        return None
+    best_score, best_pose = max(refined)
+    best_center = _transform_points(np.array([[*source_center, 0.0]]), best_pose)[0, :2]
+    for score, pose in refined:
+        if score < best_score * 0.92:
+            continue
+        center = _transform_points(np.array([[*source_center, 0.0]]), pose)[0, :2]
+        if (np.linalg.norm(center - best_center) > 0.40
+                or abs(math.remainder(pose[3] - best_pose[3], math.tau)) > math.radians(12)):
+            return None
+    return (*best_pose[:3], math.remainder(best_pose[3], math.tau))
 
 
 def _read_pcd_source(source: os.PathLike[str] | str) -> str:

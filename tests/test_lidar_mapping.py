@@ -5,6 +5,7 @@ import numpy as np
 
 from lidar_mapping import (
     PointCloudMap,
+    estimate_planar_frame,
     register_planar_frame,
     parse_native_lidar_message,
     parse_pose_message,
@@ -61,6 +62,40 @@ class LidarMappingTests(unittest.TestCase):
 
         line = np.column_stack((np.linspace(-2.0, 2.0, 100), np.zeros(100), np.linspace(0.0, 1.0, 100)))
         self.assertIsNone(register_planar_frame(line, line, (0.0, 0.0, 0.0, 0.0)))
+
+    def test_automatic_planar_estimate_finds_offset_and_heading_with_partial_overlap(self):
+        rng = np.random.default_rng(27)
+        landmarks = ((-3.0, -1.0, 0.4), (0.0, 0.0, 0.8),
+                     (2.0, 2.3, 0.5), (3.0, -2.0, 1.2))
+        points = np.concatenate([
+            rng.normal(center, (0.36, 0.23, 0.18), size=(240, 3))
+            for center in landmarks
+        ])
+        pose = (4.3, -2.1, 0.24, math.radians(72))
+        source = points[:820]
+        target = transform_points(points[170:], pose)
+
+        estimate = estimate_planar_frame(source, target)
+
+        self.assertIsNotNone(estimate)
+        np.testing.assert_allclose(estimate[:3], pose[:3], atol=0.12)
+        self.assertAlmostEqual(estimate[3], pose[3], delta=math.radians(2.0))
+
+    def test_automatic_planar_estimate_rejects_symmetric_geometry(self):
+        rng = np.random.default_rng(11)
+        corner = rng.normal((2.0, 1.2, 0.5), (0.3, 0.15, 0.2), (260, 3))
+        mirrored = corner * (-1.0, -1.0, 1.0)
+        points = np.concatenate((corner, mirrored))
+        target = transform_points(points, (0.6, -2.0, 0.15, math.radians(38)))
+
+        self.assertIsNone(estimate_planar_frame(points, target))
+
+    def test_automatic_planar_estimate_rejects_weak_3d_overlap(self):
+        rng = np.random.default_rng(18)
+        volume = rng.uniform((-2.0, -2.0, 0.0), (2.0, 2.0, 4.0), size=(620, 3))
+        floor = rng.uniform((-2.0, -2.0, 0.0), (2.0, 2.0, 0.0), size=(620, 3))
+
+        self.assertIsNone(estimate_planar_frame(volume, floor))
 
     def test_pcd_ascii_round_trip_and_binary_is_rejected(self):
         point_map = PointCloudMap(voxel_size=None)

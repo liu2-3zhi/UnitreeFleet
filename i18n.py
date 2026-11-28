@@ -152,6 +152,33 @@ _EN: dict[str, str] = {
     "三维采集已停止，共 {frames} 帧，{points} 个原始点": "3D capture stopped: {frames} frames, {points} raw points",
     "三维点云": "Unitree 3D point cloud",
     "实时三维点云": "Live 3D point cloud",
+    "高度 (m)": "Height (m)",
+    "当前设备": "Current robot",
+    "估算设备位置": "Estimate robot position",
+    "比较参考设备和当前设备的点云，估算相对位置":
+        "Compare the reference and current point clouds to estimate their relative position.",
+    "确认本组配准": "Confirm this pair",
+    "放弃本组估算": "Discard estimate",
+    "已放弃本组估算": "Estimate discarded",
+    "三维配准对比": "3D registration comparison",
+    "设备原点：蓝色 {reference}，红色 {current}":
+        "Robot origins: blue {reference}, red {current}",
+    "{name}（估算）": "{name} (estimated)",
+    "正在对比 {reference} 与 {current} 的点云…":
+        "Comparing point clouds for {reference} and {current}…",
+    "无法可靠估算位置，请增加重叠区域或标记共同特征后精配准":
+        "No reliable estimate. Capture more overlap or mark matching features and refine.",
+    "{name} 的估算位置 X {x:.2f} m，Y {y:.2f} m，Z {z:.2f} m，航向 {yaw:.1f}°":
+        "Estimated position for {name}: X {x:.2f} m, Y {y:.2f} m, Z {z:.2f} m, yaw {yaw:.1f}°",
+    "请在要配准的两台设备点云上按相同顺序标记至少两处特征":
+        "Mark at least two corresponding features in the same order on both point clouds.",
+    "两台设备已经通过其他配准组关联": "These robots are already linked by other pairs.",
+    "正在合并已确认的点云…": "Merging confirmed point clouds…",
+    "已确认 {pairs} 组配准，当前参考坐标系已关联 {count}/{total} 台设备":
+        "{pairs} pairs confirmed. {count}/{total} robots are linked to the reference frame.",
+    "联合点云已生成，共 {n} 点": "Merged cloud generated with {n} points.",
+    "配准完成，请检查叠加点云后确认应用":
+        "Registration complete. Inspect the overlay and confirm to apply.",
     "拖动旋转，滚轮缩放": "Drag to orbit and use the wheel to zoom",
     "右键拖拽旋转，滚轮缩放，左键标记对应点":
         "Right-drag to orbit, use the wheel to zoom, and left-click matching points.",

@@ -1,4 +1,5 @@
 import logging.handlers
+import math
 import os
 from unittest.mock import patch
 
@@ -107,6 +108,49 @@ def test_point_cloud_origin_projects_to_canvas_center_and_marker_is_drawn_last()
     surface.close()
 
 
+def test_height_scale_uses_cloud_z_range_and_renders_a_gradient():
+    app = QApplication.instance() or QApplication([])
+    surface = _PreviewSurface("点云")
+    surface.resize(320, 180)
+    surface.set_points(np.array([[1.0, 0.0, -0.6], [1.0, 0.0, 2.4]]))
+    app.processEvents()
+
+    assert surface._height_range(surface._points) == (-0.6, 2.4)
+    image = surface.grab().toImage()
+    low = image.pixelColor(13, 158)
+    high = image.pixelColor(13, 34)
+    assert low.blue() > low.red()
+    assert high.red() > high.blue()
+    surface.close()
+
+
+def test_default_top_view_sees_higher_points_in_front():
+    app = QApplication.instance() or QApplication([])
+    surface = _PreviewSurface("点云")
+    surface.resize(320, 180)
+    points = np.array([[0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
+
+    pixels, depths, _radius = surface._project(points)
+    assert surface._pitch == pytest.approx(math.pi / 2)
+    assert pixels[0] == pytest.approx(pixels[1])
+    assert depths[1] < depths[0]
+    assert pixels[2, 1] < pixels[0, 1]
+    surface.close()
+
+
+def test_flat_cloud_height_scale_renders_one_color():
+    app = QApplication.instance() or QApplication([])
+    surface = _PreviewSurface("点云")
+    surface.resize(320, 180)
+    surface.set_points(np.array([[1.0, 0.0, 7.25], [-1.0, 0.0, 7.25]]))
+    app.processEvents()
+
+    assert surface._height_range(surface._points) == (7.25, 7.25)
+    image = surface.grab().toImage()
+    assert image.pixelColor(13, 34) == image.pixelColor(13, 158)
+    surface.close()
+
+
 def test_point_cloud_supports_mouse_orbit_and_wheel_zoom():
     app = QApplication.instance() or QApplication([])
     surface = _PreviewSurface("点云")
@@ -118,10 +162,11 @@ def test_point_cloud_supports_mouse_orbit_and_wheel_zoom():
     point = np.array([[1.0, 0.0, 0.0]])
     initial, _depth, _radius = surface._project(point)
     QTest.mousePress(surface, Qt.MouseButton.LeftButton, pos=QPoint(100, 80))
-    QTest.mouseMove(surface, QPoint(130, 100))
-    QTest.mouseRelease(surface, Qt.MouseButton.LeftButton, pos=QPoint(130, 100))
+    QTest.mouseMove(surface, QPoint(130, 60))
+    QTest.mouseRelease(surface, Qt.MouseButton.LeftButton, pos=QPoint(130, 60))
     after_orbit, _depth, _radius = surface._project(point)
-    assert (surface._yaw, surface._pitch) != pytest.approx((0.0, 0.58))
+    assert surface._yaw != 0.0
+    assert surface._pitch < math.pi / 2
     assert after_orbit[0] != pytest.approx(initial[0])
 
     zoom_before = surface._zoom

@@ -4,10 +4,26 @@ import math
 
 import numpy as np
 from PyQt6.QtCore import QPoint, QPointF, QRect, Qt
-from PyQt6.QtGui import QColor, QPainter, QPen
+from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPen
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from i18n import tr
+from point_cloud_colors import HEIGHT_COLORS
+
+
+_TOP_PITCH = math.pi / 2
+_HEIGHT_STEPS = 65
+
+
+def _height_palette():
+    rgb = np.array([QColor(color).getRgb()[:3] for color in HEIGHT_COLORS])
+    positions = np.linspace(0.0, 1.0, len(rgb))
+    steps = np.linspace(0.0, 1.0, _HEIGHT_STEPS)
+    channels = [np.interp(steps, positions, column) for column in rgb.T]
+    return tuple(QColor(*color) for color in np.rint(channels).astype(int).T.tolist())
+
+
+_HEIGHT_PALETTE = _height_palette()
 
 
 class _PreviewSurface(QWidget):
@@ -18,10 +34,11 @@ class _PreviewSurface(QWidget):
         self.setMaximumHeight(180)
         self.setMouseTracking(True)
         self._yaw = 0.0
-        self._pitch = 0.58
+        self._pitch = _TOP_PITCH
         self._zoom = 2.8
         self._dragging = False
         self._last_mouse = QPoint()
+        self._height_scale_width = 0
         self._view_ready = False
         self.clear("")
 
@@ -30,6 +47,7 @@ class _PreviewSurface(QWidget):
         self._points = None
         self._message = message
         self._view_ready = False
+        self._height_scale_width = 0
         self.update()
 
     def set_frame(self, frame):
@@ -61,7 +79,7 @@ class _PreviewSurface(QWidget):
             delta = current - self._last_mouse
             self._last_mouse = current
             self._yaw += delta.x() * 0.012
-            self._pitch = max(-1.35, min(1.35, self._pitch + delta.y() * 0.012))
+            self._pitch = max(-_TOP_PITCH, min(_TOP_PITCH, self._pitch + delta.y() * 0.012))
             self.update()
             event.accept()
             return
@@ -103,15 +121,10 @@ class _PreviewSurface(QWidget):
 
     def _paint_points(self, painter):
         pixels, depths, radius = self._project(self._points)
+        height_range = self._height_range(self._points)
         self._draw_grid(painter, radius)
-        heights = self._points[:, 2]
-        bins = np.searchsorted(np.percentile(heights, [33, 67]), heights, side="right")
-        order = np.argsort(depths)[::-1]
-        for index, color in enumerate(("#89b4fa", "#94e2d5", "#f9e2af")):
-            selected = order[bins[order] == index]
-            painter.setPen(QPen(QColor(color), 2))
-            for point in pixels[selected]:
-                painter.drawPoint(QPoint(round(float(point[0])), round(float(point[1]))))
+        self._draw_height_points(painter, pixels, depths, self._points[:, 2], height_range)
+        self._draw_height_scale(painter, height_range)
 
         # The sensor/body origin is the stable reference for this view.  It is
         # drawn last so dense point returns cannot hide the marker.
@@ -124,6 +137,73 @@ class _PreviewSurface(QWidget):
         painter.setPen(QPen(QColor("#74c7ec"), 1))
         painter.drawEllipse(QPoint(ox, oy), 9, 9)
 
+    @staticmethod
+    def _height_range(*clouds):
+        bounds = [(float(cloud[:, 2].min()), float(cloud[:, 2].max()))
+                  for cloud in clouds if len(cloud)]
+        if not bounds:
+            return 0.0, 0.0
+        lows, highs = zip(*bounds)
+        return min(lows), max(highs)
+
+    @staticmethod
+    def _draw_height_points(painter, pixels, depths, heights, height_range, *,
+                            point_size=2, opacity=1.0):
+        low, high = height_range
+        if high > low:
+            levels = np.clip((heights - low) / (high - low), 0.0, 1.0)
+            bins = np.rint(levels * (_HEIGHT_STEPS - 1)).astype(int)
+        else:
+            bins = np.full(len(heights), _HEIGHT_STEPS // 2, dtype=int)
+        order = np.argsort(depths)[::-1]
+        coordinates = np.rint(pixels[order]).astype(int).tolist()
+        pens = [QPen(color, point_size) for color in _HEIGHT_PALETTE]
+        painter.save()
+        painter.setOpacity(opacity)
+        previous = -1
+        for (x, y), color_index in zip(coordinates, bins[order].tolist()):
+            if color_index != previous:
+                painter.setPen(pens[color_index])
+                previous = color_index
+            painter.drawPoint(QPoint(x, y))
+        painter.restore()
+
+    def _draw_height_scale(self, painter, height_range):
+        painter.save()
+        font = painter.font()
+        font.setPixelSize(11)
+        painter.setFont(font)
+        low, high = height_range
+        varied = high > low
+        decimals = min(8, max(2, math.ceil(-math.log10(high - low)) + 1)) if varied else 2
+        strip = QRect(8, 28, 10, max(1, self.height() - 46))
+        title = tr("高度 (m)")
+        metrics = painter.fontMetrics()
+        center_y = strip.y() + strip.height() // 2
+        ticks = [(center_y, f"{low:.{decimals}f}")]
+        if varied:
+            ticks = [(strip.y() + 3, f"{high:.{decimals}f}"),
+                     (center_y, f"{(low + high) / 2:.{decimals}f}"),
+                     (strip.bottom() + 1, f"{low:.{decimals}f}")]
+        label_x = strip.right() + 7
+        label_width = max(metrics.horizontalAdvance(text) for _, text in ticks)
+        width = max(metrics.horizontalAdvance(title) + 16, label_x + label_width + 5)
+        self._height_scale_width = width + 3
+        painter.fillRect(QRect(3, 5, width, self.height() - 10), QColor(17, 17, 27, 222))
+        painter.setPen(QColor("#cdd6f4"))
+        painter.drawText(8, 19, title)
+        if varied:
+            gradient = QLinearGradient(0, strip.bottom(), 0, strip.y())
+            for index, color in enumerate(HEIGHT_COLORS):
+                gradient.setColorAt(index / (len(HEIGHT_COLORS) - 1), QColor(color))
+            painter.fillRect(strip, gradient)
+        else:
+            painter.fillRect(strip, _HEIGHT_PALETTE[_HEIGHT_STEPS // 2])
+        for y, text in ticks:
+            painter.drawLine(strip.right(), y, label_x - 3, y)
+            painter.drawText(label_x, y + 4, text)
+        painter.restore()
+
     def _project(self, points, radius=None):
         values = np.asarray(points, dtype=np.float64).reshape(-1, 3)
         if radius is None:
@@ -133,8 +213,8 @@ class _PreviewSurface(QWidget):
         horizontal = values[:, 0] * cos_yaw - values[:, 1] * sin_yaw
         forward = values[:, 0] * sin_yaw + values[:, 1] * cos_yaw
         cos_pitch, sin_pitch = math.cos(pitch), math.sin(pitch)
-        vertical = values[:, 2] * cos_pitch - forward * sin_pitch
-        depth = self._zoom * radius + forward * cos_pitch + values[:, 2] * sin_pitch
+        vertical = values[:, 2] * cos_pitch + forward * sin_pitch
+        depth = self._zoom * radius + forward * cos_pitch - values[:, 2] * sin_pitch
         depth = np.maximum(depth, radius * 0.08)
         focal = max(1.0, min(self.width(), self.height()) * 0.82)
         pixels = np.column_stack((

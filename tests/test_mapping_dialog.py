@@ -1,3 +1,4 @@
+import math
 import os
 import tempfile
 import unittest
@@ -128,6 +129,70 @@ class MappingDialogTests(unittest.TestCase):
         self.assertIn("红色 设备丙", self.dialog._comparison_title.text())
         self.assertIn("设备甲", self.dialog._comparison_canvas._owner_name)
         self.assertIn("设备丙", self.dialog._comparison_canvas._owner_name)
+
+    def test_pair_guesses_display_named_origins_and_chain_to_first_reference(self):
+        for robot_id, name in (("a", "设备甲"), ("b", "设备乙"), ("c", "设备丙")):
+            self._add_mock_robot(robot_id, name)
+            self.dialog._target_rows[robot_id][0].setChecked(True)
+        dialog = self.dialog
+        dialog._capture_maps = {
+            robot_id: PointCloudMap(voxel_size=None, points=[(0, 0, 0), (1, 1, 1)])
+            for robot_id in ("a", "b", "c")
+        }
+        results = [(1.0, 2.0, 0.2, math.pi / 2), (2.0, 0.0, 0.1, -math.pi / 2)]
+        with patch("mapping_dialog.estimate_planar_frame", side_effect=results) as solver:
+            for target, source, pose in zip(("a", "b"), ("b", "c"), results):
+                dialog._reference_combo.setCurrentIndex(dialog._reference_combo.findData(target))
+                dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData(source))
+                self.assertTrue(dialog._guess_btn.isEnabled())
+                dialog._guess_btn.click()
+                dialog._alignment_future.result(timeout=3)
+                dialog._poll_alignment()
+                origins = dialog._comparison_canvas._origins
+                self.assertIn(self.manager.robots[source].display_name, origins[1][0])
+                self.assertEqual(origins[0][1], (0.0, 0.0, 0.0))
+                self.assertEqual(origins[1][1], pose[:3])
+                self.assertTrue(dialog._confirm_pair_btn.isEnabled())
+                self.assertIsNone(self.manager.ground_alignment)
+                dialog._confirm_pair_btn.click()
+        self.assertEqual(solver.call_count, 2)
+        dialog._alignment_future.result(timeout=3)
+        dialog._poll_alignment()
+        self.assertTrue(dialog._apply_alignment_btn.isEnabled())
+        dialog._apply_alignment_btn.click()
+        reference, poses, _frames = self.manager.ground_alignment
+        self.assertEqual(reference, "a")
+        np.testing.assert_allclose(poses["b"], results[0], atol=1e-9)
+        np.testing.assert_allclose(poses["c"], (1, 4, 0.3, 0), atol=1e-9)
+
+        dialog._landmarks = {rid: [(0, 0, 0), (1, 0, 0)] for rid in ("a", "b", "c")}
+        with patch("mapping_dialog.register_planar_frame", return_value=(1, 0, 0, 0)) as refine:
+            dialog._compare_btn.click()
+            dialog._alignment_future.result(timeout=3)
+            dialog._poll_alignment()
+        refine.assert_called_once()
+        self.assertEqual(dialog._pair_candidate[:2], ("b", "c"))
+        self.assertTrue(dialog._confirm_pair_btn.isEnabled())
+        self.assertFalse(dialog._apply_alignment_btn.isEnabled())
+        dialog._discard_pair_btn.click()
+        self.assertFalse(dialog._confirm_pair_btn.isEnabled())
+        self.assertTrue(dialog._apply_alignment_btn.isEnabled())
+
+    def test_unreliable_pair_guess_cannot_be_confirmed(self):
+        for robot_id in ("a", "b"):
+            self._add_mock_robot(robot_id, robot_id)
+            self.dialog._target_rows[robot_id][0].setChecked(True)
+        dialog = self.dialog
+        dialog._capture_maps = {rid: PointCloudMap(points=[(0, 0, 0)]) for rid in ("a", "b")}
+        dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData("b"))
+        with patch("mapping_dialog.estimate_planar_frame", return_value=None):
+            dialog._guess_btn.click()
+            dialog._alignment_future.result(timeout=3)
+            dialog._poll_alignment()
+        self.assertFalse(dialog._confirm_pair_btn.isEnabled())
+        self.assertFalse(dialog._apply_alignment_btn.isEnabled())
+        self.assertIn("无法可靠估算", dialog._status.text())
+        self.assertEqual(dialog._comparison_canvas._origins, ())
 
     def test_mouse_landmark_pairs_provide_planar_seed(self):
         source = [(0.0, 0.0, 0.1), (1.0, 0.0, 0.2), (0.0, 1.0, 0.3)]
