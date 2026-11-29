@@ -116,13 +116,13 @@ class MainRelativeHoldTests(unittest.TestCase):
             self._publish_pose(rid)
         startup.result(timeout=2)
 
-        def drive_at_positions(leader_x, follower_x):
+        def drive_at_positions(leader_x, follower_x, throttle=1.0):
             previous_count = len(self._sport_payloads("follower", SPORT_CMD["Move"]))
             deadline = time.monotonic() + 0.4
             while time.monotonic() < deadline:
                 self._publish_pose("reference", x=leader_x)
                 self._publish_pose("follower", x=follower_x)
-                self.manager.update_manual_relative_position_input(ids, 0, 0.8, 0).result(timeout=1)
+                self.manager.update_manual_relative_position_input(ids, 0, throttle, 0).result(timeout=1)
                 follower_commands = self._sport_payloads("follower", SPORT_CMD["Move"])
                 if len(follower_commands) > previous_count:
                     return (self._sport_payloads("reference", SPORT_CMD["Move"])[-1]["x"],
@@ -130,10 +130,18 @@ class MainRelativeHoldTests(unittest.TestCase):
                 time.sleep(0.01)
             self.fail("manual hold did not publish motion commands")
 
-        normal, _ = drive_at_positions(0, 0)
+        default_speed, _ = drive_at_positions(0, 0, throttle=0.6)
+        normal, aligned_follower = drive_at_positions(0, 0)
+        cruise, catching_up = drive_at_positions(0.09, 0)
         slower, correction = drive_at_positions(0.21, 0)
         paused, catch_up = drive_at_positions(0.35, 0)
         resumed, _ = drive_at_positions(0.35, 0.35)
+        self.assertAlmostEqual(default_speed, 0.36)
+        self.assertAlmostEqual(normal, 0.60)
+        self.assertAlmostEqual(aligned_follower, normal)
+        self.assertAlmostEqual(cruise, normal)
+        self.assertGreater(catching_up, normal)
+        self.assertLessEqual(catching_up, 0.75)
         self.assertGreater(normal, slower)
         self.assertGreater(slower, paused)
         self.assertEqual(paused, 0)

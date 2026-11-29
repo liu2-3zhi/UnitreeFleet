@@ -56,6 +56,8 @@ _LIDAR_POSE_MAX_AGE_S = 0.5
 _GO2_LIDAR_FORWARD_OFFSET_M = 0.28945
 _FORMATION_SLOWDOWN_ERROR_M = 0.10
 _FORMATION_PAUSE_ERROR_M = 0.30
+_FORMATION_CRUISE_SPEED_MPS = 0.60
+_FORMATION_MAX_SPEED_MPS = 0.75
 _precision_request_ids = count(1)
 
 # 新版库的结构化异常（旧版没有，导入失败说明库还是旧的）
@@ -1370,7 +1372,6 @@ class RobotManager(QObject):
         leader = state["reference_id"]
         pubs = state["pubs"]
         calibration = state["calibration"]
-        max_speed = PRECISION_MAX_SPEED_MPS
 
         def map_poses(odometry):
             return {
@@ -1413,12 +1414,12 @@ class RobotManager(QObject):
 
             poses = map_poses(state["latest_poses"])
             _, lx, ly, rx = control
-            linear_scale = max_speed / max(1.0, math.hypot(lx, ly))
+            linear_scale = _FORMATION_CRUISE_SPEED_MPS / max(1.0, math.hypot(lx, ly))
             drive = (ly * linear_scale, -lx * linear_scale, -rx * 0.45)
             # Leave room for feedback and limit the feedforward speed of the
             # outermost robot while turning.
             speed_bound = math.hypot(*drive[:2]) + abs(drive[2]) * radius
-            scale = max(1.0, speed_bound / (max_speed * 0.8))
+            scale = max(1.0, speed_bound / _FORMATION_CRUISE_SPEED_MPS)
             targets = {rid: formation_target_pose(poses[leader], offsets[leader], offsets[rid])
                        for rid in ids if rid != leader}
             position_error = max(math.dist(poses[rid][:2], target[:2])
@@ -1435,7 +1436,7 @@ class RobotManager(QObject):
                 command = drive
                 if rid != leader:
                     command = formation_drive_velocity(
-                        poses[rid], targets[rid], poses[leader], drive, max_speed)
+                        poses[rid], targets[rid], poses[leader], drive, _FORMATION_MAX_SPEED_MPS)
                 self._send_precision_command(pubs[rid], SPORT_CMD["Move"],
                                              dict(zip(("x", "y", "z"), command)))
 
