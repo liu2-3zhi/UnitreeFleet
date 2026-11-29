@@ -51,6 +51,7 @@ from precision_motion import (
 )
 
 _PRECISION_TELEMETRY_TIMEOUT = 0.75
+_LIVE_CLOUD_TIMEOUT = 3.0
 _GO2_LIDAR_FORWARD_OFFSET_M = 0.28945
 _precision_request_ids = count(1)
 
@@ -1557,7 +1558,7 @@ class RobotManager(QObject):
             return
         conn = robot.conn
         state = {"robot": robot, "conn": conn, "video_task": None,
-                 "video_callback": None, "cloud_callback": None}
+                 "video_callback": None, "cloud_callback": None, "cloud_timeout": None}
         state["video_size"] = None
         self._live_preview[robot_id] = state
         try:
@@ -1601,13 +1602,51 @@ class RobotManager(QObject):
                 else:
                     self.live_preview_status.emit(robot_id, "camera", "no_data")
 
-            def cloud_callback(points, _metadata):
-                if self._live_preview.get(robot_id) is state:
+            if robot.is_go2:
+                loop = asyncio.get_running_loop()
+                last_frame_packets = None
+                interrupted = False
+
+                def report_cloud_timeout():
+                    nonlocal interrupted
+                    state["cloud_timeout"] = None
+                    if self._live_preview.get(robot_id) is not state:
+                        return
+                    interrupted = True
+                    session = self._lidar_sessions.get(robot_id)
+                    status = "stalled" if last_frame_packets is not None else "no_data"
+                    logger.warning(
+                        "[%s] 主界面点云超时 status=%s lidar_callbacks=%s empty_frames=%s "
+                        "replayed_frames=%s invalid_frames=%s callbacks_since_last_frame=%s",
+                        robot.name, status,
+                        session["lidar_callbacks"] if session else None,
+                        session["empty_frames"] if session else None,
+                        session["replayed_frames"] if session else None,
+                        session["invalid_frames"] if session else None,
+                        (session["lidar_callbacks"] - last_frame_packets
+                         if session and last_frame_packets is not None else None),
+                    )
+                    self.live_preview_status.emit(robot_id, "cloud", status)
+
+                def cloud_callback(points, metadata):
+                    nonlocal last_frame_packets, interrupted
+                    if self._live_preview.get(robot_id) is not state:
+                        return
+                    if last_frame_packets is None or interrupted:
+                        logger.info("[%s] 主界面收到点云 status=%s frame=%s points=%d",
+                                    robot.name, "resumed" if interrupted else "first_frame",
+                                    metadata.frame_id, len(points))
+                    interrupted = False
+                    last_frame_packets = self._lidar_sessions[robot_id]["lidar_callbacks"]
+                    if state["cloud_timeout"] is not None:
+                        state["cloud_timeout"].cancel()
+                    state["cloud_timeout"] = loop.call_later(_LIVE_CLOUD_TIMEOUT, report_cloud_timeout)
                     self.live_preview_cloud.emit(robot_id, points)
 
-            if robot.is_go2:
                 state["cloud_callback"] = cloud_callback
                 await self._attach_lidar_preview(robot_id, cloud_callback)
+                if state["cloud_timeout"] is None:
+                    state["cloud_timeout"] = loop.call_later(_LIVE_CLOUD_TIMEOUT, report_cloud_timeout)
             else:
                 self.live_preview_status.emit(robot_id, "cloud", "no_data")
         except asyncio.CancelledError:
@@ -1627,6 +1666,8 @@ class RobotManager(QObject):
         state = self._live_preview.pop(robot_id, None)
         if not state:
             return
+        if state["cloud_timeout"] is not None:
+            state["cloud_timeout"].cancel()
         video_tasks = set()
         task = state.get("video_task")
         if task:
@@ -1716,6 +1757,10 @@ class RobotManager(QObject):
             "last_preview_emit": 0.0,
             "last_resolution_m": None,
             "capture_started": time.monotonic(),
+            "lidar_callbacks": 0,
+            "empty_frames": 0,
+            "replayed_frames": 0,
+            "invalid_frames": 0,
         }
 
         def on_lidar(message):
@@ -1723,9 +1768,11 @@ class RobotManager(QObject):
                     or self._robots.get(robot_id) is not robot or robot.conn is not conn):
                 return
             now = time.monotonic()
+            session["lidar_callbacks"] += 1
             try:
                 points, parsed = parse_native_lidar_message(message)
                 if points is None or len(points) == 0:
+                    session["empty_frames"] += 1
                     return
                 source_frame_id = parsed.get("frame_id")
                 frame_id = str(source_frame_id or "").strip().lower()
@@ -1734,6 +1781,7 @@ class RobotManager(QObject):
                     stamp=parsed.get("stamp"), pose=parsed.get("pose"),
                     received=now, connection=conn, resolution_m=parsed.get("resolution"))
                 if metadata is None:
+                    session["replayed_frames"] += 1
                     logger.debug("[%s] Dropped replayed LiDAR stamp %r", robot.name, parsed.get("stamp"))
                     return
                 if (session["robot_center"] is None and metadata.pose is not None
@@ -1807,6 +1855,7 @@ class RobotManager(QObject):
                     self.lidar_capture_frame.emit(
                         robot_id, session["map"], len(points), session["map"].point_count)
             except Exception as exc:
+                session["invalid_frames"] += 1
                 logger.debug("[%s] LiDAR 帧解析失败：%s", robot.name, exc)
 
         def on_robot_pose(message):

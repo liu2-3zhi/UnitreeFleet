@@ -8,6 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication
 
 from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotInfo, RobotManager
+from lidar_frames import LidarSourceClock
 from lidar_mapping import PointCloudMap
 
 
@@ -212,6 +213,14 @@ class LidarCaptureTests(unittest.TestCase):
 
         self.assertEqual(point_map.point_count, 3)
         self.assertEqual(point_map.capture_metadata["source_frames"], 3)
+
+    def test_first_epoch_stamp_uses_exact_receive_time(self):
+        received = 3134.218
+        metadata = LidarSourceClock().observe(
+            frame_id="odom", source_frame_id="odom", stamp=1795928000.0,
+            pose=None, received=received, connection=object(),
+        )
+        self.assertEqual(metadata.captured_monotonic, received)
 
     def test_capture_tracks_robot_center_behind_lidar_pose(self):
         from math import pi

@@ -130,10 +130,11 @@ class LidarSourceClock:
             return None
         source_seconds = source_ns / _NANOSECONDS
         offset = received - source_seconds
-        if previous is not None:
-            offset = min(offset, previous[1])
+        captured = received
+        if previous is not None and previous[1] < offset:
+            offset = previous[1]
+            captured = min(received, source_seconds + offset)
         self._latest[domain] = source_ns, offset
-        captured = min(received, source_seconds + offset)
         return LidarFrameMetadata(
             frame_id, deepcopy(stamp), domain, source_ns, received, captured, pose, connection,
             source_frame_id, resolution_m)

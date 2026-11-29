@@ -415,6 +415,8 @@ class LivePreviewPanel(QWidget):
             return
         view = self._camera if channel == "camera" else self._cloud
         if status == "no_data":
-            view.clear(tr("暂未收到数据"))
+            view.clear(tr("暂未收到雷达点云") if channel == "cloud" else tr("暂未收到数据"))
+        elif status == "stalled" and channel == "cloud":
+            view.clear(tr("雷达点云已中断，等待恢复…"))
         elif status == "error":
             view.clear(tr("预览连接失败"))

@@ -93,6 +93,26 @@ def test_live_surfaces_render_and_clear_data_for_the_selected_device(panel):
     assert preview._cloud._points is None
 
 
+def test_main_cloud_preview_recovers_after_timeout_without_resetting_camera(panel):
+    control, manager, _ = panel
+    control.on_selection_changed(["go2"])
+    preview = control._live_preview
+    camera = QImage(8, 6, QImage.Format.Format_RGB888)
+    manager.live_preview_frame.emit("go2", camera)
+
+    manager.live_preview_status.emit("go2", "cloud", "no_data")
+    assert preview._cloud._message == "暂未收到雷达点云"
+    manager.live_preview_cloud.emit("go2", np.array([[0.0, 0.0, 0.7]]))
+    manager.live_preview_status.emit("go2", "cloud", "stalled")
+    assert preview._cloud._points is None
+    assert preview._cloud._message == "雷达点云已中断，等待恢复…"
+
+    latest = np.array([[1.0, 1.0, 0.1]])
+    manager.live_preview_cloud.emit("go2", latest)
+    assert preview._cloud._points is latest
+    assert preview._camera._frame is camera
+
+
 def test_point_cloud_origin_projects_to_canvas_center_and_marker_is_drawn_last():
     app = QApplication.instance() or QApplication([])
     surface = _PreviewSurface("点云")

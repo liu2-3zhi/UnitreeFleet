@@ -125,6 +125,8 @@ _EN: dict[str, str] = {
     "等待点云…": "Waiting for point cloud…",
     "该设备暂不支持点云预览": "Point cloud preview is unavailable on this device",
     "暂未收到数据": "No data received",
+    "暂未收到雷达点云": "No LiDAR point cloud received",
+    "雷达点云已中断，等待恢复…": "LiDAR stream interrupted. Waiting for new frames…",
     "预览连接失败": "Could not start the preview",
     "手动采集 LiDAR 点云并打开离线三维视图": "Capture LiDAR points manually and open the offline 3D view",
     "采集设备": "Capture device",

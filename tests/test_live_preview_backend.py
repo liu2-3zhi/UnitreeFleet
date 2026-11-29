@@ -163,6 +163,41 @@ class LivePreviewTests(unittest.TestCase):
         self.emit_points(callback)
         self.assertEqual(len(self.preview_clouds), 1)
 
+    def test_live_cloud_reports_first_frame_timeout_and_recovers_without_reselecting(self):
+        statuses = []
+        no_data = threading.Event()
+
+        def receive_status(_robot_id, channel, status):
+            if channel == "cloud":
+                statuses.append(status)
+                if status == "no_data":
+                    no_data.set()
+
+        self.manager.live_preview_status.connect(receive_status, Qt.ConnectionType.DirectConnection)
+        with patch("backend._LIVE_CLOUD_TIMEOUT", 0.08, create=True):
+            self.manager.set_live_preview(self.robot.id).result(timeout=2)
+            self.assertTrue(no_data.wait(timeout=0.5))
+            self.assertTrue(self.frame_received.is_set())
+            callback = self.robot.conn.subscriptions[self.lidar_topic]
+            self.emit_points(callback)
+            self.assertEqual(len(self.preview_clouds), 1)
+            self.manager.set_live_preview(None).result(timeout=2)
+        self.assertEqual(statuses, ["no_data"])
+
+    def test_live_cloud_reports_interruption_after_first_frame(self):
+        interrupted = threading.Event()
+
+        def receive_status(_robot_id, channel, status):
+            if channel == "cloud" and status == "stalled":
+                interrupted.set()
+
+        self.manager.live_preview_status.connect(receive_status, Qt.ConnectionType.DirectConnection)
+        with patch("backend._LIVE_CLOUD_TIMEOUT", 0.12, create=True):
+            self.manager.set_live_preview(self.robot.id).result(timeout=2)
+            self.emit_points(self.robot.conn.subscriptions[self.lidar_topic])
+            self.assertTrue(interrupted.wait(timeout=0.5))
+            self.assertEqual(len(self.preview_clouds), 1)
+
     def test_live_preview_keeps_full_sdk_frame(self):
         self.manager.set_live_preview(self.robot.id).result(timeout=2)
         callback = self.robot.conn.subscriptions[self.lidar_topic]
