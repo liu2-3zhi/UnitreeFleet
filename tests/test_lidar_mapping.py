@@ -315,6 +315,49 @@ class LidarMappingTests(unittest.TestCase):
         self.assertTrue(candidates)
         np.testing.assert_allclose(candidates[0], pose, atol=0.06)
 
+    def test_estimate_prefers_elevated_structure_over_a_floor_dominated_refinement(self):
+        rng = np.random.default_rng(834)
+        floor = rng.uniform((-2, -2, 0), (2, 2, 0), (2800, 3))
+        obstacles = np.concatenate((
+            rng.uniform((1.1, 0.8, 0.45), (1.8, 1.5, 0.95), (430, 3)),
+            rng.uniform((-1.4, 1.3, 0.40), (-0.7, 1.9, 1.1), (390, 3)),
+        ))
+        source = np.concatenate((floor, obstacles))
+        alongside = (0.06, 0.65, 0.0, 0.0)
+        quarter_turn = (0.75, 0.0, 0.0, math.pi / 2)
+        target = transform_points(source, alongside)
+        seeds = ([(pose[0], pose[1], pose[3]) for pose in (quarter_turn, alongside)], 0.6)
+        center = (-0.29, 0.0, 0.32)
+
+        def refine(_source, _target, pose):
+            return quarter_turn if pose[3] else None
+
+        with (patch("lidar_mapping._registration_seeds", return_value=seeds),
+              patch("lidar_mapping.register_planar_frame", side_effect=lambda _s, _t, pose, **kw: pose),
+              patch("lidar_mapping.refine_planar_alignment", side_effect=refine)):
+            candidates = estimate_planar_candidates(source, target, robot_centers=(center, center))
+
+        self.assertEqual(candidates, (alongside,))
+
+    def test_live_side_by_side_capture_prefers_the_observed_lateral_position(self):
+        root = Path(__file__).parent / "testdata" / "pointcloud" / "live-20261129-181108-side-by-side"
+        capture = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
+        metadata = capture["metadata"]
+        placement = metadata["observed_placement"]
+        left, right = placement["left_robot"], placement["right_robot"]
+        source, target = (PointCloudMap.from_pcd(root / capture["clouds"][name]["file"]).snapshot()
+                          for name in (left, right))
+        source_center, target_center = (np.array(metadata["devices"][name]["center"])
+                                        for name in (left, right))
+
+        candidates = estimate_planar_candidates(
+            source, target, robot_centers=(source_center, target_center))
+
+        self.assertTrue(candidates)
+        dx, dy, _ = transform_points([source_center], candidates[0])[0] - target_center
+        self.assertGreater(dy, abs(dx))
+        self.assertLess(abs(math.degrees(candidates[0][3])), 15)
+
     def test_distinct_robots_can_be_located_from_shared_surfaces(self):
         rng = np.random.default_rng(30)
         floor = rng.uniform((-2, -2, -0.005), (3, 2, 0.005), (1500, 3))

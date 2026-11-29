@@ -1126,6 +1126,27 @@ def estimate_planar_candidates(
     ranked = [(overlap_weight * overlap + feature_weight * features, pose, overlap, features, likelihood)
               for overlap, features, pose, likelihood in refined]
     best_score = max(item[0] for item in ranked)
+    min_elevated_overlap = 0.0
+    elevated_scores = {}
+    if robot_centers is not None:
+        elevated_source = _registration_sample(source_bands[source_heights >= 0.40], 2400)
+        elevated_target = _registration_sample(target_bands[target_heights >= 0.40], 3500)
+        elevated_count = min(len(elevated_source), len(elevated_target))
+        if elevated_count >= 300:
+            def elevated_overlap(pose):
+                return _registration_overlap(
+                    _transform_points(elevated_source, pose), elevated_target, distance_limit=0.20)
+
+            elevated_scores = {item[1]: elevated_overlap(item[1]) for item in ranked}
+            peak = max(elevated_scores.values())
+            # Use raised surfaces to disambiguate floor aliases only when the
+            # two scans share enough elevated structure at some plausible pose.
+            if peak >= 0.25 and peak * elevated_count >= 80:
+                min_elevated_overlap = max(0.15, peak * 0.50)
+                ranked = [item for item in ranked if elevated_scores[item[1]] >= min_elevated_overlap]
+                logger.info("点云离地特征 attempt=%s points=%d peak=%.3f minimum=%.3f kept=%d total=%d",
+                            attempt, elevated_count, peak, min_elevated_overlap,
+                            len(ranked), len(elevated_scores))
     if robot_centers is None:
         ranked = [item for item in ranked if item[0] >= best_score * 0.92]
     # Supplement the ordering only when the same likelihood evidence is available
@@ -1142,6 +1163,7 @@ def estimate_planar_candidates(
     for score, pose, overlap, features, likelihood in ranked:
         center = _transform_points(source_anchor, pose)[0, :2]
         yaw = math.remainder(pose[3], math.tau)
+        elevated_score = elevated_scores.get(pose, 0.0)
         pose = (*pose[:3], yaw)
         if robot_centers is not None and overlap >= 0.35 and features >= 0.39:
             # Floor coverage varies with the visible crop. Rank coarse choices
@@ -1149,7 +1171,7 @@ def estimate_planar_candidates(
             structural_coarse.append((overlap + 4.0 * features, center, pose))
         if any(np.linalg.norm(center - other_center) <= 0.40
                and abs(math.remainder(yaw - other_pose[3], math.tau)) <= math.radians(12)
-               for other_center, other_pose, _ in distinct):
+               for other_center, other_pose, _, _ in distinct):
             continue
         # Keep the nearly aligned odometry hypothesis available for preview
         # when a broad, low-feature scan produces several floor matches.
@@ -1157,8 +1179,9 @@ def estimate_planar_candidates(
                        and math.hypot(*pose[:2]) <= 0.25 and abs(yaw) <= math.radians(12))
         if len(distinct) >= 4 and not near_origin:
             continue
-        keep_coarse = near_origin or (robot_centers is None and features >= 0.38)
-        distinct.append((center, pose, keep_coarse))
+        keep_coarse = (near_origin or (robot_centers is None and features >= 0.38)
+                       or (min_elevated_overlap > 0 and overlap >= 0.35 and features >= 0.39))
+        distinct.append((center, pose, keep_coarse, elevated_score))
         logger.debug(
             "点云配准候选 attempt=%s candidate=%d score=%.3f overlap=%.3f "
             "feature_overlap=%.3f feature_source=%s distance_likelihood=%s "
@@ -1169,12 +1192,24 @@ def estimate_planar_candidates(
         )
     precise_distinct = []
     coarse_distinct = []
-    for _, pose, keep_coarse in distinct:
+    elevated_candidates = []
+    for _, pose, keep_coarse, elevated_score in distinct:
         precise_pose = refine_planar_alignment(full_source, full_target, pose)
         if precise_pose is not None and not overlaps_bodies(precise_pose):
-            precise_distinct.append(precise_pose)
-        elif keep_coarse:
+            if min_elevated_overlap:
+                score = elevated_overlap(precise_pose)
+                if score >= max(min_elevated_overlap, elevated_score * 0.75):
+                    elevated_candidates.append(precise_pose)
+                    continue
+                logger.info("点云位置估算 attempt=%s refined_lost_elevated_support score=%.3f seed=%.3f",
+                            attempt, score, elevated_score)
+            else:
+                precise_distinct.append(precise_pose)
+                continue
+        if keep_coarse:
             coarse_distinct.append(pose)
+            if min_elevated_overlap:
+                elevated_candidates.append(pose)
             logger.info("点云位置估算 attempt=%s coarse_fallback pose=%s", attempt, pose)
     if robot_centers is not None and not (precise_distinct or coarse_distinct):
         structure_matches = []
@@ -1190,7 +1225,9 @@ def estimate_planar_candidates(
         if structure_matches:
             coarse_distinct = [pose for _, pose in structure_matches]
     candidates = precise_distinct + coarse_distinct
-    if robot_centers is not None and precise_distinct:
+    if elevated_candidates:
+        candidates = elevated_candidates
+    elif robot_centers is not None and precise_distinct:
         candidates = precise_distinct
     candidates = candidates[:4]
     logger.info(
