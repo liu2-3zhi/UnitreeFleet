@@ -1892,6 +1892,8 @@ class ControlPanel(QWidget):
         logger.info("[三维建图] 已确认点云配准，参考设备=%s，设备数=%d",
                     name, len(transforms))
         self._log.append(tr("已确认点云校准，可用于主界面多机控制和编排。"))
+        if self._mgr.can_hold_manual_relative_position(self._robot_ids):
+            self._manual_hold_check.setChecked(True)
 
     def _make_movement_panel(self, tag: str) -> MovementButtonPanel:
         panel = MovementButtonPanel()
@@ -2077,7 +2079,7 @@ class ControlPanel(QWidget):
                 "相对位置保持需要所有设备已连接"))
 
     def _toggle_manual_hold(self, enabled):
-        self._stop_manual_hold_movement()
+        self._stop_manual_hold_movement(stop_joystick=enabled)
         if enabled:
             self._manual_hold_future = self._mgr.start_manual_relative_position_hold(self._robot_ids)
             self._manual_hold_status.setText(tr("正在等待所有 Go2 的有效位姿反馈…"))
@@ -2086,12 +2088,16 @@ class ControlPanel(QWidget):
             self._manual_hold_future = None
         self._update_manual_hold_controls()
 
-    def _stop_manual_hold_movement(self):
+    def _stop_manual_hold_movement(self, *, stop_joystick=False):
+        pending_joystick_stop = (any((self._lx, self._ly, self._rx, self._ry))
+                                 or getattr(self, "_zero_send_count", None) == 0)
         panel = self.get_active_panel()
         if panel:
             panel.release_all()
         if any((self._lx, self._ly, self._rx, self._ry)):
             self._on_joystick_changed(0.0, 0.0, 0.0, 0.0)
+        if stop_joystick and pending_joystick_stop and self._robot_ids:
+            self._mgr.send_joystick(self._robot_ids, 0.0, 0.0, 0.0, 0.0)
 
     def _on_manual_calibration_changed(self):
         self._manual_hold_check.setChecked(False)
@@ -2109,12 +2115,8 @@ class ControlPanel(QWidget):
     # ── 公开 API ──
 
     def on_selection_changed(self, robot_ids: List[str]):
-        # 切换前释放旧面板的按键，防止残留命令发给新机器人
-        old_panel = self.get_active_panel()
-        if old_panel:
-            old_panel.release_all()
-
         selection_changed = self._robot_ids != robot_ids
+        self._stop_manual_hold_movement(stop_joystick=selection_changed)
         if selection_changed:
             self._manual_hold_check.setChecked(False)
         self._robot_ids = robot_ids

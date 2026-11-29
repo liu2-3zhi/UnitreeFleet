@@ -105,6 +105,42 @@ class MainRelativeHoldTests(unittest.TestCase):
             self.manager.start_manual_relative_position_hold(
                 ["reference", "follower"], "reference").result(timeout=1)
 
+    def test_reference_slows_for_a_lagging_follower_and_resumes_when_it_catches_up(self):
+        ids = ["reference", "follower"]
+        self.manager.set_ground_alignment(
+            "reference", {"reference": (0, 0, 0, 0), "follower": (0, 0.5, 0, 0)},
+            dict.fromkeys(ids, "odom"))
+        startup = self.manager.start_manual_relative_position_hold(ids)
+        self._wait_for_subscriptions()
+        for rid in ids:
+            self._publish_pose(rid)
+        startup.result(timeout=2)
+
+        def drive_at_positions(leader_x, follower_x):
+            previous_count = len(self._sport_payloads("follower", SPORT_CMD["Move"]))
+            deadline = time.monotonic() + 0.4
+            while time.monotonic() < deadline:
+                self._publish_pose("reference", x=leader_x)
+                self._publish_pose("follower", x=follower_x)
+                self.manager.update_manual_relative_position_input(ids, 0, 0.8, 0).result(timeout=1)
+                follower_commands = self._sport_payloads("follower", SPORT_CMD["Move"])
+                if len(follower_commands) > previous_count:
+                    return (self._sport_payloads("reference", SPORT_CMD["Move"])[-1]["x"],
+                            follower_commands[-1]["x"])
+                time.sleep(0.01)
+            self.fail("manual hold did not publish motion commands")
+
+        normal, _ = drive_at_positions(0, 0)
+        slower, correction = drive_at_positions(0.21, 0)
+        paused, catch_up = drive_at_positions(0.35, 0)
+        resumed, _ = drive_at_positions(0.35, 0.35)
+        self.assertGreater(normal, slower)
+        self.assertGreater(slower, paused)
+        self.assertEqual(paused, 0)
+        self.assertGreater(correction, slower)
+        self.assertGreater(catch_up, 0)
+        self.assertAlmostEqual(resumed, normal)
+
     def test_control_panel_enables_hold_only_for_current_calibrated_multi_selection(self):
         panel = ControlPanel(self.manager, LogPanel())
         self.addCleanup(panel.close)

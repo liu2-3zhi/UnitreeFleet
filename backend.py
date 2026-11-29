@@ -54,6 +54,8 @@ _PRECISION_TELEMETRY_TIMEOUT = 0.75
 _LIVE_CLOUD_TIMEOUT = 3.0
 _LIDAR_POSE_MAX_AGE_S = 0.5
 _GO2_LIDAR_FORWARD_OFFSET_M = 0.28945
+_FORMATION_SLOWDOWN_ERROR_M = 0.10
+_FORMATION_PAUSE_ERROR_M = 0.30
 _precision_request_ids = count(1)
 
 # 新版库的结构化异常（旧版没有，导入失败说明库还是旧的）
@@ -1380,7 +1382,10 @@ class RobotManager(QObject):
                    for rid, pose in map_poses(state["initial_poses"]).items()}
         radius = max(math.hypot(offsets[rid][0] - offsets[leader][0],
                                 offsets[rid][1] - offsets[leader][1]) for rid in ids)
+        logger.info("主界面保持相对位置已启动 reference=%s pose_topics=%s initial_poses=%s",
+                    leader, state["selected_topics"], offsets)
         recover_until = 0.0
+        slowing = False
         loop = asyncio.get_running_loop()
 
         while True:
@@ -1414,13 +1419,23 @@ class RobotManager(QObject):
             # outermost robot while turning.
             speed_bound = math.hypot(*drive[:2]) + abs(drive[2]) * radius
             scale = max(1.0, speed_bound / (max_speed * 0.8))
-            drive = tuple(component / scale for component in drive)
+            targets = {rid: formation_target_pose(poses[leader], offsets[leader], offsets[rid])
+                       for rid in ids if rid != leader}
+            position_error = max(math.dist(poses[rid][:2], target[:2])
+                                 for rid, target in targets.items())
+            pace = min(1.0, max(0.0, (_FORMATION_PAUSE_ERROR_M - position_error)
+                               / (_FORMATION_PAUSE_ERROR_M - _FORMATION_SLOWDOWN_ERROR_M)))
+            if (pace < 1.0) != slowing:
+                slowing = pace < 1.0
+                logger.info("主界面保持相对位置调整速度 reference=%s position_error_m=%.3f pace=%.2f",
+                            leader, position_error, pace)
+            drive = tuple(component * pace / scale for component in drive)
             state["moving"] = True
             for rid in ids:
                 command = drive
                 if rid != leader:
-                    target = formation_target_pose(poses[leader], offsets[leader], offsets[rid])
-                    command = formation_drive_velocity(poses[rid], target, poses[leader], drive, max_speed)
+                    command = formation_drive_velocity(
+                        poses[rid], targets[rid], poses[leader], drive, max_speed)
                 self._send_precision_command(pubs[rid], SPORT_CMD["Move"],
                                              dict(zip(("x", "y", "z"), command)))
 
