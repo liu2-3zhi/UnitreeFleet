@@ -163,6 +163,16 @@ class LivePreviewTests(unittest.TestCase):
         self.emit_points(callback)
         self.assertEqual(len(self.preview_clouds), 1)
 
+    def test_live_preview_keeps_full_sdk_frame(self):
+        self.manager.set_live_preview(self.robot.id).result(timeout=2)
+        callback = self.robot.conn.subscriptions[self.lidar_topic]
+        points = np.arange(60_003, dtype=np.float64).reshape(-1, 3) / 100
+
+        callback({"data": {"frame_id": "odom", "data": {"points": points}}})
+
+        np.testing.assert_array_equal(self.preview_clouds[-1][1], points)
+        self.manager.set_live_preview(None).result(timeout=2)
+
     def test_mapping_preview_keeps_full_frame_for_calibration(self):
         received = []
         self.manager.mapping_preview_cloud.connect(

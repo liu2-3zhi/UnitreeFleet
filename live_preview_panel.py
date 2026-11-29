@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
-from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPen
+from PyQt6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPen
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from i18n import tr
@@ -24,6 +24,7 @@ def _height_palette():
 
 
 _HEIGHT_PALETTE = _height_palette()
+_HEIGHT_ARGB = np.asarray([color.rgba() for color in _HEIGHT_PALETTE], dtype=np.uint32)
 
 
 class _PreviewSurface(QWidget):
@@ -153,26 +154,38 @@ class _PreviewSurface(QWidget):
         lows, highs = zip(*bounds)
         return min(lows), max(highs)
 
-    @staticmethod
-    def _draw_height_points(painter, pixels, depths, heights, height_range, *,
-                            point_size=2, opacity=1.0):
+    def _draw_height_points(self, painter, pixels, depths, heights, height_range, *, opacity=1.0):
         low, high = height_range
         if high > low:
             levels = np.clip((heights - low) / (high - low), 0.0, 1.0)
             bins = np.rint(levels * (_HEIGHT_STEPS - 1)).astype(int)
         else:
             bins = np.full(len(heights), _HEIGHT_STEPS // 2, dtype=int)
-        order = np.argsort(depths)[::-1]
-        coordinates = np.rint(pixels[order]).astype(int).tolist()
-        pens = [QPen(color, point_size) for color in _HEIGHT_PALETTE]
+        pixel_ratio = self.devicePixelRatioF()
+        width = round(self.width() * pixel_ratio)
+        height = round(self.height() * pixel_ratio)
+        coordinates = np.rint(pixels * pixel_ratio).astype(np.int32)
+        inside = ((coordinates[:, 0] >= 0) & (coordinates[:, 0] < width)
+                  & (coordinates[:, 1] >= 0) & (coordinates[:, 1] < height))
+        if not np.any(inside):
+            return
+        indices = np.flatnonzero(inside)
+        pixel_ids = coordinates[indices, 1] * width + coordinates[indices, 0]
+        visible_depths = depths[indices]
+        nearest = np.full(width * height, np.inf, dtype=np.float64)
+        np.minimum.at(nearest, pixel_ids, visible_depths)
+        visible = visible_depths == nearest[pixel_ids]
+        winners = np.full(width * height, -1, dtype=np.intp)
+        np.maximum.at(winners, pixel_ids[visible], indices[visible])
+        occupied = winners >= 0
+        raster = np.zeros(width * height, dtype=np.uint32)
+        raster[occupied] = _HEIGHT_ARGB[bins[winners[occupied]]]
+        image = QImage(raster.data, width, height, width * raster.itemsize,
+                       QImage.Format.Format_ARGB32)
+        image.setDevicePixelRatio(pixel_ratio)
         painter.save()
         painter.setOpacity(opacity)
-        previous = -1
-        for (x, y), color_index in zip(coordinates, bins[order].tolist()):
-            if color_index != previous:
-                painter.setPen(pens[color_index])
-                previous = color_index
-            painter.drawPoint(QPoint(x, y))
+        painter.drawImage(0, 0, image)
         painter.restore()
 
     def _draw_height_scale(self, painter, height_range):

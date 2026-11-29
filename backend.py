@@ -1557,6 +1557,7 @@ class RobotManager(QObject):
         conn = robot.conn
         state = {"robot": robot, "conn": conn, "video_task": None,
                  "video_callback": None, "cloud_callback": None}
+        state["video_size"] = None
         self._live_preview[robot_id] = state
         try:
             video = getattr(conn, "video", None)
@@ -1572,6 +1573,9 @@ class RobotManager(QObject):
                         frame = await track.recv()
                         array = frame.to_ndarray(format="rgb24")
                         height, width = array.shape[:2]
+                        if state["video_size"] != (width, height):
+                            state["video_size"] = (width, height)
+                            logger.info("[%s] 摄像头源分辨率=%dx%d", robot.name, width, height)
                         image = QImage(array.data, width, height,
                                         int(array.strides[0]),
                                         QImage.Format.Format_RGB888).copy()
@@ -1598,7 +1602,7 @@ class RobotManager(QObject):
 
             def cloud_callback(points, _metadata):
                 if self._live_preview.get(robot_id) is state:
-                    self.live_preview_cloud.emit(robot_id, points[::max(1, (len(points) + 19999) // 20000)])
+                    self.live_preview_cloud.emit(robot_id, points)
 
             if robot.is_go2:
                 state["cloud_callback"] = cloud_callback
@@ -1800,8 +1804,10 @@ class RobotManager(QObject):
             datachannel.set_decoder(decoder_type="native")
             try:
                 session["traffic_saving_disabled"] = True
-                await asyncio.wait_for(
+                applied = await asyncio.wait_for(
                     datachannel.disableTrafficSaving(True), timeout=3.0)
+                if applied is False:
+                    logger.info("[%s] 设备拒绝关闭雷达流量节省模式，使用当前点云流", robot.name)
             except Exception as exc:
                 logger.info("[%s] 关闭雷达流量节省模式失败，继续采集：%s", robot.name, exc)
             if (self._robots.get(robot_id) is not robot or robot.conn is not conn

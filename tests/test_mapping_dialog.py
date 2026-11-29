@@ -205,6 +205,29 @@ class MappingDialogTests(unittest.TestCase):
 
         self.assertEqual(selected, [(1.0, 0.0, 1.4)])
 
+    def test_ground_cloud_canvas_keeps_full_points_for_display_and_marking(self):
+        canvas = GroundCloudCanvas()
+        points = np.column_stack((np.arange(25_001), np.zeros(25_001), np.zeros(25_001)))
+
+        canvas.set_cloud(points, overlay=points)
+
+        self.assertIs(canvas._points, points)
+        self.assertIs(canvas._overlay, points)
+
+    def test_initial_pair_estimation_receives_full_captured_clouds(self):
+        count = 30_001
+        points = np.column_stack((np.arange(count), np.zeros(count), np.zeros(count)))
+        self.dialog._capture_maps = {
+            "a": PointCloudMap(voxel_size=None, points=points, max_points=None),
+            "b": PointCloudMap(voxel_size=None, points=points + [0, 1, 0], max_points=None),
+        }
+        with patch.object(self.dialog, "_calibration_connection_changed", return_value=False), \
+                patch.object(self.dialog, "_submit_alignment") as submit:
+            self.dialog._start_pair_alignment(("a", "b"))
+
+        np.testing.assert_array_equal(submit.call_args.args[4], points + [0, 1, 0])
+        np.testing.assert_array_equal(submit.call_args.args[5], points)
+
     def test_live_point_cloud_button_previews_without_capture_and_freezes_scan(self):
         self._add_mock_robot()
         points = np.array([[0.0, 0.0, 0.2], [1.0, 1.0, 0.4]])

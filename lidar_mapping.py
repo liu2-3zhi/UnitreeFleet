@@ -88,9 +88,9 @@ class PointCloudMap:
 
     def __init__(
         self,
-        voxel_size: float | None = 0.05,
+        voxel_size: float | None = None,
         points: Any = None,
-        max_points: int | None = 300_000,
+        max_points: int | None = None,
     ):
         if voxel_size is not None:
             voxel_size = _validate_voxel_size(voxel_size)
@@ -301,7 +301,7 @@ class PointCloudMap:
             "# .PCD v0.7 - Point Cloud Data file format",
             "VERSION 0.7",
             "FIELDS x y z",
-            "SIZE 4 4 4",
+            "SIZE 8 8 8",
             "TYPE F F F",
             "COUNT 1 1 1",
             f"WIDTH {len(points)}",
@@ -312,7 +312,7 @@ class PointCloudMap:
         ]
         yield "\n".join(lines) + "\n"
         for point in points:
-            yield "%.9g %.9g %.9g\n" % tuple(point)
+            yield "%.17g %.17g %.17g\n" % tuple(point)
 
     def to_pcd(self, max_points: int | None = None) -> str:
         # PCD is the archival path and always includes the complete retained map.
@@ -550,17 +550,20 @@ def register_planar_frame(
 
 
 def _registration_normals(points: np.ndarray, index) -> np.ndarray:
-    neighbors, _ = index.knnSearch(
-        np.ascontiguousarray(points, dtype=np.float32), 16, params=dict(checks=64))
-    samples = points[neighbors]
-    centered = samples - samples.mean(axis=1, keepdims=True)
-    eigenvalues, axes = np.linalg.eigh(centered.transpose(0, 2, 1) @ centered / 16)
-    planar = ((eigenvalues[:, 0] <= 0.12 * eigenvalues[:, 1])
-              & (eigenvalues[:, 1] >= 0.10 * eigenvalues[:, 2])
-              & (eigenvalues[:, 1] >= 1e-5)
-              & (eigenvalues[:, 2] <= 0.20 ** 2))
-    normals = axes[:, :, 0]
-    normals[~planar] = 0.0
+    normals = np.empty_like(points)
+    batch_size = 32_768
+    for start in range(0, len(points), batch_size):
+        batch = slice(start, start + batch_size)
+        neighbors, _ = index.knnSearch(
+            np.ascontiguousarray(points[batch], dtype=np.float32), 16, params=dict(checks=64))
+        centered = points[neighbors]
+        centered -= centered.mean(axis=1, keepdims=True)
+        eigenvalues, axes = np.linalg.eigh(centered.transpose(0, 2, 1) @ centered / 16)
+        planar = ((eigenvalues[:, 0] <= 0.12 * eigenvalues[:, 1])
+                  & (eigenvalues[:, 1] >= 0.10 * eigenvalues[:, 2])
+                  & (eigenvalues[:, 1] > 1e-10)
+                  & (eigenvalues[:, 2] <= 0.20 ** 2))
+        normals[batch] = np.where(planar[:, None], axes[:, :, 0], 0.0)
     return normals
 
 
@@ -619,8 +622,8 @@ def refine_planar_alignment(
     seed = np.asarray(initial_pose, dtype=np.float64).reshape(-1)
     if seed.size != 4 or not np.isfinite(seed).all():
         raise ValueError("initial_pose must be (x, y, z, yaw) with finite values")
-    source = _registration_sample(voxel_downsample(source_points, 0.04), 12000)
-    target = _registration_sample(voxel_downsample(target_points, 0.04), 12000)
+    source = _as_points(source_points)
+    target = _as_points(target_points)
 
     def reject(reason, **details):
         logger.info("点云结构精配准 attempt=%s outcome=rejected reason=%s source_points=%d "
@@ -629,7 +632,7 @@ def refine_planar_alignment(
                     (time.perf_counter() - started) * 1000, details)
 
     if min(len(source), len(target)) < 30:
-        reject("insufficient_downsampled_points")
+        reject("insufficient_input_points")
         return None
     models = []
     for points in (source, target):
@@ -681,9 +684,10 @@ def refine_planar_alignment(
         reject("correction_limit")
         return None
     pose[3] = math.remainder(pose[3], math.tau)
-    logger.info("点云结构精配准 attempt=%s outcome=accepted forward=%d reverse=%d "
+    logger.info("点云结构精配准 attempt=%s outcome=accepted source_points=%d target_points=%d "
+                "forward=%d reverse=%d "
                 "median_error_m=%.4f p90_error_m=%.4f worst_surface_error_m=%.4f elapsed_ms=%.1f",
-                attempt, forward, reverse, median_error, p90_error, worst_surface_error,
+                attempt, len(source), len(target), forward, reverse, median_error, p90_error, worst_surface_error,
                 (time.perf_counter() - started) * 1000)
     return tuple(float(value) for value in pose)
 
@@ -888,8 +892,15 @@ def localize_planar_candidates(
         return finish("ambiguous_new_structure", score=round(score, 3), runner_up=round(runner_up, 3))
     if pose is None:
         return finish("refinement_failed", score=round(score, 3))
-    return finish("new_structure", pose, score=round(score, 3), runner_up=round(runner_up, 3),
-                  supported_cells=cells, pose=pose)
+    pose = refine_planar_alignment(source_after, target_after, pose)
+    if pose is None:
+        return finish("full_resolution_refinement_failed", score=round(score, 3))
+    full_score, full_cells = support(pose)
+    if full_score < 0.35 or full_cells < 4 or full_score - runner_up < max(0.12, full_score * 0.15):
+        return finish("refinement_lost_motion_support", score=round(full_score, 3),
+                      runner_up=round(runner_up, 3), supported_cells=full_cells)
+    return finish("new_structure", pose, score=round(full_score, 3), runner_up=round(runner_up, 3),
+                  supported_cells=full_cells, pose=pose)
 
 
 def estimate_planar_frame(
@@ -917,8 +928,11 @@ def estimate_planar_candidates(
     except ImportError as exc:
         raise RuntimeError("OpenCV is required for point-cloud registration") from exc
 
-    source = voxel_downsample(source_points, 0.10)
-    target = voxel_downsample(target_points, 0.10)
+    full_source = _as_points(source_points)
+    full_target = _as_points(target_points)
+
+    source = voxel_downsample(full_source, 0.10)
+    target = voxel_downsample(full_target, 0.10)
     if min(len(source), len(target)) < 30:
         logger.info(
             "点云位置估算 attempt=%s outcome=rejected reason=insufficient_downsampled_points "
@@ -942,8 +956,8 @@ def estimate_planar_candidates(
     source = _registration_sample(source, 4500)
     target = _registration_sample(target, 6500)
     # Sample each band independently to retain sparse edges and obstacles.
-    source_bands = voxel_downsample(source_points, 0.08)
-    target_bands = voxel_downsample(target_points, 0.08)
+    source_bands = voxel_downsample(full_source, 0.08)
+    target_bands = voxel_downsample(full_target, 0.08)
     source_heights = source_bands[:, 2] - source_ground
     target_heights = target_bands[:, 2] - target_ground
     bands = []
@@ -1078,6 +1092,16 @@ def estimate_planar_candidates(
         )
         if len(distinct) == 4:
             break
+    precise_distinct = []
+    for center, pose in distinct:
+        precise_pose = refine_planar_alignment(full_source, full_target, pose)
+        if precise_pose is None:
+            logger.info("点云位置估算 attempt=%s candidate refinement rejected, retaining coarse pose", attempt)
+            precise_distinct.append((center, pose))
+            continue
+        precise_center = _transform_points(source_anchor, precise_pose)[0, :2]
+        precise_distinct.append((precise_center, precise_pose))
+    distinct = precise_distinct
     logger.info(
         "点云位置估算 attempt=%s outcome=%s candidates=%d source_points=%d target_points=%d "
         "seeds=%d refined=%d overlap_passed=%d best_score=%.3f elapsed_ms=%.1f",

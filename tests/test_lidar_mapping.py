@@ -1,5 +1,6 @@
 import math
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -17,6 +18,16 @@ from lidar_mapping import (
 
 
 class LidarMappingTests(unittest.TestCase):
+    def test_default_map_preserves_subvoxel_points_and_has_no_point_cap(self):
+        point_map = PointCloudMap()
+        points = np.array([[0.0, 0, 0], [0.01, 0, 0], [0.02, 0, 0]])
+
+        point_map.add_frame(points)
+
+        np.testing.assert_array_equal(point_map.snapshot(), points)
+        self.assertIsNone(point_map.voxel_size)
+        self.assertIsNone(point_map.max_points)
+
     def test_full_resolution_only_deduplicates_identical_coordinates(self):
         point_map = PointCloudMap.full_resolution()
 
@@ -107,6 +118,24 @@ class LidarMappingTests(unittest.TestCase):
         target = rng.uniform((-2, -2, -0.008), (4, 4, 0.008), (900, 3))
 
         self.assertIsNone(refine_planar_alignment(source, target, (0, 0, 0, 0)))
+
+    def test_fine_registration_uses_all_centimeter_spaced_points(self):
+        from lidar_mapping import _registration_normals, refine_planar_alignment
+
+        u, v = np.indices((72, 72)).reshape(2, -1) * 0.01
+        zero = np.zeros_like(u)
+        source = np.concatenate((np.column_stack((u, v, zero)),
+                                 np.column_stack((u, zero, v)),
+                                 np.column_stack((zero, u, v))))
+        pose = (0.023, -0.035, 0.018, math.radians(2))
+        target = transform_points(source, pose)
+
+        with patch("lidar_mapping._registration_normals", wraps=_registration_normals) as normals:
+            estimate = refine_planar_alignment(source, target, (0, 0, 0, 0))
+
+        self.assertEqual([len(call.args[0]) for call in normals.call_args_list],
+                         [len(source), len(target)])
+        np.testing.assert_allclose(estimate, pose, atol=0.001)
 
     @staticmethod
     def _localization_fixture():
@@ -321,6 +350,16 @@ class LidarMappingTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "DATA ascii"):
             PointCloudMap.from_pcd(pcd.replace("DATA ascii", "DATA binary"))
+
+    def test_pcd_ascii_round_trip_preserves_float64_precision(self):
+        point = np.array([[0.12345678912345678, -0.9876543219876543, 1.000000000000001]])
+        point_map = PointCloudMap(voxel_size=None, points=point, max_points=None)
+
+        pcd = point_map.to_pcd()
+        restored = PointCloudMap.from_pcd(pcd)
+
+        self.assertIn("SIZE 8 8 8\n", pcd)
+        np.testing.assert_array_equal(restored.snapshot(), point)
 
     def test_snapshot_limit_and_point_count_are_safe_copies(self):
         point_map = PointCloudMap(voxel_size=None)

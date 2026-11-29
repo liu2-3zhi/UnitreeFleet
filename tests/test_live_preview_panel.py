@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import QApplication
 
 with patch.object(logging.handlers, "RotatingFileHandler", return_value=logging.NullHandler()):
     from backend import STATUS_CONNECTED, STATUS_DISCONNECTED, RobotInfo, RobotManager
-    from live_preview_panel import _PreviewSurface
+    from live_preview_panel import _HEIGHT_PALETTE, _PreviewSurface
     from main_window import ControlPanel, LogPanel
 
 
@@ -140,6 +140,11 @@ def test_default_top_view_sees_higher_points_in_front():
     assert pixels[2, 0] == pytest.approx(160) and pixels[2, 1] < 90
     assert pixels[3, 0] > 160 and pixels[3, 1] == pytest.approx(90)
     assert pixels[4, 0] < 160 and pixels[4, 1] == pytest.approx(90)
+    surface.set_points(points)
+    app.processEvents()
+    image = surface.grab().toImage()
+    x, y = np.rint(pixels[1] * image.devicePixelRatio()).astype(int)
+    assert image.pixelColor(int(x), int(y)) == _HEIGHT_PALETTE[-1]
     surface.close()
 
 

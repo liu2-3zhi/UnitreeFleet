@@ -194,7 +194,8 @@ const webgl = canvas.getContext("webgl2", {{antialias: true, preserveDrawingBuff
   || canvas.getContext("webgl", {{antialias: true, preserveDrawingBuffer: false}});
 if (!webgl) throw new Error("WebGL is unavailable");
 const renderer = new THREE.WebGLRenderer({{canvas, context: webgl, antialias: true, preserveDrawingBuffer: false}});
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+const [maxViewportWidth, maxViewportHeight] = webgl.getParameter(webgl.MAX_VIEWPORT_DIMS);
+const maxRenderbufferSize = webgl.getParameter(webgl.MAX_RENDERBUFFER_SIZE);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x10151c);
 const orbitCamera = new THREE.PerspectiveCamera(45, 1, 0.001, 1000);
@@ -208,9 +209,6 @@ const nativeToScene = (x, y, z) => [y, z, -x];
 const axesDirections = [[1, 0, 0], [0, 1, 0], [0, 0, 1]].map(
   axis => new THREE.Vector3(...nativeToScene(...axis))
 );
-const axesScale = Math.min(window.devicePixelRatio || 1, 2);
-axesCanvas.width = Math.round(76 * axesScale);
-axesCanvas.height = Math.round(72 * axesScale);
 const positions = new Float32Array(pointCount * 3);
 const colors = new Float32Array(pointCount * 3);
 const dataElement = document.getElementById("point-data");
@@ -344,7 +342,15 @@ function drawOrientationAxes(axisCount) {{
 }}
 function render() {{
   const width = Math.max(1, canvas.clientWidth), height = Math.max(1, canvas.clientHeight);
+  const screenScale = window.devicePixelRatio || 1;
+  const renderScale = Math.min(screenScale,
+    Math.min(maxViewportWidth, maxRenderbufferSize) / width,
+    Math.min(maxViewportHeight, maxRenderbufferSize) / height);
+  if (renderer.getPixelRatio() !== renderScale) renderer.setPixelRatio(renderScale);
   renderer.setSize(width, height, false);
+  const axesWidth = Math.round(76 * screenScale), axesHeight = Math.round(72 * screenScale);
+  if (axesCanvas.width !== axesWidth) axesCanvas.width = axesWidth;
+  if (axesCanvas.height !== axesHeight) axesCanvas.height = axesHeight;
   const aspect = width / height;
   const verticalFov = THREE.MathUtils.degToRad(orbitCamera.fov);
   const halfFovTangent = Math.tan(verticalFov / 2);

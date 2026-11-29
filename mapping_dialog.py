@@ -49,7 +49,6 @@ from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED
 _IDENTITY_POSE = (0.0, 0.0, 0.0, 0.0)
 logger = logging.getLogger("unitree.mapping")
 _REGISTERED_FRAMES = {"odom", "map", "world"}
-_CANVAS_POINT_LIMIT = 20_000
 _CYCLE_TRANSLATION_TOLERANCE_M = 0.15
 _CYCLE_HEADING_TOLERANCE_DEG = 5.0
 
@@ -136,15 +135,9 @@ class GroundCloudCanvas(_PreviewSurface):
     def set_cloud(self, points, overlay=None, landmarks=(), origins=()):
         points = np.asarray(points, dtype=np.float64)
         self._points = points if points.ndim == 2 and points.shape[1:] == (3,) else np.empty((0, 3))
-        if len(self._points) > _CANVAS_POINT_LIMIT:
-            indices = np.linspace(0, len(self._points) - 1, _CANVAS_POINT_LIMIT, dtype=np.int64)
-            self._points = self._points[indices]
         self._overlay = np.asarray(overlay, dtype=np.float64) if overlay is not None else np.empty((0, 3))
         if self._overlay.ndim != 2 or self._overlay.shape[1:] != (3,):
             self._overlay = np.empty((0, 3))
-        if len(self._overlay) > _CANVAS_POINT_LIMIT:
-            indices = np.linspace(0, len(self._overlay) - 1, _CANVAS_POINT_LIMIT, dtype=np.int64)
-            self._overlay = self._overlay[indices]
         self._landmarks = list(landmarks)
         self._origins = tuple(origins)
         self._scene_radius = max(
@@ -177,7 +170,9 @@ class GroundCloudCanvas(_PreviewSurface):
             pixels, depths, _radius = self._project(self._points, self._scene_radius)
             click = np.array([event.position().x(), event.position().y()])
             distances = np.sum((pixels - click) ** 2, axis=1)
-            point = self._points[np.lexsort((depths, distances))[0]]
+            nearest_distance = distances.min()
+            nearest = np.flatnonzero(distances == nearest_distance)
+            point = self._points[nearest[np.argmin(depths[nearest])]]
             landmark = tuple(float(value) for value in point)
             self.landmark_clicked.emit(*landmark)
             self.update()
@@ -194,12 +189,12 @@ class GroundCloudCanvas(_PreviewSurface):
         radius = self._scene_radius
         height_range = self._height_range(self._points, self._overlay)
         self._draw_grid(painter, radius)
-        for points, opacity, point_size in ((self._points, 0.65 if len(self._overlay) else 1.0, 2),
-                                            (self._overlay, 1.0, 3)):
+        for points, opacity in ((self._points, 0.65 if len(self._overlay) else 1.0),
+                                (self._overlay, 1.0)):
             if len(points):
                 pixels, depths, _ = self._project(points, radius)
                 self._draw_height_points(painter, pixels, depths, points[:, 2], height_range,
-                                         point_size=point_size, opacity=opacity)
+                                         opacity=opacity)
         for index, point in enumerate(self._landmarks, 1):
             pixel = self._project(np.asarray([point]), radius)[0][0]
             x, y = int(pixel[0]), int(pixel[1])
@@ -643,7 +638,7 @@ class MappingDialog(QDialog):
                 if robot_id in self._preview_frames:
                     points = self._preview_frames[robot_id][0]
             elif point_map:
-                points = point_map.snapshot(max_points=_CANVAS_POINT_LIMIT)
+                points = point_map.snapshot()
             owner_name = (self._mark_robot_combo.currentText() if robot_id == self._mark_robot_id
                           else self._reference_combo.currentText())
             self._mark_title.setText(tr("设备 {name} 的三维点云，点击相同地面特征",
@@ -1111,8 +1106,7 @@ class MappingDialog(QDialog):
             return
         if self._alignment_future is not None or self._active_robot_ids or self._motion is not None:
             return
-        sample_limit = 30000 if initial is None else None
-        target, source = (self._capture_maps[rid].snapshot(max_points=sample_limit) for rid in pair)
+        target, source = (self._capture_maps[rid].snapshot() for rid in pair)
         if initial is None:
             self._set_pair_options()
         else:
@@ -1361,8 +1355,8 @@ class MappingDialog(QDialog):
         self._comparison_canvas.set_owner_name(
             tr("参考 {reference} / 当前 {current}",
                reference=reference_name, current=current_name))
-        reference_points = self._capture_maps[reference_id].snapshot(max_points=_CANVAS_POINT_LIMIT)
-        source = self._capture_maps[robot_id].snapshot(max_points=_CANVAS_POINT_LIMIT)
+        reference_points = self._capture_maps[reference_id].snapshot()
+        source = self._capture_maps[robot_id].snapshot()
         estimate_name = tr("{name}（估算）", name=current_name) if estimated else current_name
         self._comparison_canvas.set_cloud(
             reference_points, overlay=transform_points(source, correction),
@@ -1661,7 +1655,7 @@ class MappingDialog(QDialog):
         self._stop_preview()
         self._reset_scan()
         self._invalidate_alignment()
-        self._map = PointCloudMap(voxel_size=0.08, points=synthetic_demo(2600, seed=7))
+        self._map = PointCloudMap(points=synthetic_demo(2600, seed=7))
         self._capture_maps = {"offline": self._map}
         self._landmarks = {"offline": []}
         self._mark_canvas.set_marking(True)
