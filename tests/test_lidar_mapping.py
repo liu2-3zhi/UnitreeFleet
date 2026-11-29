@@ -150,6 +150,29 @@ class LidarMappingTests(unittest.TestCase):
                 self.assertAlmostEqual(alignment.pose[1], seed[1], delta=0.10)
                 self.assertLess(alignment.pose[2], -0.025)
 
+    def test_live_reversed_pair_prefers_and_refines_the_structure_supported_pose(self):
+        from lidar_mapping import refine_planar_candidate
+
+        root = (Path(__file__).parent / "testdata" / "pointcloud"
+                / "live-20261129-193210-side-by-side-reversed")
+        capture = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
+        names = ("学校的", "宇凡的")
+        source, target = (
+            PointCloudMap.from_pcd(root / capture["clouds"][name]["file"]).snapshot()
+            for name in names
+        )
+        centers = tuple(np.asarray(capture["metadata"]["devices"][name]["center"])
+                        for name in names)
+        candidates = estimate_planar_candidates(source, target, robot_centers=centers)
+
+        self.assertTrue(candidates)
+        self.assertLess(candidates[0][0], -0.40)
+        result = refine_planar_candidate(source, target, candidates[0])
+        self.assertIsNotNone(result)
+        dx, dy, _ = transform_points([centers[0]], result.pose)[0] - centers[1]
+        self.assertLess(dy, -abs(dx))
+        self.assertLess(abs(math.degrees(result.pose[3])), 15)
+
     def test_fine_registration_uses_markers_along_an_underconstrained_wall(self):
         from lidar_mapping import refine_planar_alignment
 

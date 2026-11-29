@@ -1,3 +1,4 @@
 live-*-side-by-side/*.pcd -text
+live-*-side-by-side-reversed/*.pcd -text
 live-20261129-190911-refine/*.pcd -text
 live-20261129-191204-static/*.pcd -text

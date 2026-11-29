@@ -753,11 +753,14 @@ def _refine_planar_alignment(
     constrained |= final_rank < 4
     if constrained:
         feature_sets = []
+        elevated_sets = []
         for cloud in (source, target):
             sampled = voxel_downsample(cloud, 0.08)
-            heights = sampled[:, 2] - np.quantile(sampled[:, 2], 0.10)
+            ground = np.quantile(voxel_downsample(cloud, 0.10)[:, 2], 0.10)
+            heights = sampled[:, 2] - ground
             feature_sets.append([sampled[(heights >= lo) & (heights < hi)]
                                  for lo, hi in ((0.055, 0.30), (0.30, math.inf))])
+            elevated_sets.append(sampled[heights >= 0.40])
         band_pairs = [(a, b) for a, b in zip(*feature_sets) if min(len(a), len(b)) >= 30]
         level_seed = (*seed[:2], pose[2], seed[3])
         initial, before, after = max((
@@ -766,7 +769,21 @@ def _refine_planar_alignment(
              _registration_overlap(_transform_points(a, pose), b, distance_limit=0.18))
             for a, b in band_pairs
         ), default=(0.0, 0.0, 0.0))
-        if (initial < 0.39 or after < max(0.35, 0.85 * before)
+        band_supported = initial >= 0.39 and after >= max(0.35, 0.85 * before)
+        elevated_supported = False
+        if not band_supported and min(map(len, elevated_sets)) >= 300:
+            elevated_source, elevated_target = elevated_sets
+            elevated_before = _registration_overlap(
+                _transform_points(elevated_source, level_seed), elevated_target, distance_limit=0.20)
+            elevated_after = _registration_overlap(
+                _transform_points(elevated_source, pose), elevated_target, distance_limit=0.20)
+            coarse_source, coarse_target = (voxel_downsample(cloud, 0.10) for cloud in (source, target))
+            overlap = _registration_overlap(_transform_points(coarse_source, pose), coarse_target)
+            elevated_supported = (
+                _supports_elevated_alignment(overlap, min(before, after), min(elevated_before, elevated_after))
+                and elevated_after >= 0.85 * elevated_before
+            )
+        if (not (band_supported or elevated_supported)
                 or np.linalg.norm(pose[:2] - seed[:2]) > 0.15
                 or abs(pose[2] - seed[2]) > 0.15
                 or abs(math.remainder(pose[3] - seed[3], math.tau)) > math.radians(8)):
@@ -790,6 +807,11 @@ def _registration_occupancy(xy: np.ndarray, half_size: int, cell_size: float) ->
     x, y = pixels[visible].T
     image[y, x] = 1.0
     return image
+
+
+def _supports_elevated_alignment(overall, band, elevated):
+    # Elevated returns alone can align repeated structures in unrelated crops.
+    return overall >= 0.54 and band >= 0.30 and elevated >= 0.25
 
 
 def _registration_overlap(source: np.ndarray, target: np.ndarray, distance_limit=0.25) -> float:
@@ -1181,6 +1203,7 @@ def estimate_planar_candidates(
     best_score = max(item[0] for item in ranked)
     min_elevated_overlap = 0.0
     elevated_scores = {}
+    peak = 0.0
     if robot_centers is not None:
         elevated_source = _registration_sample(source_bands[source_heights >= 0.40], 2400)
         elevated_target = _registration_sample(target_bands[target_heights >= 0.40], 3500)
@@ -1232,7 +1255,11 @@ def estimate_planar_candidates(
                        and math.hypot(*pose[:2]) <= 0.25 and abs(yaw) <= math.radians(12))
         if len(distinct) >= 4 and not near_origin:
             continue
-        keep_coarse = (near_origin or (robot_centers is None and features >= 0.38)
+        elevated_supported = (
+            min_elevated_overlap > 0 and elevated_score >= peak * 0.75
+            and _supports_elevated_alignment(overlap, features, elevated_score)
+        )
+        keep_coarse = (near_origin or elevated_supported or (robot_centers is None and features >= 0.38)
                        or (min_elevated_overlap > 0 and overlap >= 0.35 and features >= 0.39))
         distinct.append((center, pose, keep_coarse, elevated_score))
         logger.debug(
