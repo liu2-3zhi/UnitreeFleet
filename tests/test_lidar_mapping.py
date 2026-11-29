@@ -1,3 +1,4 @@
+import json
 import math
 import unittest
 from pathlib import Path
@@ -241,17 +242,36 @@ class LidarMappingTests(unittest.TestCase):
         np.testing.assert_allclose(estimate[:3], pose[:3], atol=0.12)
         self.assertAlmostEqual(estimate[3], pose[3], delta=math.radians(2.0))
 
-    def test_live_pcd_estimate_includes_near_zero_shared_odom_solution(self):
-        root = Path(__file__).parent / "testdata" / "pointcloud" / "live-20261129-131922"
-        source = PointCloudMap.from_pcd(root / "宇凡的.pcd").snapshot()
-        target = PointCloudMap.from_pcd(root / "学校的.pcd").snapshot()
+    def test_live_pcd_estimate_with_distinct_robots_rejects_floor_dominated_matches(self):
+        root = (Path(__file__).parent / "testdata" / "pointcloud"
+                / "live-20261129-152111-front-school")
+        devices = json.loads((root / "metadata.json").read_text(encoding="utf-8"))["devices"]
+        school, yufan = (devices[name] for name in ("学校的", "宇凡的"))
+        school_cloud, yufan_cloud = (PointCloudMap.from_pcd(root / item["file"]).snapshot()
+                                     for item in (school, yufan))
 
-        candidates = estimate_planar_candidates(source, target)
+        for source, target, centers in (
+            (school_cloud, yufan_cloud, (school["robot_center"], yufan["robot_center"])),
+            (yufan_cloud, school_cloud, (yufan["robot_center"], school["robot_center"])),
+        ):
+            with self.subTest(centers=centers), self.assertLogs("unitree.mapping.solver") as logs:
+                self.assertEqual(estimate_planar_candidates(source, target, robot_centers=centers), ())
+                self.assertIn("outcome=rejected_unverified_geometry", "\n".join(logs.output))
 
-        self.assertEqual(len(candidates), 1)
-        best = candidates[0]
-        self.assertLess(math.hypot(best[0], best[1]), 0.05)
-        self.assertLess(abs(math.remainder(best[3], math.tau)), math.radians(5))
+    def test_distinct_robots_can_be_located_from_shared_surfaces(self):
+        rng = np.random.default_rng(30)
+        floor = rng.uniform((-2, -2, -0.005), (3, 2, 0.005), (1500, 3))
+        wall = rng.uniform((-2, 1.99, 0), (3, 2, 1.6), (750, 3))
+        cross = rng.uniform((2.99, -1.4, 0), (3, 2, 1.1), (600, 3))
+        source = np.concatenate((floor, wall, cross))
+        pose = (0.88, -0.1, 0.03, math.radians(7))
+        centers = ((-0.28, 0, 0.32), (-0.28, 0, 0.32))
+
+        candidates = estimate_planar_candidates(
+            source, transform_points(source, pose), robot_centers=centers)
+
+        self.assertTrue(candidates)
+        np.testing.assert_allclose(candidates[0], pose, atol=0.025)
 
     def test_automatic_planar_estimate_rejects_symmetric_geometry(self):
         rng = np.random.default_rng(11)

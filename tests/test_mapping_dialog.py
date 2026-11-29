@@ -273,7 +273,7 @@ class MappingDialogTests(unittest.TestCase):
         self._add_mock_robot()
         dialog = self.dialog
         dialog._capture_maps["go2"] = PointCloudMap(points=[(1, 0, 0.1)])
-        dialog._landmarks["go2"] = [(1, 0, 0.1)]
+        dialog._landmarks["go2", "other"] = [(1, 0, 0.1)]
         dialog._update_mark_views()
 
         self.assertIsNone(dialog._mark_robot_combo.currentData())
@@ -282,7 +282,8 @@ class MappingDialogTests(unittest.TestCase):
         self.assertFalse(dialog._mark_canvas._marking)
         self.assertEqual(dialog._mark_canvas._landmarks, [])
         dialog._on_landmark_clicked(2, 0, 0.1)
-        self.assertEqual(dialog.manual_landmarks["go2"], ((1, 0, 0.1),))
+        self.assertEqual(dialog.manual_landmarks, {})
+        self.assertEqual(dialog._landmarks, {("go2", "other"): [(1, 0, 0.1)]})
 
     def test_repeated_clicks_replace_the_selected_marker(self):
         self._add_mock_robot("reference")
@@ -338,6 +339,56 @@ class MappingDialogTests(unittest.TestCase):
         self.assertFalse(dialog._mark_robot_combo.isEnabled())
         self.assertEqual(dialog._mark_canvas._owner_name, "b")
         self.assertFalse(dialog._guess_btn.isEnabled())
+
+    def test_landmark_names_peer_while_cloud_keeps_its_owner(self):
+        for robot_id, name in (("a", "宇凡的"), ("b", "学校的")):
+            self._add_mock_robot(robot_id, name)
+            self.dialog._target_rows[robot_id][0].setChecked(True)
+        dialog = self.dialog
+        dialog._capture_maps = {
+            "a": PointCloudMap(points=[(1, 0, 0)]),
+            "b": PointCloudMap(points=[(2, 0, 0)]),
+        }
+        dialog._update_mark_views()
+
+        dialog._on_landmark_clicked(2, 0, 0)
+        self.assertEqual(dialog._mark_canvas._owner_name, "学校的")
+        self.assertIn("对应 宇凡的", dialog._mark_title.text())
+        self.assertEqual(dialog._mark_canvas._landmark_name, "宇凡的")
+        self.assertEqual(dialog.manual_landmarks, {"b": ((2, 0, 0),)})
+
+        dialog._mark_reference_check.click()
+        dialog._on_landmark_clicked(1, 0, 0)
+        self.assertEqual(dialog._mark_canvas._owner_name, "宇凡的")
+        self.assertIn("对应 学校的", dialog._mark_title.text())
+        self.assertEqual(dialog._mark_canvas._landmark_name, "学校的")
+        self.assertEqual(dialog.manual_landmarks, {"a": ((1, 0, 0),), "b": ((2, 0, 0),)})
+
+    def test_landmark_pairs_are_preserved_without_leaking_into_other_pairs(self):
+        for robot_id in ("a", "b", "c"):
+            self._add_mock_robot(robot_id, robot_id)
+            self.dialog._target_rows[robot_id][0].setChecked(True)
+        dialog = self.dialog
+        dialog._capture_maps = {rid: PointCloudMap(points=[(0, 0, 0)]) for rid in ("a", "b", "c")}
+        dialog._update_mark_views()
+        dialog.set_manual_landmarks("a", ((1, 0, 0), (2, 0, 0)))
+        dialog.set_manual_landmarks("b", ((3, 0, 0), (4, 0, 0)))
+        original = dialog.manual_landmarks
+
+        dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData("c"))
+        self.assertEqual(dialog.manual_landmarks, {})
+        dialog.set_manual_landmarks("c", ((5, 0, 0), (6, 0, 0)))
+        self.assertEqual(dialog.manual_landmarks, {"c": ((5, 0, 0), (6, 0, 0))})
+        with patch.object(dialog, "_start_pair_alignment") as refine:
+            dialog._compare_clouds()
+        refine.assert_not_called()
+
+        dialog._reference_combo.setCurrentIndex(dialog._reference_combo.findData("b"))
+        dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData("a"))
+        self.assertEqual(dialog.manual_landmarks, original)
+        with patch.object(dialog, "_start_pair_alignment") as refine:
+            dialog._compare_clouds()
+        refine.assert_called_once_with(("b", "a"), (2.0, 0.0, 0.0, 0.0), seed_kind="markers")
 
     def test_ground_cloud_canvas_renders_origin_at_center_and_supports_orbit(self):
         canvas = GroundCloudCanvas()
@@ -414,7 +465,7 @@ class MappingDialogTests(unittest.TestCase):
             self.dialog._mark_robot_combo.findData("go2-c"))
 
         self.assertEqual(self.dialog._mark_title.text(),
-                         "设备 设备丙 的三维点云，点击相同地面特征")
+                         "点云 设备丙 · 对应 设备甲")
         self.assertEqual(self.dialog._mark_canvas._owner_name, "设备丙")
         self.assertIn("蓝色 设备甲", self.dialog._comparison_title.text())
         self.assertIn("红色 设备丙", self.dialog._comparison_title.text())
@@ -488,7 +539,8 @@ class MappingDialogTests(unittest.TestCase):
         dialog._reference_combo.setCurrentIndex(dialog._reference_combo.findData("b"))
         dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData("c"))
 
-        dialog._landmarks = {rid: [(0, 0, 0), (1, 0, 0)] for rid in ("a", "b", "c")}
+        for rid in ("b", "c"):
+            dialog.set_manual_landmarks(rid, [(0, 0, 0), (1, 0, 0)])
         with patch("mapping_dialog.refine_planar_alignment", return_value=(1, 0, 0, 0)) as refine:
             dialog._compare_btn.click()
             dialog._alignment_future.result(timeout=3)

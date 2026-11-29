@@ -181,7 +181,7 @@ _EN: dict[str, str] = {
     "已收到 {count}/{total} 台设备的实时点云": "Live point clouds received from {count}/{total} robots",
     "{name} 暂无可用点云": "No point cloud available from {name}",
     "标记编号": "Marker number",
-    "标记参考设备": "Mark reference robot",
+    "查看参考设备点云": "View reference cloud",
     "配准候选": "Registration candidates",
     "候选 {n} · X {x:.2f} m · Y {y:.2f} m · {yaw:.0f}°":
         "Candidate {n} · X {x:.2f} m · Y {y:.2f} m · {yaw:.0f}°",
@@ -196,7 +196,8 @@ _EN: dict[str, str] = {
     "对应特征点无法确定航向，请检查标记编号":
         "The features do not determine a heading. Check the marker numbers.",
     "点击替换当前编号，调高编号添加对应点": "Click to replace this marker. Increase the number to add a correspondence.",
-    "{name} 已更新标记 {number}": "Updated marker {number} for {name}",
+    "{name} 点云已更新标记 {number}（对应 {peer}）":
+        "Updated marker {number} for {peer} in the {name} cloud",
     "估算设备位置": "Estimate robot position",
     "比较参考设备和当前设备的点云，估算相对位置":
         "Compare the reference and current point clouds to estimate their relative position.",
@@ -211,8 +212,10 @@ _EN: dict[str, str] = {
         "Comparing point clouds for {reference} and {current}…",
     "无法可靠估算位置，请增加重叠区域或标记共同特征后精配准":
         "No reliable estimate. Capture more overlap or mark matching features and refine.",
-    "{name} 的估算位置 X {x:.2f} m，Y {y:.2f} m，Z {z:.2f} m，航向 {yaw:.1f}°":
-        "Estimated position for {name}: X {x:.2f} m, Y {y:.2f} m, Z {z:.2f} m, yaw {yaw:.1f}°",
+    "{name} 相对 {reference} 的机身中心 ΔX {x:.2f} m，ΔY {y:.2f} m，ΔZ {z:.2f} m":
+        "{name} body center relative to {reference}: ΔX {x:.2f} m, ΔY {y:.2f} m, ΔZ {z:.2f} m",
+    "已估算点云配准，未获取两台设备的机身中心":
+        "Point cloud alignment estimated. The two body centers are unavailable.",
     "请在要配准的两台设备点云上按相同顺序标记至少两处特征":
         "Mark at least two corresponding features in the same order on both point clouds.",
     "两台设备已经通过其他配准组关联": "These robots are already linked by other pairs.",
@@ -277,8 +280,8 @@ _EN: dict[str, str] = {
     "左键单击标记对应点": "Left-click to mark a matching point.",
     "设备：{name}": "Robot: {name}",
     "设备 {name} 的三维点云": "3D cloud for {name}",
-    "设备 {name} 的三维点云，点击相同地面特征":
-        "3D cloud for {name}. Click matching ground features.",
+    "点云 {name} · 对应 {peer}": "{name} cloud · matching {peer}",
+    "对应 {peer} · {number}": "Match {peer} · {number}",
     "三维配准对比：蓝色 {reference}，红色 {current}":
         "3D registration: blue {reference}, red {current}",
     "参考 {reference} / 当前 {current}":

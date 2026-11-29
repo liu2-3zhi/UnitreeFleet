@@ -17,16 +17,15 @@ import numpy as np
 
 logger = logging.getLogger("unitree.mapping.solver")
 registration_attempt = ContextVar("registration_attempt", default="-")
-_IDENTITY_PRIOR_OVERLAP_THRESHOLD = 0.62
-_IDENTITY_PRIOR_BONUS = 0.18
-_IDENTITY_PRIOR_TRANSLATION_LIMIT_M = 0.08
-_IDENTITY_PRIOR_HEADING_LIMIT_RAD = math.radians(8)
+# A conservative lower bound for distinct Go2 body centers on one floor.
+_MIN_GO2_CENTER_SEPARATION_M = 0.25
 
 
 __all__ = [
     "PointCloudMap",
     "estimate_planar_frame",
     "estimate_planar_candidates",
+    "go2_centers_separated",
     "localize_planar_candidates",
     "parse_native_lidar_message",
     "parse_pose_message",
@@ -916,7 +915,8 @@ def estimate_planar_frame(
 
 
 def estimate_planar_candidates(
-    source_points: Any, target_points: Any,
+    source_points: Any, target_points: Any, *,
+    robot_centers: tuple[Sequence[float], Sequence[float]] | None = None,
 ) -> tuple[tuple[float, float, float, float], ...]:
     """Return up to four plausible source-to-target poses ordered by match score.
 
@@ -924,6 +924,9 @@ def estimate_planar_candidates(
     seen by only one device cannot suppress lower shared features. A projected
     structure search can match the same walls observed at different heights.
     Multiple poses represent distinct matches with similar geometric support.
+    When supplied, robot_centers are the source and target Go2 body centers in
+    their respective cloud frames. For distinct robots, reject overlapping
+    bodies and require the matched surfaces to constrain the candidate.
     """
     started = time.perf_counter()
     attempt = registration_attempt.get()
@@ -934,6 +937,14 @@ def estimate_planar_candidates(
 
     full_source = _as_points(source_points)
     full_target = _as_points(target_points)
+    overlapping_bodies = 0
+
+    def overlaps_bodies(pose):
+        nonlocal overlapping_bodies
+        if robot_centers is None or go2_centers_separated(pose, *robot_centers):
+            return False
+        overlapping_bodies += 1
+        return True
 
     source = voxel_downsample(full_source, 0.10)
     target = voxel_downsample(full_target, 0.10)
@@ -983,7 +994,6 @@ def estimate_planar_candidates(
     refined = []
     seed_count = refined_count = 0
     best_overlap = best_feature_overlap = 0.0
-    identity_seed_pose = None
     for band, search_source, search_target in searches:
         search_started = time.perf_counter()
         refined_before = refined_count
@@ -991,13 +1001,11 @@ def estimate_planar_candidates(
         seeds, translation_limit = _registration_seeds(
             cv2, search_source[:, :2], search_target[:, :2], limit=6)
         if band == "all":
-            # The Unitree odometry stream can provide multiple clouds in the
-            # same reference frame. Occupancy matching may omit that near-zero
-            # solution when the floor dominates the image, so always probe it
-            # once alongside the geometric seeds.
+            # Include near-zero transforms as hypotheses. Registered clouds
+            # from different robots can use independent odometry origins.
             seeds.insert(0, (0.0, 0.0, 0.0))
         seed_count += len(seeds)
-        for seed_index, (x, y, yaw) in enumerate(seeds):
+        for x, y, yaw in seeds:
             pose = register_planar_frame(
                 search_source, search_target, (x, y, dz, yaw),
                 max_translation_correction=translation_limit,
@@ -1005,9 +1013,9 @@ def estimate_planar_candidates(
             )
             if pose is None:
                 continue
-            if band == "all" and seed_index == 0:
-                identity_seed_pose = pose
             refined_count += 1
+            if overlaps_bodies(pose):
+                continue
             overlap = _registration_overlap(_transform_points(source, pose), target)
             feature_overlap = max(
                 (_registration_overlap(_transform_points(a, pose), b, distance_limit=0.18)
@@ -1044,9 +1052,11 @@ def estimate_planar_candidates(
                 if planar is None:
                     continue
                 refined_count += 1
+                pose = (planar[0], planar[1], dz, planar[3])
+                if overlaps_bodies(pose):
+                    continue
                 moved_structure = _transform_points(source_structure, planar)
                 score = _registration_overlap(moved_structure, target_structure, distance_limit=0.18)
-                pose = (planar[0], planar[1], dz, planar[3])
                 overlap = _registration_overlap(_transform_points(source, pose), target)
                 best_overlap = max(best_overlap, overlap)
                 if score >= 0.45 and overlap >= 0.12:
@@ -1068,8 +1078,8 @@ def estimate_planar_candidates(
             reason = "refinement_failed" if seed_count else "no_seeds"
         logger.info(
             "点云位置估算 attempt=%s outcome=rejected reason=%s seeds=%d refined=%d "
-            "best_overlap=%.3f best_feature_overlap=%.3f elapsed_ms=%.1f",
-            attempt, reason, seed_count, refined_count, best_overlap, best_feature_overlap,
+            "best_overlap=%.3f best_feature_overlap=%.3f overlapping_bodies=%d elapsed_ms=%.1f",
+            attempt, reason, seed_count, refined_count, best_overlap, best_feature_overlap, overlapping_bodies,
             (time.perf_counter() - started) * 1000,
         )
         return ()
@@ -1077,27 +1087,11 @@ def estimate_planar_candidates(
     # Give a strong shared feature match more weight than coverage of the floor.
     feature_weight = 1.5 if max(features for _, features, _, _ in refined) >= 0.38 else 0.0
     overlap_weight = 0.5 if structure_search else 1.0
-    identity_overlap = None
-    identity_prior_enabled = False
-    if identity_seed_pose is not None:
-        identity_overlap = _registration_overlap(full_source, full_target)
-        identity_prior_enabled = identity_overlap >= _IDENTITY_PRIOR_OVERLAP_THRESHOLD
-
-    def identity_bonus(pose):
-        if not identity_prior_enabled:
-            return 0.0
-        translation = math.hypot(pose[0], pose[1])
-        heading = abs(math.remainder(pose[3], math.tau))
-        return (_IDENTITY_PRIOR_BONUS
-                if (translation <= _IDENTITY_PRIOR_TRANSLATION_LIMIT_M
-                        and heading <= _IDENTITY_PRIOR_HEADING_LIMIT_RAD)
-                else 0.0)
-
-    ranked = [(overlap_weight * overlap + feature_weight * features + identity_bonus(pose),
-               pose, overlap, features, likelihood)
+    ranked = [(overlap_weight * overlap + feature_weight * features, pose, overlap, features, likelihood)
               for overlap, features, pose, likelihood in refined]
     best_score = max(item[0] for item in ranked)
-    ranked = [item for item in ranked if item[0] >= best_score * 0.92]
+    if robot_centers is None:
+        ranked = [item for item in ranked if item[0] >= best_score * 0.92]
     # Supplement the ordering only when the same likelihood evidence is available
     # for every plausible pose. The overlap thresholds still decide plausibility.
     likelihood_weight = 0.5 if all(item[4] is not None for item in ranked) else 0.0
@@ -1125,24 +1119,27 @@ def estimate_planar_candidates(
     precise_distinct = []
     for center, pose in distinct:
         precise_pose = refine_planar_alignment(full_source, full_target, pose)
-        if precise_pose is None:
-            logger.info("点云位置估算 attempt=%s candidate refinement rejected, retaining coarse pose", attempt)
-            precise_distinct.append((center, pose))
+        if precise_pose is None or overlaps_bodies(precise_pose):
+            if robot_centers is None:
+                precise_distinct.append(pose)
             continue
-        precise_center = _transform_points(source_anchor, precise_pose)[0, :2]
-        precise_distinct.append((precise_center, precise_pose))
-    distinct = precise_distinct
+        precise_distinct.append(precise_pose)
     logger.info(
         "点云位置估算 attempt=%s outcome=%s candidates=%d source_points=%d target_points=%d "
-        "seeds=%d refined=%d overlap_passed=%d best_score=%.3f identity_overlap=%s "
-        "identity_prior=%s elapsed_ms=%.1f",
-        attempt, "ambiguous" if len(distinct) > 1 else "unique", len(distinct),
+        "seeds=%d refined=%d overlap_passed=%d best_score=%.3f overlapping_bodies=%d elapsed_ms=%.1f",
+        attempt, ("rejected_unverified_geometry" if not precise_distinct
+                  else "ambiguous" if len(precise_distinct) > 1 else "unique"), len(precise_distinct),
         len(source), len(target), seed_count, refined_count, len(refined), best_score,
-        None if identity_overlap is None else round(identity_overlap, 3),
-        identity_prior_enabled,
+        overlapping_bodies,
         (time.perf_counter() - started) * 1000,
     )
-    return tuple(pose for _, pose in distinct)
+    return tuple(precise_distinct)
+
+
+def go2_centers_separated(pose, source_center, target_center):
+    """Whether a source-to-target pose keeps two Go2 centers apart in XY."""
+    moved = _transform_points(np.asarray([source_center], dtype=np.float64), pose)[0]
+    return math.hypot(*(moved[:2] - target_center[:2])) >= _MIN_GO2_CENTER_SEPARATION_M
 
 
 def _read_pcd_source(source: os.PathLike[str] | str) -> str:

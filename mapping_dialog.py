@@ -6,6 +6,7 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field
+from functools import partial
 import logging
 import math
 from pathlib import Path
@@ -36,7 +37,7 @@ from PyQt6.QtWidgets import (
 
 from i18n import tr
 from lidar_mapping import (
-    PointCloudMap, estimate_planar_candidates, localize_planar_candidates, refine_planar_alignment,
+    PointCloudMap, estimate_planar_candidates, go2_centers_separated, localize_planar_candidates, refine_planar_alignment,
     registration_attempt, synthetic_demo, transform_points,
 )
 from live_preview_panel import _PreviewSurface
@@ -154,6 +155,7 @@ class GroundCloudCanvas(_PreviewSurface):
         self.setMaximumHeight(270)
         self._overlay = np.empty((0, 3), dtype=np.float64)
         self._landmarks: list[tuple[float, float, float]] = []
+        self._landmark_name = ""
         self._origins = ()
         self._scene_radius = 0.5
         self._owner_name = ""
@@ -176,13 +178,14 @@ class GroundCloudCanvas(_PreviewSurface):
             tip += "\n" + self._owner_name
         self.setToolTip(tip)
 
-    def set_cloud(self, points, overlay=None, landmarks=(), origins=()):
+    def set_cloud(self, points, overlay=None, landmarks=(), origins=(), *, landmark_name=""):
         points = np.asarray(points, dtype=np.float64)
         self._points = points if points.ndim == 2 and points.shape[1:] == (3,) else np.empty((0, 3))
         self._overlay = np.asarray(overlay, dtype=np.float64) if overlay is not None else np.empty((0, 3))
         if self._overlay.ndim != 2 or self._overlay.shape[1:] != (3,):
             self._overlay = np.empty((0, 3))
         self._landmarks = list(landmarks)
+        self._landmark_name = landmark_name
         self._origins = tuple(origins)
         self._scene_radius = max(
             0.5,
@@ -237,8 +240,11 @@ class GroundCloudCanvas(_PreviewSurface):
             painter.setPen(QPen(QColor("#a6e3a1"), 2))
             painter.drawLine(x - 6, y, x + 6, y)
             painter.drawLine(x, y - 6, x, y + 6)
-            label = f"{self._owner_name} · {index}" if self._owner_name else str(index)
-            painter.drawText(x + 7, y - 6, label)
+            label = (tr("对应 {peer} · {number}", peer=self._landmark_name, number=index)
+                     if self._landmark_name else str(index))
+            text_x = max(self._height_scale_width + 4,
+                         min(x + 7, self.width() - painter.fontMetrics().horizontalAdvance(label) - 4))
+            painter.drawText(text_x, y + 16, label)
 
         self._draw_height_scale(painter, height_range)
         for index, (name, xyz, color) in enumerate(self._origins):
@@ -282,7 +288,8 @@ class MappingDialog(QDialog):
         self._confirmed_alignment: Optional[_ScanAlignment] = None
         self._scan_alignment: Optional[_ScanAlignment] = None
         self._scan_finished = False
-        self._landmarks: dict[str, list[tuple[float, float, float]]] = {}
+        # Store each side of a correspondence in its own cloud coordinates.
+        self._landmarks: dict[tuple[str, str], list[tuple[float, float, float]]] = {}
         self._mark_robot_id: Optional[str] = None
         self._preview_ids = set()
         self._preview_started = {}
@@ -384,7 +391,7 @@ class MappingDialog(QDialog):
         self._compare_btn.setEnabled(False)
         root.addLayout(mark_controls)
 
-        self._mark_reference_check = QCheckBox(tr("标记参考设备"))
+        self._mark_reference_check = QCheckBox(tr("查看参考设备点云"))
         self._mark_reference_check.toggled.connect(self._update_mark_views)
         root.addWidget(self._mark_reference_check)
 
@@ -633,11 +640,28 @@ class MappingDialog(QDialog):
             return reference_id
         return self._mark_robot_id
 
+    def _display_landmark_key(self, pair):
+        return pair if self._display_robot_id() == pair[0] else pair[::-1]
+
     @staticmethod
     def _map_robot_center(point_map):
         if point_map is None:
             return None
         return _metadata_robot_center(getattr(point_map, "capture_metadata", None))
+
+    def _pair_robot_centers(self, pair, maps=None):
+        reference, current = pair
+        maps = self._capture_maps if maps is None else maps
+        source = self._map_robot_center(maps.get(current))
+        target = self._map_robot_center(maps.get(reference))
+        return (source, target) if source is not None and target is not None else None
+
+    def _pair_center_offset(self, pair, pose):
+        centers = self._pair_robot_centers(pair)
+        if centers is None:
+            return None
+        source, target = centers
+        return transform_points([source], pose)[0] - target
 
     @staticmethod
     def _frame_robot_center(frame):
@@ -684,13 +708,19 @@ class MappingDialog(QDialog):
                 robot_center = self._map_robot_center(point_map)
             owner_name = (self._mark_robot_combo.currentText() if robot_id == self._mark_robot_id
                           else self._reference_combo.currentText())
-            title = ("设备 {name} 的三维点云，点击相同地面特征" if marking
-                     else "设备 {name} 的三维点云")
-            self._mark_title.setText(tr(title, name=owner_name))
+            marks = ()
+            peer_name = ""
+            if show_marks:
+                key = self._display_landmark_key(pair)
+                marks = self._landmarks.get(key, ())
+                peer_name = self._robot_name(key[1])
+            self._mark_title.setText(
+                tr("点云 {name} · 对应 {peer}", name=owner_name, peer=peer_name) if show_marks
+                else tr("设备 {name} 的三维点云", name=owner_name))
             self._mark_canvas.set_owner_name(owner_name)
-            marks = self._landmarks.get(robot_id, []) if show_marks else []
             origins = ((owner_name, robot_center, "#74c7ec"),) if robot_center is not None else ()
-            self._mark_canvas.set_cloud(points, landmarks=marks, origins=origins)
+            self._mark_canvas.set_cloud(points, landmarks=marks, origins=origins,
+                                        landmark_name=peer_name)
             self._mark_number.setMaximum(len(marks) + 1)
         self._update_comparison_view()
         self._mark_robot_combo.setEnabled(not self._active_robot_ids and not motion_active
@@ -749,7 +779,8 @@ class MappingDialog(QDialog):
                 name=self._robot_name(robot_id),
                 points=sampling.pop("point_count") if sampling is not None else 0,
                 frame=getattr(cloud, "coordinate_frame", None),
-                markers=len(self._landmarks.get(robot_id, ())),
+                markers=sum(len(points) for (owner, _), points in self._landmarks.items()
+                            if owner == robot_id),
             )
             if sampling is not None:
                 details["sampling"] = sampling
@@ -1031,11 +1062,13 @@ class MappingDialog(QDialog):
                     motion.attempt, motion.stage, message)
 
     def _on_landmark_clicked(self, x, y, z):
-        if (self._preview_ids or self._selected_pair() is None or self._motion is not None
+        pair = self._selected_pair()
+        if (self._preview_ids or pair is None or self._motion is not None
                 or self._alignment_future is not None or self._active_robot_ids):
             return
-        robot_id = self._display_robot_id()
-        marks = self._landmarks.setdefault(robot_id, [])
+        key = self._display_landmark_key(pair)
+        robot_id, peer_id = key
+        marks = self._landmarks.setdefault(key, [])
         index = self._mark_number.value() - 1
         replaced = index < len(marks)
         if not replaced:
@@ -1043,36 +1076,44 @@ class MappingDialog(QDialog):
         else:
             marks[index] = (x, y, z)
         self._update_mark_views()
-        logger.debug("pointcloud_marker_set device=%s number=%d replaced=%s count=%d",
-                     robot_id, index + 1, replaced, len(marks))
-        self._status.setText(tr("{name} 已更新标记 {number}",
-                                name=self._mark_canvas._owner_name, number=index + 1))
+        logger.debug("pointcloud_marker_set device=%s peer=%s number=%d replaced=%s count=%d",
+                     robot_id, peer_id, index + 1, replaced, len(marks))
+        self._status.setText(tr("{name} 点云已更新标记 {number}（对应 {peer}）",
+                                name=self._robot_name(robot_id), peer=self._robot_name(peer_id),
+                                number=index + 1))
 
     def _clear_current_landmarks(self):
-        if not self._mark_clear_btn.isEnabled():
+        pair = self._selected_pair()
+        if pair is None or not self._mark_clear_btn.isEnabled():
             return
-        robot_id = self._display_robot_id()
-        logger.debug("pointcloud_markers_cleared device=%s count=%d",
-                     robot_id, len(self._landmarks.get(robot_id, ())))
-        self._landmarks[robot_id] = []
+        key = self._display_landmark_key(pair)
+        marks = self._landmarks.pop(key, ())
+        logger.debug("pointcloud_markers_cleared device=%s peer=%s count=%d",
+                     *key, len(marks))
         self._update_mark_views()
 
     @property
     def manual_landmarks(self):
-        return {robot_id: tuple(points) for robot_id, points in self._landmarks.items()}
+        pair = self._selected_pair()
+        if pair is None:
+            return {}
+        return {key[0]: tuple(self._landmarks[key]) for key in (pair, pair[::-1])
+                if key in self._landmarks}
 
     def set_manual_landmarks(self, robot_id: str, points) -> None:
-        """Set approximate corresponding XYZ points for scripted or test workflows."""
-        if robot_id not in self._capture_maps:
+        """Set corresponding XYZ points on one side of the selected pair."""
+        pair = self._selected_pair()
+        if pair is None or robot_id not in pair:
             raise KeyError(robot_id)
+        key = pair if robot_id == pair[0] else pair[::-1]
         values = np.asarray(points, dtype=np.float64)
         if values.size == 0:
-            self._landmarks[robot_id] = []
+            self._landmarks.pop(key, None)
             self._update_mark_views()
             return
         if values.ndim != 2 or values.shape[1] != 3 or not np.isfinite(values).all():
             raise ValueError("landmarks must have shape (N, 3) with finite values")
-        self._landmarks[robot_id] = [tuple(float(value) for value in row) for row in values]
+        self._landmarks[key] = [tuple(float(value) for value in row) for row in values]
         if robot_id == self._display_robot_id():
             self._update_mark_views()
 
@@ -1109,8 +1150,8 @@ class MappingDialog(QDialog):
         pair = self._selected_pair()
         if pair is None:
             return
-        source_marks = self._landmarks.get(pair[1], ())
-        target_marks = self._landmarks.get(pair[0], ())
+        source_marks = self._landmarks.get(pair[::-1], ())
+        target_marks = self._landmarks.get(pair, ())
         candidate = self._pair_candidate
         if self._pair_from_motion and candidate is not None and candidate[:2] == pair:
             self._start_pair_alignment(pair, candidate[2], seed_kind="motion")
@@ -1153,6 +1194,8 @@ class MappingDialog(QDialog):
         else:
             self._pair_refined = False
         solver = refine_planar_alignment if initial is not None else estimate_planar_candidates
+        if initial is None and (centers := self._pair_robot_centers(pair)) is not None:
+            solver = partial(solver, robot_centers=centers)
         args = (source, target, initial) if initial is not None else (source, target)
         self._status.setText(tr("正在对比 {reference} 与 {current} 的点云…",
                                 reference=self._robot_name(pair[0]),
@@ -1262,9 +1305,11 @@ class MappingDialog(QDialog):
         self._candidate_combo.clear()
         if len(poses) > 1:
             for index, pose in enumerate(poses, 1):
+                offset = self._pair_center_offset(pair, pose)
+                x, y = pose[:2] if offset is None else offset[:2]
                 self._candidate_combo.addItem(tr(
                     "候选 {n} · X {x:.2f} m · Y {y:.2f} m · {yaw:.0f}°",
-                    n=index, x=pose[0], y=pose[1], yaw=math.degrees(pose[3])))
+                    n=index, x=x, y=y, yaw=math.degrees(pose[3])))
         self._candidate_combo.blockSignals(False)
 
     def _choose_pair_option(self, index):
@@ -1286,6 +1331,12 @@ class MappingDialog(QDialog):
             result = future.result()
             if kind in ("pair", "refine"):
                 poses = result if kind == "pair" else ((result,) if result is not None else ())
+                centers = self._pair_robot_centers(context)
+                if centers is not None:
+                    separated = tuple(pose for pose in poses if go2_centers_separated(pose, *centers))
+                    if len(separated) < len(poses):
+                        logger.info("pointcloud_alignment_rejected attempt=%s reason=overlapping_bodies", attempt)
+                        poses = separated
                 self._archive_pair_attempt(kind, context, attempt, seed, seed_kind, poses)
                 if self._calibration_connection_changed(context):
                     self._set_pair_options()
@@ -1310,10 +1361,14 @@ class MappingDialog(QDialog):
                     if kind == "refine":
                         self._status.setText(tr("精配准已完成，等待确认本组配准"))
                     else:
-                        self._status.setText(tr(
-                            "{name} 的估算位置 X {x:.2f} m，Y {y:.2f} m，Z {z:.2f} m，航向 {yaw:.1f}°",
-                            name=self._robot_name(context[1]), x=pose[0], y=pose[1],
-                            z=pose[2], yaw=math.degrees(pose[3])))
+                        offset = self._pair_center_offset(context, pose)
+                        if offset is None:
+                            self._status.setText(tr("已估算点云配准，未获取两台设备的机身中心"))
+                        else:
+                            self._status.setText(tr(
+                                "{name} 相对 {reference} 的机身中心 ΔX {x:.2f} m，ΔY {y:.2f} m，ΔZ {z:.2f} m",
+                                name=self._robot_name(context[1]), reference=self._robot_name(context[0]),
+                                x=offset[0], y=offset[1], z=offset[2]))
             elif kind == "motion":
                 pair, maps, estimate_attempt = context
                 if not self._motion_pair_connected(pair):
@@ -1321,6 +1376,10 @@ class MappingDialog(QDialog):
                     logger.info("pointcloud_motion_discarded attempt=%s reason=connection_changed", attempt)
                     self._update_mark_views()
                     return True
+                centers = self._pair_robot_centers(pair, maps)
+                if result is not None and centers is not None and not go2_centers_separated(result, *centers):
+                    logger.info("pointcloud_alignment_rejected attempt=%s reason=overlapping_bodies", attempt)
+                    result = None
                 logger.info("pointcloud_motion_resolved attempt=%s estimate=%s pair=%r pose=%r",
                             attempt, estimate_attempt, pair, result)
                 self._get_calibration_archive().submit(
@@ -1367,7 +1426,8 @@ class MappingDialog(QDialog):
             f"{kind}-{attempt}", clouds,
             dict(reference=target, source=source, seed=seed, seed_kind=seed_kind,
                  candidates=poses, devices=self._cloud_summary(pair),
-                 landmarks={rid: tuple(self._landmarks.get(rid, ())) for rid in pair}),
+                 landmarks={key[0]: tuple(self._landmarks.get(key, ()))
+                            for key in (pair, pair[::-1])}),
             poses=transforms)
 
     def _update_comparison_view(self):
@@ -1705,7 +1765,7 @@ class MappingDialog(QDialog):
         self._invalidate_alignment()
         self._map = PointCloudMap(points=synthetic_demo(2600, seed=7))
         self._capture_maps = {"offline": self._map}
-        self._landmarks = {"offline": []}
+        self._landmarks.clear()
         self._mark_canvas.set_marking(True)
         self._mark_robot_combo.blockSignals(True)
         self._mark_robot_combo.clear()
@@ -1730,7 +1790,7 @@ class MappingDialog(QDialog):
         self._invalidate_alignment()
         self._map = imported
         self._capture_maps = {"imported": self._map}
-        self._landmarks = {"imported": []}
+        self._landmarks.clear()
         self._mark_canvas.set_marking(True)
         self._mark_robot_combo.blockSignals(True)
         self._mark_robot_combo.clear()
