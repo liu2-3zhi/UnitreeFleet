@@ -197,6 +197,46 @@ class LidarCaptureTests(unittest.TestCase):
         self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
         self.assertEqual(restarted.snapshot().tolist(), [[1.0, 2.0, 8.0]])
 
+    def test_capture_accepts_frames_when_source_stamp_has_only_second_precision(self):
+        self.manager.start_lidar_capture(self.robot.id).result(timeout=2)
+        time.sleep(0.01)
+        point_map = self.manager._lidar_sessions[self.robot.id]["map"]
+        callback = self.robot.conn.datachannel.pub_sub.subscriptions[
+            "rt/utlidar/voxel_map_compressed"]
+
+        for z in (1.0, 2.0, 3.0):
+            callback({"data": {"frame_id": "odom", "stamp": 1795928000.0,
+                               "data": {"points": [[0.0, 0.0, z]]}}})
+
+        self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
+
+        self.assertEqual(point_map.point_count, 3)
+        self.assertEqual(point_map.capture_metadata["source_frames"], 3)
+
+    def test_capture_tracks_robot_center_behind_lidar_pose(self):
+        from math import pi
+
+        self.manager.start_lidar_capture(self.robot.id).result(timeout=2)
+        time.sleep(0.01)
+        pub = self.robot.conn.datachannel.pub_sub
+        pose_topic = "rt/utlidar/robot_pose"
+        pub.subscriptions[pose_topic]({
+            "data": {"frame_id": "odom", "position": [1.0, 2.0, 0.5],
+                     "imu_state": {"rpy": [0.0, 0.0, pi / 2]}}
+        })
+        pub.subscriptions["rt/utlidar/voxel_map_compressed"]({
+            "data": {"frame_id": "odom", "stamp": 1795928000.0,
+                     "data": {"points": [[0.0, 0.0, 0.0]]}}
+        })
+        point_map = self.manager._lidar_sessions[self.robot.id]["map"]
+        self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
+
+        center = point_map.capture_metadata["last"]["robot_center"]
+        self.assertAlmostEqual(center[0], 1.0)
+        self.assertAlmostEqual(center[1], 2.0 - 0.28945)
+        self.assertEqual(center[2], 0.5)
+        self.assertNotIn(pose_topic, pub.subscriptions)
+
     def test_stop_during_start_cancels_partial_capture_setup(self):
         self.robot.conn = _DelayedConnection()
         previous_decoder = self.robot.conn.datachannel.decoder

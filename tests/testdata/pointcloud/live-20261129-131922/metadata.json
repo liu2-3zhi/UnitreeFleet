@@ -1,0 +1,115 @@
+{
+  "captured_at": "2026-11-29T13:19:22.092705+08:00",
+  "profile": "三只",
+  "placement": "宇凡的在前，学校的在后，学校的头朝向宇凡的尾部，竖直摆放；两台之间有轻微偏差",
+  "motion_commands_sent": false,
+  "capture_seconds": 10.078,
+  "devices": {
+    "宇凡的": {
+      "file": "宇凡的.pcd",
+      "point_count": 25820,
+      "stats": {
+        "point_count": 25820,
+        "max_points": null,
+        "cap_reached": false,
+        "dropped_points": 0,
+        "voxel_size": null
+      },
+      "coordinate_frame": "odom",
+      "capture_metadata": {
+        "first": {
+          "frame": "odom",
+          "source_frame_id": "odom",
+          "stamp": 1795930000.0,
+          "clock": "unix",
+          "source_ns": 1795930000000000000,
+          "received_monotonic": 2258.859,
+          "captured_monotonic": 2258.858999967575,
+          "pose": null,
+          "resolution_m": 0.05,
+          "robot_center": [
+            -0.24502461876177792,
+            0.031192184621110036,
+            0.313022
+          ]
+        },
+        "last": {
+          "frame": "odom",
+          "source_frame_id": "odom",
+          "stamp": 1795930000.0,
+          "clock": null,
+          "source_ns": null,
+          "received_monotonic": 2268.718,
+          "captured_monotonic": 2268.718,
+          "pose": null,
+          "resolution_m": 0.05,
+          "robot_center": [
+            -0.24477593946936668,
+            0.030788624072326437,
+            0.313009
+          ]
+        },
+        "source_frames": 77,
+        "source_resolutions_m": [
+          0.05
+        ]
+      },
+      "robot_center": [
+        -0.24477593946936668,
+        0.030788624072326437,
+        0.313009
+      ]
+    },
+    "学校的": {
+      "file": "学校的.pcd",
+      "point_count": 27148,
+      "stats": {
+        "point_count": 27148,
+        "max_points": null,
+        "cap_reached": false,
+        "dropped_points": 0,
+        "voxel_size": null
+      },
+      "coordinate_frame": "odom",
+      "capture_metadata": {
+        "first": {
+          "frame": "odom",
+          "source_frame_id": "odom",
+          "stamp": 1795930000.0,
+          "clock": "unix",
+          "source_ns": 1795930000000000000,
+          "received_monotonic": 2258.75,
+          "captured_monotonic": 2258.75,
+          "pose": null,
+          "resolution_m": 0.05,
+          "robot_center": null
+        },
+        "last": {
+          "frame": "odom",
+          "source_frame_id": "odom",
+          "stamp": 1795930000.0,
+          "clock": null,
+          "source_ns": null,
+          "received_monotonic": 2268.765,
+          "captured_monotonic": 2268.765,
+          "pose": null,
+          "resolution_m": 0.05,
+          "robot_center": [
+            0.04658741565180288,
+            0.4951145894109047,
+            0.312337
+          ]
+        },
+        "source_frames": 78,
+        "source_resolutions_m": [
+          0.05
+        ]
+      },
+      "robot_center": [
+        0.04658741565180288,
+        0.4951145894109047,
+        0.312337
+      ]
+    }
+  }
+}

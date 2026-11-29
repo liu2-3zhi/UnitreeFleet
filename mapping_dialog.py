@@ -53,6 +53,41 @@ _CYCLE_TRANSLATION_TOLERANCE_M = 0.15
 _CYCLE_HEADING_TOLERANCE_DEG = 5.0
 
 
+def _robot_center_xyz(value):
+    """Return a finite body-center XYZ tuple from a ROBOTODOM payload."""
+    if value is None:
+        return None
+    try:
+        values = tuple(float(item) for item in value)
+    except (TypeError, ValueError):
+        return None
+    if len(values) < 3 or not all(math.isfinite(item) for item in values[:3]):
+        return None
+    return values[:3]
+
+
+def _metadata_robot_center(metadata):
+    """Extract the latest trusted body center from capture/preview metadata."""
+    if not isinstance(metadata, dict):
+        return None
+    center = _robot_center_xyz(metadata.get("robot_center"))
+    if center is not None:
+        return center
+    last = metadata.get("last")
+    if isinstance(last, dict):
+        center = _robot_center_xyz(last.get("robot_center"))
+        if center is not None:
+            return center
+    frames = metadata.get("frames")
+    if isinstance(frames, (list, tuple)):
+        for frame in reversed(frames):
+            if isinstance(frame, dict):
+                center = _robot_center_xyz(frame.get("robot_center"))
+                if center is not None:
+                    return center
+    return None
+
+
 @dataclass(frozen=True)
 class _ScanAlignment:
     reference: str
@@ -205,8 +240,7 @@ class GroundCloudCanvas(_PreviewSurface):
             painter.drawText(x + 7, y - 6, label)
 
         self._draw_height_scale(painter, height_range)
-        origins = self._origins or ((self._owner_name, _IDENTITY_POSE[:3], "#74c7ec"),)
-        for index, (name, xyz, color) in enumerate(origins):
+        for index, (name, xyz, color) in enumerate(self._origins):
             origin = self._project([xyz], radius)[0][0]
             ox, oy = round(float(origin[0])), round(float(origin[1]))
             painter.setPen(QPen(QColor("#e6f7ff"), 1))
@@ -608,6 +642,16 @@ class MappingDialog(QDialog):
             return reference_id
         return self._mark_robot_id
 
+    @staticmethod
+    def _map_robot_center(point_map):
+        if point_map is None:
+            return None
+        return _metadata_robot_center(getattr(point_map, "capture_metadata", None))
+
+    @staticmethod
+    def _frame_robot_center(frame):
+        return _robot_center_xyz(getattr(frame, "robot_center", None))
+
     def _invalidate_alignment(self):
         if self._motion is not None:
             self._request_motion_stop()
@@ -626,6 +670,7 @@ class MappingDialog(QDialog):
     def _update_mark_views(self):
         robot_id = self._marking_robot_id()
         points = np.empty((0, 3))
+        robot_center = None
         if not robot_id:
             self._mark_title.setText(tr("当前设备三维点云，点击两处相同地面特征"))
             self._mark_canvas.set_owner_name("")
@@ -636,16 +681,19 @@ class MappingDialog(QDialog):
             point_map = (self._scan_maps if scanning else self._capture_maps).get(robot_id)
             if self._preview_ids:
                 if robot_id in self._preview_frames:
-                    points = self._preview_frames[robot_id][0]
+                    points, frame = self._preview_frames[robot_id]
+                    robot_center = self._frame_robot_center(frame)
             elif point_map:
                 points = point_map.snapshot()
+                robot_center = self._map_robot_center(point_map)
             owner_name = (self._mark_robot_combo.currentText() if robot_id == self._mark_robot_id
                           else self._reference_combo.currentText())
             self._mark_title.setText(tr("设备 {name} 的三维点云，点击相同地面特征",
                                         name=owner_name))
             self._mark_canvas.set_owner_name(owner_name)
             marks = self._landmarks.get(robot_id, []) if not self._preview_ids else []
-            self._mark_canvas.set_cloud(points, landmarks=marks)
+            origins = ((owner_name, robot_center, "#74c7ec"),) if robot_center is not None else ()
+            self._mark_canvas.set_cloud(points, landmarks=marks, origins=origins)
             self._mark_number.setMaximum(len(marks) + 1)
         self._update_comparison_view()
         motion_active = self._motion is not None
@@ -1358,10 +1406,17 @@ class MappingDialog(QDialog):
         reference_points = self._capture_maps[reference_id].snapshot()
         source = self._capture_maps[robot_id].snapshot()
         estimate_name = tr("{name}（估算）", name=current_name) if estimated else current_name
+        origins = []
+        reference_center = self._map_robot_center(self._capture_maps[reference_id])
+        if reference_center is not None:
+            origins.append((reference_name, reference_center, "#74c7ec"))
+        source_center = self._map_robot_center(self._capture_maps[robot_id])
+        if source_center is not None:
+            aligned_center = transform_points([source_center], correction)[0]
+            origins.append((estimate_name, aligned_center, "#f38ba8"))
         self._comparison_canvas.set_cloud(
             reference_points, overlay=transform_points(source, correction),
-            origins=((reference_name, _IDENTITY_POSE[:3], "#74c7ec"),
-                     (estimate_name, correction[:3], "#f38ba8")))
+            origins=origins)
 
     def _clear_comparison(self):
         self._comparison_title.setText(tr("三维配准对比"))

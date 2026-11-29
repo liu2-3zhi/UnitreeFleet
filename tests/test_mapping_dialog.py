@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import QApplication
 
 from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotManager
 from lidar_frames import LidarFrameMetadata
-from lidar_mapping import PointCloudMap
+from lidar_mapping import PointCloudMap, transform_points
 from mapping_dialog import GroundCloudCanvas, MappingDialog
 
 
@@ -298,7 +298,8 @@ class MappingDialogTests(unittest.TestCase):
     def test_ground_cloud_canvas_renders_origin_at_center_and_supports_orbit(self):
         canvas = GroundCloudCanvas()
         canvas.resize(320, 240)
-        canvas.set_cloud(np.array([[1.0, 0.0, 0.0]]))
+        canvas.set_cloud(np.array([[1.0, 0.0, 0.0]]),
+                         origins=(("Go2", (0.0, 0.0, 0.0), "#74c7ec"),))
         canvas.show()
         self.app.processEvents()
 
@@ -316,6 +317,26 @@ class MappingDialogTests(unittest.TestCase):
         self.assertNotEqual(canvas._yaw, 0.0)
         self.assertFalse(np.allclose(initial, rotated))
         canvas.close()
+
+    def test_ground_cloud_canvas_does_not_invent_device_center_without_pose(self):
+        canvas = GroundCloudCanvas()
+        canvas.set_cloud(np.array([[1.0, 0.0, 0.0]]))
+
+        self.assertEqual(canvas._origins, ())
+
+    def test_mark_view_uses_captured_robot_body_center(self):
+        self._add_mock_robot("go2-a", "设备甲")
+        self.dialog._target_rows["go2-a"][0].setChecked(True)
+        point_map = PointCloudMap(points=[(1.0, 0.0, 0.0)])
+        point_map.capture_metadata = {
+            "last": {"robot_center": (0.42, -0.13, 0.08, 0.7)}
+        }
+        self.dialog._capture_maps = {"go2-a": point_map}
+
+        self.dialog._update_mark_views()
+
+        self.assertEqual(self.dialog._mark_canvas._origins,
+                         (("设备甲", (0.42, -0.13, 0.08), "#74c7ec"),))
 
     def test_three_robot_landmark_and_comparison_views_show_device_names(self):
         self._add_mock_robot("go2-a", "设备甲")
@@ -348,6 +369,12 @@ class MappingDialogTests(unittest.TestCase):
             robot_id: PointCloudMap(voxel_size=None, points=[(0, 0, 0), (1, 1, 1)])
             for robot_id in ("a", "b", "c")
         }
+        dialog._capture_maps["a"].capture_metadata = {
+            "last": {"robot_center": (0.2, 0.1, 0.0, 0.0)}}
+        dialog._capture_maps["b"].capture_metadata = {
+            "last": {"robot_center": (0.4, 0.3, 0.0, 0.0)}}
+        dialog._capture_maps["c"].capture_metadata = {
+            "last": {"robot_center": (0.7, -0.1, 0.0, 0.0)}}
         for cloud in dialog._capture_maps.values():
             cloud.coordinate_frame = "odom"
         dialog._update_mark_views()
@@ -363,8 +390,11 @@ class MappingDialogTests(unittest.TestCase):
                 dialog._poll_alignment()
                 origins = dialog._comparison_canvas._origins
                 self.assertIn(self.manager.robots[source].display_name, origins[1][0])
-                self.assertEqual(origins[0][1], (0.0, 0.0, 0.0))
-                self.assertEqual(origins[1][1], pose[:3])
+                reference_center = dialog._capture_maps[target].capture_metadata["last"]["robot_center"]
+                source_center = dialog._capture_maps[source].capture_metadata["last"]["robot_center"]
+                expected_source_center = transform_points([source_center[:3]], pose)[0]
+                np.testing.assert_allclose(origins[0][1], reference_center[:3])
+                np.testing.assert_allclose(origins[1][1], expected_source_center)
                 self.assertFalse(dialog._confirm_pair_btn.isEnabled())
                 self.assertIsNone(self.manager.ground_alignment)
                 with patch("mapping_dialog.refine_planar_alignment", return_value=pose) as refine:
@@ -529,6 +559,8 @@ class MappingDialogTests(unittest.TestCase):
             self.dialog._target_rows[robot_id][0].setChecked(True)
         dialog = self.dialog
         dialog._capture_maps = {rid: PointCloudMap(points=[(0, 0, 0)]) for rid in ("a", "b")}
+        for cloud in dialog._capture_maps.values():
+            cloud.capture_metadata = {"last": {"robot_center": (0.0, 0.0, 0.0, 0.0)}}
         dialog._update_mark_views()
         poses = ((1.0, 2.0, 0.0, 0.0), (2.0, 4.0, 0.0, 0.1))
         with patch("mapping_dialog.estimate_planar_candidates", return_value=poses):
@@ -536,9 +568,9 @@ class MappingDialogTests(unittest.TestCase):
             dialog._alignment_future.result(timeout=3)
             dialog._poll_alignment()
         self.assertEqual(dialog._candidate_combo.count(), 2)
-        self.assertEqual(dialog._comparison_canvas._origins[1][1], poses[0][:3])
+        np.testing.assert_allclose(dialog._comparison_canvas._origins[1][1], poses[0][:3])
         dialog._candidate_combo.setCurrentIndex(1)
-        self.assertEqual(dialog._comparison_canvas._origins[1][1], poses[1][:3])
+        np.testing.assert_allclose(dialog._comparison_canvas._origins[1][1], poses[1][:3])
         self.assertFalse(dialog._apply_alignment_btn.isEnabled())
         with patch("mapping_dialog.refine_planar_alignment", side_effect=[None, poses[1]]) as refine:
             dialog._compare_btn.click()

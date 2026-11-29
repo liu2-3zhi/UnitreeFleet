@@ -1,0 +1,89 @@
+{
+  "captured_at": "2026-11-29T13:14:30.349552+08:00",
+  "profile": "三只",
+  "devices": {
+    "宇凡的": {
+      "file": "宇凡的.pcd",
+      "point_count": 24454,
+      "stats": {
+        "point_count": 24454,
+        "max_points": null,
+        "cap_reached": false,
+        "dropped_points": 0,
+        "voxel_size": null
+      },
+      "coordinate_frame": "odom",
+      "capture_metadata": {
+        "first": {
+          "frame": "odom",
+          "source_frame_id": "odom",
+          "stamp": 1795929000.0,
+          "clock": "unix",
+          "source_ns": 1795929000000000000,
+          "received_monotonic": 1965.015,
+          "captured_monotonic": 1965.015,
+          "pose": null,
+          "resolution_m": 0.05
+        },
+        "last": {
+          "frame": "odom",
+          "source_frame_id": "odom",
+          "stamp": 1795929000.0,
+          "clock": null,
+          "source_ns": null,
+          "received_monotonic": 1976.968,
+          "captured_monotonic": 1976.968,
+          "pose": null,
+          "resolution_m": 0.05
+        },
+        "source_frames": 93,
+        "source_resolutions_m": [
+          0.05
+        ]
+      }
+    },
+    "学校的": {
+      "file": "学校的.pcd",
+      "point_count": 26432,
+      "stats": {
+        "point_count": 26432,
+        "max_points": null,
+        "cap_reached": false,
+        "dropped_points": 0,
+        "voxel_size": null
+      },
+      "coordinate_frame": "odom",
+      "capture_metadata": {
+        "first": {
+          "frame": "odom",
+          "source_frame_id": "odom",
+          "stamp": 1795929000.0,
+          "clock": "unix",
+          "source_ns": 1795929000000000000,
+          "received_monotonic": 1965.062,
+          "captured_monotonic": 1965.062,
+          "pose": null,
+          "resolution_m": 0.05
+        },
+        "last": {
+          "frame": "odom",
+          "source_frame_id": "odom",
+          "stamp": 1795929000.0,
+          "clock": null,
+          "source_ns": null,
+          "received_monotonic": 1977.031,
+          "captured_monotonic": 1977.031,
+          "pose": null,
+          "resolution_m": 0.05
+        },
+        "source_frames": 93,
+        "source_resolutions_m": [
+          0.05
+        ]
+      }
+    }
+  },
+  "placement": "宇凡的在前，学校的在后，学校的头朝向宇凡的尾部，竖直摆放；两台之间有轻微偏差",
+  "motion_commands_sent": false,
+  "capture_seconds": 12.078
+}

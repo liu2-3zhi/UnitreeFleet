@@ -21,6 +21,7 @@ import time
 import uuid
 import wave
 from concurrent.futures import Future
+from dataclasses import replace
 from io import BytesIO
 from itertools import count
 from typing import Dict, Iterable, List, Optional
@@ -1653,7 +1654,7 @@ class RobotManager(QObject):
 
     async def _start_lidar_capture_async(self, robot_id: str, map_obj=None,
                                          map_pose=None, _preview_only: bool = False):
-        from lidar_mapping import PointCloudMap, parse_native_lidar_message
+        from lidar_mapping import PointCloudMap, parse_native_lidar_message, parse_pose_message
 
         while (transition := self._lidar_starting.get(robot_id)
                or self._lidar_stopping.get(robot_id)) is not None:
@@ -1702,6 +1703,9 @@ class RobotManager(QObject):
             "last_emit": 0.0,
             "previous_decoder": getattr(datachannel, "decoder", None),
             "on_lidar": None,
+            "on_robot_pose": None,
+            "robot_center": None,
+            "robot_pose_frame": None,
             "frame_id": None,
             "discarded_frames": 0,
             "frame_change_reported": False,
@@ -1732,6 +1736,16 @@ class RobotManager(QObject):
                 if metadata is None:
                     logger.debug("[%s] Dropped replayed LiDAR stamp %r", robot.name, parsed.get("stamp"))
                     return
+                if (session["robot_center"] is None and metadata.pose is not None
+                        and session["robot_pose_frame"] in (None, frame_id)):
+                    x, y, z, yaw = metadata.pose
+                    session["robot_center"] = (
+                        x - _GO2_LIDAR_FORWARD_OFFSET_M * math.cos(yaw),
+                        y - _GO2_LIDAR_FORWARD_OFFSET_M * math.sin(yaw),
+                        z,
+                    )
+                if session["robot_center"] is not None:
+                    metadata = replace(metadata, robot_center=session["robot_center"])
                 if metadata.resolution_m != session["last_resolution_m"]:
                     session["last_resolution_m"] = metadata.resolution_m
                     logger.info("[%s] LiDAR source resolution_m=%r frame=%s",
@@ -1795,7 +1809,34 @@ class RobotManager(QObject):
             except Exception as exc:
                 logger.debug("[%s] LiDAR 帧解析失败：%s", robot.name, exc)
 
+        def on_robot_pose(message):
+            if (self._lidar_sessions.get(robot_id) is not session
+                    or self._robots.get(robot_id) is not robot or robot.conn is not conn):
+                return
+            try:
+                pose = parse_pose_message(message)
+                if pose is None:
+                    return
+                payload = message.get("data", message)
+                header = payload.get("header", {}) if isinstance(payload, dict) else {}
+                frame = payload.get("frame_id") if isinstance(payload, dict) else None
+                frame = frame or (header or {}).get("frame_id") or "odom"
+                frame = str(frame).strip().lower()
+                if (frame not in {"odom", "map", "world"}
+                        or session["frame_id"] not in (None, frame)):
+                    return
+                x, y, z, yaw = pose
+                session["robot_center"] = (
+                    x - _GO2_LIDAR_FORWARD_OFFSET_M * math.cos(yaw),
+                    y - _GO2_LIDAR_FORWARD_OFFSET_M * math.sin(yaw),
+                    z,
+                )
+                session["robot_pose_frame"] = frame
+            except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+                return
+
         session["on_lidar"] = on_lidar
+        session["on_robot_pose"] = on_robot_pose
         stream_started = False
         self._lidar_starting[robot_id] = asyncio.current_task()
         try:
@@ -1818,6 +1859,7 @@ class RobotManager(QObject):
                 raise RuntimeError(_t("雷达数据已被其它采集会话占用"))
 
             self._lidar_sessions[robot_id] = session
+            self._add_shared_topic_callback(pub, RTC_TOPIC["ROBOTODOM"], on_robot_pose)
             pub.publish_without_callback(RTC_TOPIC["ULIDAR_SWITCH"], "on")
             stream_started = True
             pub.subscribe(lidar_topic, on_lidar)
@@ -1842,6 +1884,7 @@ class RobotManager(QObject):
                     logger.debug("关闭雷达数据流失败：%s", exc)
             if conn.datachannel is datachannel:
                 datachannel.decoder = session["previous_decoder"]
+            self._remove_shared_topic_callback(pub, RTC_TOPIC["ROBOTODOM"], on_robot_pose)
             if session["traffic_saving_disabled"]:
                 try:
                     await asyncio.wait_for(datachannel.disableTrafficSaving(False), timeout=1.0)
@@ -1909,6 +1952,8 @@ class RobotManager(QObject):
                             "点云预览已停止" if session["preview_only"] else "三维采集已停止",
                             session["frames"], session["points"])
             finally:
+                self._remove_shared_topic_callback(
+                    pub, RTC_TOPIC["ROBOTODOM"], session.get("on_robot_pose"))
                 self._lidar_stopping.pop(robot_id, None)
 
     def g1_ids_among(self, robot_ids: List[str]) -> List[str]:

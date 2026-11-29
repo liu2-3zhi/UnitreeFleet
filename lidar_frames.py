@@ -49,6 +49,30 @@ def _source_time(raw):
     return ("unix" if seconds >= _UNIX_START else "device"), source_ns
 
 
+def _source_stamp_resolution_ns(raw):
+    """Return the timestamp precision when it can be inferred from the wire value."""
+    if isinstance(raw, Mapping):
+        # A ROS-style nanosecond field carries nanosecond precision even when
+        # its current value happens to be zero. A seconds-only mapping does not.
+        if any(key in raw for key in ("nanosec", "nsec", "nsecs")):
+            return 1
+        return _NANOSECONDS
+    try:
+        value = _number(raw)
+        for divisor in (1000, 1000000, _NANOSECONDS):
+            seconds = value / divisor
+            if _UNIX_START <= seconds < _UNIX_END:
+                value = seconds
+                break
+        fractional = abs(value) % 1
+        if not fractional:
+            return _NANOSECONDS
+        exponent = fractional.normalize().as_tuple().exponent
+        return max(1, int((Decimal(10) ** exponent) * _NANOSECONDS))
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
+
+
 @dataclass(frozen=True)
 class LidarFrameMetadata:
     frame_id: str
@@ -61,6 +85,7 @@ class LidarFrameMetadata:
     connection: object
     source_frame_id: str | None = None
     resolution_m: float | None = None
+    robot_center: tuple[float, float, float] | None = None
 
     def diagnostics(self):
         return {
@@ -73,6 +98,7 @@ class LidarFrameMetadata:
             "captured_monotonic": self.captured_monotonic,
             "pose": self.pose,
             "resolution_m": self.resolution_m,
+            "robot_center": self.robot_center,
         }
 
 
@@ -92,6 +118,15 @@ class LidarSourceClock:
         domain, source_ns = source_time
         previous = self._latest.get(domain)
         if previous is not None and source_ns <= previous[0]:
+            # Some Unitree firmware versions expose only whole-second stamps.
+            # Frames received within that second are still new sensor samples,
+            # so use transport time for freshness while keeping strict replay
+            # filtering for timestamps with sub-second precision.
+            precision_ns = _source_stamp_resolution_ns(stamp)
+            if source_ns == previous[0] and precision_ns is not None and precision_ns >= 100_000_000:
+                return LidarFrameMetadata(
+                    frame_id, deepcopy(stamp), None, None, received, received, pose, connection,
+                    source_frame_id, resolution_m)
             return None
         source_seconds = source_ns / _NANOSECONDS
         offset = received - source_seconds
