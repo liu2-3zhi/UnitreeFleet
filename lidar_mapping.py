@@ -926,7 +926,8 @@ def estimate_planar_candidates(
     Multiple poses represent distinct matches with similar geometric support.
     When supplied, robot_centers are the source and target Go2 body centers in
     their respective cloud frames. For distinct robots, reject overlapping
-    bodies and require the matched surfaces to constrain the candidate.
+    bodies. Matches with insufficient surface constraints can be shown as
+    coarse candidates, subject to the overlap and pose checks below.
     """
     started = time.perf_counter()
     attempt = registration_attempt.get()
@@ -1097,15 +1098,26 @@ def estimate_planar_candidates(
     likelihood_weight = 0.5 if all(item[4] is not None for item in ranked) else 0.0
     ranked.sort(key=lambda item: item[0] + likelihood_weight * (item[4] or 0.0), reverse=True)
     source_anchor = np.array([[*source_center, 0.0]])
+    centers_apart_at_origin = (
+        robot_centers is not None
+        and math.dist(robot_centers[0][:2], robot_centers[1][:2]) >= 1.0
+    )
     distinct = []
     for score, pose, overlap, features, likelihood in ranked:
         center = _transform_points(source_anchor, pose)[0, :2]
         yaw = math.remainder(pose[3], math.tau)
         if any(np.linalg.norm(center - other_center) <= 0.40
                and abs(math.remainder(yaw - other_pose[3], math.tau)) <= math.radians(12)
-               for other_center, other_pose in distinct):
+               for other_center, other_pose, _ in distinct):
             continue
-        distinct.append((center, (*pose[:3], yaw)))
+        # Keep the nearly aligned odometry hypothesis available for preview
+        # when a broad, low-feature scan produces several floor matches.
+        near_origin = (centers_apart_at_origin and bands and overlap >= 0.35
+                       and math.hypot(*pose[:2]) <= 0.25 and abs(yaw) <= math.radians(12))
+        if len(distinct) >= 4 and not near_origin:
+            continue
+        keep_coarse = near_origin or (robot_centers is None and features >= 0.38)
+        distinct.append((center, (*pose[:3], yaw), keep_coarse))
         logger.debug(
             "点云配准候选 attempt=%s candidate=%d score=%.3f overlap=%.3f "
             "feature_overlap=%.3f feature_source=%s distance_likelihood=%s "
@@ -1114,26 +1126,26 @@ def estimate_planar_candidates(
             None if likelihood is None else round(likelihood, 3),
             *pose[:3], math.degrees(yaw),
         )
-        if len(distinct) == 4:
-            break
     precise_distinct = []
-    for center, pose in distinct:
+    coarse_distinct = []
+    for _, pose, keep_coarse in distinct:
         precise_pose = refine_planar_alignment(full_source, full_target, pose)
-        if precise_pose is None or overlaps_bodies(precise_pose):
-            if robot_centers is None:
-                precise_distinct.append(pose)
-            continue
-        precise_distinct.append(precise_pose)
+        if precise_pose is not None and not overlaps_bodies(precise_pose):
+            precise_distinct.append(precise_pose)
+        elif keep_coarse:
+            coarse_distinct.append(pose)
+            logger.info("点云位置估算 attempt=%s coarse_fallback pose=%s", attempt, pose)
+    candidates = (precise_distinct + coarse_distinct)[:4]
     logger.info(
         "点云位置估算 attempt=%s outcome=%s candidates=%d source_points=%d target_points=%d "
         "seeds=%d refined=%d overlap_passed=%d best_score=%.3f overlapping_bodies=%d elapsed_ms=%.1f",
-        attempt, ("rejected_unverified_geometry" if not precise_distinct
-                  else "ambiguous" if len(precise_distinct) > 1 else "unique"), len(precise_distinct),
+        attempt, ("rejected_unverified_geometry" if not candidates
+                  else "ambiguous" if len(candidates) > 1 else "unique"), len(candidates),
         len(source), len(target), seed_count, refined_count, len(refined), best_score,
         overlapping_bodies,
         (time.perf_counter() - started) * 1000,
     )
-    return tuple(precise_distinct)
+    return tuple(candidates)
 
 
 def go2_centers_separated(pose, source_center, target_center):

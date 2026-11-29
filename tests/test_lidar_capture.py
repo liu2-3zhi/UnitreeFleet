@@ -2,6 +2,7 @@ import os
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -245,6 +246,55 @@ class LidarCaptureTests(unittest.TestCase):
         self.assertAlmostEqual(center[1], 2.0 - 0.28945)
         self.assertEqual(center[2], 0.5)
         self.assertNotIn(pose_topic, pub.subscriptions)
+
+    def test_capture_tracks_the_pose_embedded_in_each_cloud(self):
+        point_map = PointCloudMap(voxel_size=None)
+        self.manager.start_lidar_capture(self.robot.id, point_map).result(timeout=2)
+        callback = self.robot.conn.datachannel.pub_sub.subscriptions[
+            "rt/utlidar/voxel_map_compressed"]
+
+        first_pose = {"position": [1.0, 2.0, 0.5], "yaw": 0.0}
+        second_pose = {"position": [2.0, 3.0, 0.5], "yaw": 0.0}
+        for pose in (first_pose, second_pose):
+            callback({"data": {"frame_id": "odom", "pose": pose,
+                               "data": {"points": [[0, 0, 0]]}}})
+
+        first = point_map.capture_metadata["first"]["robot_center"]
+        second = point_map.capture_metadata["last"]["robot_center"]
+        self.assertAlmostEqual(first[0], 1.0 - 0.28945)
+        self.assertAlmostEqual(second[0], 2.0 - 0.28945)
+        self.assertEqual(second[1:], (3.0, 0.5))
+
+        callback({"data": {"frame_id": "odom", "data": {"points": [[0, 0, 0]]}}})
+        self.assertIsNone(point_map.capture_metadata["last"]["robot_center"])
+
+    def test_capture_omits_mismatched_or_stale_robot_pose(self):
+        point_map = PointCloudMap(voxel_size=None)
+        self.manager.start_lidar_capture(self.robot.id, point_map).result(timeout=2)
+        subscriptions = self.robot.conn.datachannel.pub_sub.subscriptions
+        pose_callback = subscriptions["rt/utlidar/robot_pose"]
+        cloud_callback = subscriptions["rt/utlidar/voxel_map_compressed"]
+        cloud = {"data": {"frame_id": "odom", "data": {"points": [[0, 0, 0]]}}}
+
+        with patch("backend.time") as backend_time:
+            start = time.monotonic()
+            backend_time.monotonic.return_value = start
+            pose_callback({"data": {"frame_id": "map", "position": [1, 2, 3], "yaw": 0}})
+            cloud_callback(cloud)
+            mismatched_center = point_map.capture_metadata["last"]["robot_center"]
+
+            pose_callback({"data": {"frame_id": "odom", "position": [4, 5, 6], "yaw": 0}})
+            cloud_callback(cloud)
+            matching_center = point_map.capture_metadata["last"]["robot_center"]
+
+            backend_time.monotonic.return_value = start + 2.0
+            cloud_callback(cloud)
+            stale_center = point_map.capture_metadata["last"]["robot_center"]
+
+        self.assertIsNone(mismatched_center)
+        self.assertAlmostEqual(matching_center[0], 4.0 - 0.28945)
+        self.assertEqual(matching_center[1:], (5.0, 6.0))
+        self.assertIsNone(stale_center)
 
     def test_stop_during_start_cancels_partial_capture_setup(self):
         self.robot.conn = _DelayedConnection()

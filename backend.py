@@ -52,6 +52,7 @@ from precision_motion import (
 
 _PRECISION_TELEMETRY_TIMEOUT = 0.75
 _LIVE_CLOUD_TIMEOUT = 3.0
+_LIDAR_POSE_MAX_AGE_S = 0.5
 _GO2_LIDAR_FORWARD_OFFSET_M = 0.28945
 _precision_request_ids = count(1)
 
@@ -1745,8 +1746,7 @@ class RobotManager(QObject):
             "previous_decoder": getattr(datachannel, "decoder", None),
             "on_lidar": None,
             "on_robot_pose": None,
-            "robot_center": None,
-            "robot_pose_frame": None,
+            "robot_pose_samples": {},
             "frame_id": None,
             "discarded_frames": 0,
             "frame_change_reported": False,
@@ -1784,16 +1784,26 @@ class RobotManager(QObject):
                     session["replayed_frames"] += 1
                     logger.debug("[%s] Dropped replayed LiDAR stamp %r", robot.name, parsed.get("stamp"))
                     return
-                if (session["robot_center"] is None and metadata.pose is not None
-                        and session["robot_pose_frame"] in (None, frame_id)):
-                    x, y, z, yaw = metadata.pose
-                    session["robot_center"] = (
-                        x - _GO2_LIDAR_FORWARD_OFFSET_M * math.cos(yaw),
-                        y - _GO2_LIDAR_FORWARD_OFFSET_M * math.sin(yaw),
-                        z,
-                    )
-                if session["robot_center"] is not None:
-                    metadata = replace(metadata, robot_center=session["robot_center"])
+                world_frame = frame_id in {"odom", "map", "world"}
+                if world_frame:
+                    pose = metadata.pose
+                    sample = session["robot_pose_samples"].get(frame_id)
+                    if pose is None and sample is not None:
+                        pose_received, recent_pose = sample
+                        captured = metadata.captured_monotonic
+                        if captured is None:
+                            captured = now
+                        if (now - pose_received <= _LIDAR_POSE_MAX_AGE_S
+                                and abs(captured - pose_received) <= _LIDAR_POSE_MAX_AGE_S):
+                            pose = recent_pose
+                    if pose is not None:
+                        x, y, z, yaw = pose
+                        center = (
+                            x - _GO2_LIDAR_FORWARD_OFFSET_M * math.cos(yaw),
+                            y - _GO2_LIDAR_FORWARD_OFFSET_M * math.sin(yaw),
+                            z,
+                        )
+                        metadata = replace(metadata, robot_center=center)
                 if metadata.resolution_m != session["last_resolution_m"]:
                     session["last_resolution_m"] = metadata.resolution_m
                     logger.info("[%s] LiDAR source resolution_m=%r frame=%s",
@@ -1813,7 +1823,6 @@ class RobotManager(QObject):
                 if (metadata.captured_monotonic is not None
                         and metadata.captured_monotonic < session["capture_started"]):
                     return
-                world_frame = frame_id in {"odom", "map", "world"}
                 if not world_frame:
                     session["discarded_frames"] += 1
                     if session["discarded_frames"] == 1:
@@ -1871,16 +1880,8 @@ class RobotManager(QObject):
                 frame = payload.get("frame_id") if isinstance(payload, dict) else None
                 frame = frame or (header or {}).get("frame_id") or "odom"
                 frame = str(frame).strip().lower()
-                if (frame not in {"odom", "map", "world"}
-                        or session["frame_id"] not in (None, frame)):
-                    return
-                x, y, z, yaw = pose
-                session["robot_center"] = (
-                    x - _GO2_LIDAR_FORWARD_OFFSET_M * math.cos(yaw),
-                    y - _GO2_LIDAR_FORWARD_OFFSET_M * math.sin(yaw),
-                    z,
-                )
-                session["robot_pose_frame"] = frame
+                if frame in {"odom", "map", "world"}:
+                    session["robot_pose_samples"][frame] = (time.monotonic(), pose)
             except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
                 return
 

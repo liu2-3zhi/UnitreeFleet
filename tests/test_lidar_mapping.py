@@ -244,7 +244,7 @@ class LidarMappingTests(unittest.TestCase):
 
     def test_live_pcd_estimate_with_distinct_robots_rejects_floor_dominated_matches(self):
         root = (Path(__file__).parent / "testdata" / "pointcloud"
-                / "live-20261129-152111-front-school")
+                / "live-20261129-131922")
         devices = json.loads((root / "metadata.json").read_text(encoding="utf-8"))["devices"]
         school, yufan = (devices[name] for name in ("学校的", "宇凡的"))
         school_cloud, yufan_cloud = (PointCloudMap.from_pcd(root / item["file"]).snapshot()
@@ -257,6 +257,27 @@ class LidarMappingTests(unittest.TestCase):
             with self.subTest(centers=centers), self.assertLogs("unitree.mapping.solver") as logs:
                 self.assertEqual(estimate_planar_candidates(source, target, robot_centers=centers), ())
                 self.assertIn("outcome=rejected_unverified_geometry", "\n".join(logs.output))
+
+    def test_estimate_keeps_coarse_pose_for_shared_floor_and_one_wall(self):
+        rng = np.random.default_rng(831)
+        floor = rng.uniform((-3, -2, 0), (3, 2, 0), (2000, 3))
+        wall = rng.uniform((-2.6, 1.8, 0.20), (2.7, 1.8, 1.2), (350, 3))
+        points = np.concatenate((floor, wall))
+        centers = ((-1.6, 0.2, 0.32), (0.0, 0.0, 0.32))
+
+        with self.assertLogs("unitree.mapping.solver") as logs:
+            candidates = estimate_planar_candidates(points, points, robot_centers=centers)
+
+        self.assertEqual(len(candidates), 1)
+        np.testing.assert_allclose(candidates[0], (0, 0, 0, 0), atol=0.05)
+        self.assertIn("coarse_fallback", "\n".join(logs.output))
+
+    def test_estimate_does_not_keep_coarse_pose_for_floor_alone(self):
+        rng = np.random.default_rng(832)
+        floor = rng.uniform((-3, -2, 0), (3, 2, 0), (800, 3))
+        centers = ((-1.6, 0.2, 0.32), (0.0, 0.0, 0.32))
+
+        self.assertEqual(estimate_planar_candidates(floor, floor, robot_centers=centers), ())
 
     def test_distinct_robots_can_be_located_from_shared_surfaces(self):
         rng = np.random.default_rng(30)
