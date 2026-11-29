@@ -1,0 +1,629 @@
+{
+  "stage": "static-capture",
+  "created_at": "2026-11-29T19:12:13.252387+08:00",
+  "clouds": {
+    "宇凡的": {
+      "file": "01-cloud.pcd",
+      "points": 12710,
+      "frame": "odom"
+    },
+    "学校的": {
+      "file": "02-cloud.pcd",
+      "points": 11733,
+      "frame": "odom"
+    }
+  },
+  "metadata": {
+    "devices": {
+      "宇凡的": {
+        "frame": "odom",
+        "frames": 18,
+        "marked_frames": 18,
+        "merged_unique_points": 12710,
+        "last_frame_points": 12270,
+        "center": [
+          -0.2919697493356003,
+          -0.010015508716004574,
+          0.315004
+        ],
+        "frame_diagnostics": [
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": "unix",
+            "source_ns": 1795951000000000000,
+            "received_monotonic": 23435.062,
+            "captured_monotonic": 23435.062,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.29185585210847026,
+              -0.00991741313079027,
+              0.315301
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23435.343,
+            "captured_monotonic": 23435.343,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2918586949824583,
+              -0.009959412346546601,
+              0.315063
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23435.593,
+            "captured_monotonic": 23435.593,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2919311279532446,
+              -0.00998897994610504,
+              0.315108
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23435.843,
+            "captured_monotonic": 23435.843,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.29189112876501727,
+              -0.010000948577235212,
+              0.315122
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23436.109,
+            "captured_monotonic": 23436.109,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.29193566811181065,
+              -0.009970728250899105,
+              0.315303
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23436.359,
+            "captured_monotonic": 23436.359,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.29192852897540805,
+              -0.009985745492010898,
+              0.315119
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23436.625,
+            "captured_monotonic": 23436.625,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2919793023211014,
+              -0.009974197211145204,
+              0.315048
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23436.89,
+            "captured_monotonic": 23436.89,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.29197547016374364,
+              -0.009948744423691315,
+              0.315069
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23437.14,
+            "captured_monotonic": 23437.14,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.29196319349069605,
+              -0.00996744699639299,
+              0.315059
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23437.406,
+            "captured_monotonic": 23437.406,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2920221749127329,
+              -0.010020413012016375,
+              0.315086
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23437.656,
+            "captured_monotonic": 23437.656,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2919796454228702,
+              -0.010054058316023913,
+              0.315316
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23437.921,
+            "captured_monotonic": 23437.921,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.29194062522984,
+              -0.01008084892609662,
+              0.315186
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23438.171,
+            "captured_monotonic": 23438.171,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2919581039983466,
+              -0.010043227300927781,
+              0.315207
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23438.437,
+            "captured_monotonic": 23438.437,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.29198621271161534,
+              -0.010057981613033836,
+              0.315043
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23438.703,
+            "captured_monotonic": 23438.703,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2920336765465972,
+              -0.01002157399499554,
+              0.315072
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23438.968,
+            "captured_monotonic": 23438.968,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2919768067173347,
+              -0.010008447313922763,
+              0.315165
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23439.218,
+            "captured_monotonic": 23439.218,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.291983693970648,
+              -0.009987407635972084,
+              0.315096
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23439.468,
+            "captured_monotonic": 23439.468,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2919697493356003,
+              -0.010015508716004574,
+              0.315004
+            ]
+          }
+        ]
+      },
+      "学校的": {
+        "frame": "odom",
+        "frames": 18,
+        "marked_frames": 18,
+        "merged_unique_points": 11733,
+        "last_frame_points": 11445,
+        "center": [
+          -0.28160413865205314,
+          0.008129388470392913,
+          0.311748
+        ],
+        "frame_diagnostics": [
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": "unix",
+            "source_ns": 1795951000000000000,
+            "received_monotonic": 23435.062,
+            "captured_monotonic": 23435.062,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.28166140332261946,
+              0.0077729476175596056,
+              0.311755
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23435.328,
+            "captured_monotonic": 23435.328,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.28170287040848535,
+              0.00771324820089354,
+              0.311779
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23435.578,
+            "captured_monotonic": 23435.578,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.28165641488828314,
+              0.00766687502259048,
+              0.31174
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23435.843,
+            "captured_monotonic": 23435.843,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.28164313021681076,
+              0.007716983849908538,
+              0.311721
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23436.093,
+            "captured_monotonic": 23436.093,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2816540922400858,
+              0.007705825450574965,
+              0.311746
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23436.359,
+            "captured_monotonic": 23436.359,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.28164034644966496,
+              0.007709687765796617,
+              0.311724
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23436.625,
+            "captured_monotonic": 23436.625,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.28165300750023786,
+              0.0077327262148846505,
+              0.311887
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23436.89,
+            "captured_monotonic": 23436.89,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.28164067650776636,
+              0.007742197161505327,
+              0.311754
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23437.14,
+            "captured_monotonic": 23437.14,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2816622215186222,
+              0.0077276581499162045,
+              0.311772
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23437.39,
+            "captured_monotonic": 23437.39,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.28165942244009246,
+              0.007772736809984334,
+              0.311782
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23437.671,
+            "captured_monotonic": 23437.671,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.28171145705115674,
+              0.007785951700253613,
+              0.311774
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23438.046,
+            "captured_monotonic": 23438.046,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2816336932220226,
+              0.007950714237857953,
+              0.311772
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23438.312,
+            "captured_monotonic": 23438.312,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.28165923444426944,
+              0.007973344656085096,
+              0.311795
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23438.562,
+            "captured_monotonic": 23438.562,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2816427879283269,
+              0.007954248616386952,
+              0.311783
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23438.828,
+            "captured_monotonic": 23438.828,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.28164196333083086,
+              0.00797126246263042,
+              0.311787
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23439.093,
+            "captured_monotonic": 23439.093,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.2816138984336018,
+              0.007978157015413016,
+              0.311736
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23439.359,
+            "captured_monotonic": 23439.359,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.28159928555454955,
+              0.00801605660208253,
+              0.311747
+            ]
+          },
+          {
+            "frame": "odom",
+            "source_frame_id": "odom",
+            "stamp": 1795951000.0,
+            "clock": null,
+            "source_ns": null,
+            "received_monotonic": 23439.625,
+            "captured_monotonic": 23439.625,
+            "pose": null,
+            "resolution_m": 0.05,
+            "robot_center": [
+              -0.28160413865205314,
+              0.008129388470392913,
+              0.311748
+            ]
+          }
+        ]
+      }
+    },
+    "motion_commands_sent": false,
+    "observed_placement": {
+      "front_robot": "宇凡的",
+      "rear_robot": "学校的"
+    }
+  }
+}

@@ -514,11 +514,13 @@ class MappingDialogTests(unittest.TestCase):
                 np.testing.assert_allclose(origins[1][1], expected_source_center)
                 self.assertFalse(dialog._confirm_pair_btn.isEnabled())
                 self.assertIsNone(self.manager.ground_alignment)
-                with patch("mapping_dialog.refine_planar_alignment", return_value=pose) as refine:
+                result = SimpleNamespace(pose=pose, constrained=False)
+                with patch("mapping_dialog.refine_planar_candidate", return_value=result) as refine:
                     dialog._compare_btn.click()
                     dialog._alignment_future.result(timeout=3)
                     dialog._poll_alignment()
                 self.assertEqual(refine.call_args.args[2], pose)
+                self.assertIn("精配准已完成", dialog._status.text())
                 self.assertTrue(dialog._confirm_pair_btn.isEnabled())
                 dialog._confirm_pair_btn.click()
         self.assertEqual(solver.call_count, 2)
@@ -690,7 +692,9 @@ class MappingDialogTests(unittest.TestCase):
         dialog._candidate_combo.setCurrentIndex(1)
         np.testing.assert_allclose(dialog._comparison_canvas._origins[1][1], poses[1][:3])
         self.assertFalse(dialog._apply_alignment_btn.isEnabled())
-        with patch("mapping_dialog.refine_planar_alignment", side_effect=[None, poses[1]]) as refine:
+        constrained = SimpleNamespace(pose=poses[1], constrained=True)
+        with patch("mapping_dialog.refine_planar_candidate",
+                   side_effect=[None, constrained]) as refine:
             dialog._compare_btn.click()
             dialog._alignment_future.result(timeout=3)
             dialog._poll_alignment()
@@ -699,7 +703,14 @@ class MappingDialogTests(unittest.TestCase):
             dialog._compare_btn.click()
             dialog._alignment_future.result(timeout=3)
             dialog._poll_alignment()
+        self.assertEqual(refine.call_count, 2)
         self.assertEqual(refine.call_args.args[2], poses[1])
+        self.assertIn("弱约束方向保留估算值", dialog._status.text())
+        self.assertIn("对比点云后确认", dialog._status.text())
+        self.assertTrue(dialog._confirm_pair_btn.isEnabled())
+        self.assertEqual(dialog._pair_edges, {})
+        archive_metadata = self.archive.submit.call_args.args[2]
+        self.assertTrue(archive_metadata["refinement_constrained"])
         dialog._confirm_pair_btn.click()
         self.assertEqual(dialog._pair_edges[("a", "b")], poses[1])
 

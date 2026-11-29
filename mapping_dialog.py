@@ -37,7 +37,8 @@ from PyQt6.QtWidgets import (
 
 from i18n import tr
 from lidar_mapping import (
-    PointCloudMap, estimate_planar_candidates, go2_centers_separated, localize_planar_candidates, refine_planar_alignment,
+    PointCloudMap, estimate_planar_candidates, go2_centers_separated, localize_planar_candidates,
+    refine_planar_alignment, refine_planar_candidate,
     registration_attempt, synthetic_demo, transform_points,
 )
 from live_preview_panel import _PreviewSurface
@@ -1196,6 +1197,8 @@ class MappingDialog(QDialog):
         solver = refine_planar_alignment if initial is not None else estimate_planar_candidates
         if initial is None and (centers := self._pair_robot_centers(pair)) is not None:
             solver = partial(solver, robot_centers=centers)
+        elif seed_kind == "candidate":
+            solver = refine_planar_candidate
         elif seed_kind == "markers":
             source_marks = tuple(self._landmarks[pair[::-1]])
             target_marks = tuple(self._landmarks[pair])
@@ -1334,6 +1337,10 @@ class MappingDialog(QDialog):
         try:
             result = future.result()
             if kind in ("pair", "refine"):
+                constrained = False
+                if seed_kind == "candidate" and result is not None:
+                    constrained = result.constrained
+                    result = result.pose
                 poses = result if kind == "pair" else ((result,) if result is not None else ())
                 centers = self._pair_robot_centers(context)
                 if centers is not None:
@@ -1341,7 +1348,8 @@ class MappingDialog(QDialog):
                     if len(separated) < len(poses):
                         logger.info("pointcloud_alignment_rejected attempt=%s reason=overlapping_bodies", attempt)
                         poses = separated
-                self._archive_pair_attempt(kind, context, attempt, seed, seed_kind, poses)
+                self._archive_pair_attempt(kind, context, attempt, seed, seed_kind, poses,
+                                           constrained=constrained)
                 if self._calibration_connection_changed(context):
                     self._set_pair_options()
                     self._status.setText(tr("设备连接已变化，请重新预览并配准"))
@@ -1362,7 +1370,10 @@ class MappingDialog(QDialog):
                     self._status.setText(tr("发现 {n} 个相近的配准候选，请选择后精配准", n=len(poses)))
                 else:
                     pose = poses[0]
-                    if kind == "refine":
+                    if constrained:
+                        self._status.setText(tr(
+                            "已精配准匹配稳定的方向，弱约束方向保留估算值。请对比点云后确认本组配准。"))
+                    elif kind == "refine":
                         self._status.setText(tr("精配准已完成，等待确认本组配准"))
                     else:
                         offset = self._pair_center_offset(context, pose)
@@ -1418,7 +1429,7 @@ class MappingDialog(QDialog):
         self._update_mark_views()
         return True
 
-    def _archive_pair_attempt(self, kind, pair, attempt, seed, seed_kind, poses):
+    def _archive_pair_attempt(self, kind, pair, attempt, seed, seed_kind, poses, *, constrained=False):
         target, source = pair
         clouds = {}
         transforms = {}
@@ -1429,7 +1440,8 @@ class MappingDialog(QDialog):
         self._get_calibration_archive().submit(
             f"{kind}-{attempt}", clouds,
             dict(reference=target, source=source, seed=seed, seed_kind=seed_kind,
-                 candidates=poses, devices=self._cloud_summary(pair),
+                 candidates=poses, refinement_constrained=constrained,
+                 devices=self._cloud_summary(pair),
                  landmarks={key[0]: tuple(self._landmarks.get(key, ()))
                             for key in (pair, pair[::-1])}),
             poses=transforms)

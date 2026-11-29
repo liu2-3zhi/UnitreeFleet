@@ -113,13 +113,42 @@ class LidarMappingTests(unittest.TestCase):
         self.assertAlmostEqual(estimate[3], pose[3], delta=math.radians(0.5))
 
     def test_fine_registration_rejects_floor_without_xy_constraints(self):
-        from lidar_mapping import refine_planar_alignment
+        from lidar_mapping import refine_planar_alignment, refine_planar_candidate
 
         rng = np.random.default_rng(43)
         source = rng.uniform((-3, -3, -0.008), (3, 3, 0.008), (900, 3))
         target = rng.uniform((-2, -2, -0.008), (4, 4, 0.008), (900, 3))
 
         self.assertIsNone(refine_planar_alignment(source, target, (0, 0, 0, 0)))
+        self.assertIsNone(refine_planar_candidate(source, target, (0, 0, 0, 0)))
+
+    def test_live_candidate_refines_supported_directions_without_moving_to_the_other_side(self):
+        from lidar_mapping import refine_planar_alignment, refine_planar_candidate
+
+        root = Path(__file__).parent / "testdata" / "pointcloud"
+        cases = (
+            ("live-20261129-190911-refine", ("5403fc59", "5c2cd5b1"),
+             (-0.54152286, -0.10235547, 0.0, -0.04092675)),
+            ("live-20261129-191204-static", ("学校的", "宇凡的"),
+             (-0.63985082, -0.10495915, 0.0, 0.00100812)),
+        )
+        for fixture, devices, seed in cases:
+            with self.subTest(fixture=fixture):
+                folder = root / fixture
+                capture = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+                source, target = (
+                    PointCloudMap.from_pcd(folder / capture["clouds"][name]["file"]).snapshot()
+                    for name in devices
+                )
+
+                self.assertIsNone(refine_planar_alignment(source, target, seed))
+                alignment = refine_planar_candidate(source, target, seed)
+
+                self.assertIsNotNone(alignment)
+                self.assertTrue(alignment.constrained)
+                self.assertAlmostEqual(alignment.pose[0], seed[0], delta=0.10)
+                self.assertAlmostEqual(alignment.pose[1], seed[1], delta=0.10)
+                self.assertLess(alignment.pose[2], -0.025)
 
     def test_fine_registration_uses_markers_along_an_underconstrained_wall(self):
         from lidar_mapping import refine_planar_alignment

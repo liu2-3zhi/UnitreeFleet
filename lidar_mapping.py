@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ __all__ = [
     "parse_native_lidar_message",
     "parse_pose_message",
     "refine_planar_alignment",
+    "refine_planar_candidate",
     "register_planar_frame",
     "synthetic_demo",
     "transform_points",
@@ -623,6 +625,25 @@ def refine_planar_alignment(
     geometry does not constrain all four components or has inadequate overlap.
     Paired landmarks can constrain horizontal motion along featureless surfaces.
     """
+    alignment = _refine_planar_alignment(
+        source_points, target_points, initial_pose, landmark_pairs=landmark_pairs)
+    return None if alignment is None else alignment.pose
+
+
+@dataclass(frozen=True)
+class PlanarRegistration:
+    pose: tuple[float, float, float, float]
+    constrained: bool
+
+
+def refine_planar_candidate(source_points, target_points, initial_pose) -> PlanarRegistration | None:
+    """Refine a selected coarse pose, retaining any poorly observed component."""
+    return _refine_planar_alignment(source_points, target_points, initial_pose, allow_weak_axis=True)
+
+
+def _refine_planar_alignment(
+    source_points, target_points, initial_pose, *, landmark_pairs=None, allow_weak_axis=False,
+):
     started = time.perf_counter()
     attempt = registration_attempt.get()
     seed = np.asarray(initial_pose, dtype=np.float64).reshape(-1)
@@ -671,6 +692,8 @@ def refine_planar_alignment(
         index = _neighbor_index(points)
         models.append((points, index, _registration_normals(points, index)))
     pose = seed.copy()
+    constrained = False
+    minimum_strength = 0.045
     for distance_limit in (0.65, 0.32, 0.16):
         for _ in range(10):
             paired_source, paired_target, normals, forward, reverse = _symmetric_plane_matches(
@@ -681,9 +704,14 @@ def refine_planar_alignment(
             origin, radius, system, _, weighted_residuals = fit_system(
                 paired_source, paired_target, normals, pose)
             delta, _, _, singular = np.linalg.lstsq(system, -weighted_residuals, rcond=None)
-            if singular[-1] < 0.045 * singular[0]:
+            if singular[1 if allow_weak_axis else -1] < minimum_strength * singular[0]:
                 reject("underconstrained_pose", strength=round(float(singular[-1] / singular[0]), 4))
                 return None
+            constrained = constrained or bool(singular[-1] < minimum_strength * singular[0])
+            if constrained:
+                # Keep the weak modes out of every subsequent update so new
+                # correspondences cannot gradually pull the selected pose away.
+                delta, _, _, _ = np.linalg.lstsq(system, -weighted_residuals, rcond=0.08)
             angle = delta[3] / radius
             if max(np.linalg.norm(delta[:3]), abs(angle)) < 1e-4:
                 break
@@ -706,7 +734,8 @@ def refine_planar_alignment(
     surface_errors = [float(np.quantile(errors[axis == index], 0.90))
                       for index, count in enumerate(np.bincount(axis, minlength=3)) if count >= 30]
     worst_surface_error = max(surface_errors, default=p90_error)
-    if (singular[-1] < 0.045 * singular[0] or median_error > 0.045
+    final_rank = int(np.count_nonzero(singular >= minimum_strength * singular[0]))
+    if (final_rank < (2 if allow_weak_axis else 4) or median_error > 0.045
             or p90_error > 0.09 or worst_surface_error > 0.09):
         reject("insufficient_surface_fit", median_m=round(float(median_error), 4),
                p90_m=round(float(p90_error), 4), worst_surface_m=round(worst_surface_error, 4))
@@ -721,13 +750,37 @@ def refine_planar_alignment(
             or abs(math.remainder(pose[3] - seed[3], math.tau)) > math.radians(45)):
         reject("correction_limit")
         return None
+    constrained |= final_rank < 4
+    if constrained:
+        feature_sets = []
+        for cloud in (source, target):
+            sampled = voxel_downsample(cloud, 0.08)
+            heights = sampled[:, 2] - np.quantile(sampled[:, 2], 0.10)
+            feature_sets.append([sampled[(heights >= lo) & (heights < hi)]
+                                 for lo, hi in ((0.055, 0.30), (0.30, math.inf))])
+        band_pairs = [(a, b) for a, b in zip(*feature_sets) if min(len(a), len(b)) >= 30]
+        level_seed = (*seed[:2], pose[2], seed[3])
+        initial, before, after = max((
+            (_registration_overlap(_transform_points(a, seed), b, distance_limit=0.18),
+             _registration_overlap(_transform_points(a, level_seed), b, distance_limit=0.18),
+             _registration_overlap(_transform_points(a, pose), b, distance_limit=0.18))
+            for a, b in band_pairs
+        ), default=(0.0, 0.0, 0.0))
+        if (initial < 0.39 or after < max(0.35, 0.85 * before)
+                or np.linalg.norm(pose[:2] - seed[:2]) > 0.15
+                or abs(pose[2] - seed[2]) > 0.15
+                or abs(math.remainder(pose[3] - seed[3], math.tau)) > math.radians(8)):
+            reject("weak_axis_lacks_coarse_support", seed_overlap=round(initial, 3),
+                   leveled_seed_overlap=round(before, 3),
+                   refined_overlap=round(after, 3), pose=pose.tolist())
+            return None
     pose[3] = math.remainder(pose[3], math.tau)
-    logger.info("点云结构精配准 attempt=%s outcome=accepted source_points=%d target_points=%d "
+    logger.info("点云结构精配准 attempt=%s outcome=accepted constrained=%s source_points=%d target_points=%d "
                 "forward=%d reverse=%d "
                 "median_error_m=%.4f p90_error_m=%.4f worst_surface_error_m=%.4f elapsed_ms=%.1f",
-                attempt, len(source), len(target), forward, reverse, median_error, p90_error, worst_surface_error,
+                attempt, constrained, len(source), len(target), forward, reverse, median_error, p90_error, worst_surface_error,
                 (time.perf_counter() - started) * 1000)
-    return tuple(float(value) for value in pose)
+    return PlanarRegistration(tuple(float(value) for value in pose), constrained)
 
 
 def _registration_occupancy(xy: np.ndarray, half_size: int, cell_size: float) -> np.ndarray:

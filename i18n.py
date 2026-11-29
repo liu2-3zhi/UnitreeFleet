@@ -232,6 +232,9 @@ _EN: dict[str, str] = {
     "请先估算设备位置，或为两台设备标记至少两对共同特征":
         "Estimate the robot position or mark at least two matching features on both robots.",
     "精配准已完成，等待确认本组配准": "Refinement complete. Confirm this pair.",
+    "已精配准匹配稳定的方向，弱约束方向保留估算值。请对比点云后确认本组配准。":
+        "Well-constrained directions were refined. The weak direction retains its estimate."
+        " Compare the clouds before confirming this pair.",
     "部分设备缺少已注册坐标系，请重新预览并配准":
         "Some devices have no registered coordinate frame. Preview and align them again.",
     "所有设备已配准，等待确认配准": "All devices are aligned. Confirm registration.",
