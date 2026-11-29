@@ -272,18 +272,17 @@ _EN: dict[str, str] = {
         "Confirm registration, finish capture, and build the combined 3D map first.",
     "请先完成采集、加载离线示例或导入 PCD。":
         "Finish capture, load the offline demo, or import a PCD first.",
-    "拖动旋转，滚轮缩放": "Drag to orbit and use the wheel to zoom",
-    "右键拖拽旋转，滚轮缩放，左键标记对应点":
-        "Right-drag to orbit, use the wheel to zoom, and left-click matching points.",
+    "左键拖拽旋转视角，右键拖拽平移，滚轮缩放":
+        "Left-drag to orbit, right-drag to pan, and use the wheel to zoom.",
+    "左键单击标记对应点": "Left-click to mark a matching point.",
     "设备：{name}": "Robot: {name}",
+    "设备 {name} 的三维点云": "3D cloud for {name}",
     "设备 {name} 的三维点云，点击相同地面特征":
         "3D cloud for {name}. Click matching ground features.",
     "三维配准对比：蓝色 {reference}，红色 {current}":
         "3D registration: blue {reference}, red {current}",
     "参考 {reference} / 当前 {current}":
         "Reference {reference} / current {current}",
-    "当前设备三维点云，点击两处相同地面特征":
-        "Current 3D cloud. Click two matching ground features.",
     "三维配准对比，蓝色为参考，红色为当前设备":
         "3D registration. Blue is reference and red is current.",
     "没有点云": "No point cloud",

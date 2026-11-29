@@ -243,10 +243,54 @@ class MappingDialogTests(unittest.TestCase):
         self.assertEqual(self.dialog._capture_maps["go2"].coordinate_frame, "odom")
         np.testing.assert_array_equal(self.dialog._capture_maps["go2"].snapshot(), points)
 
-    def test_repeated_clicks_replace_the_selected_marker(self):
+    def test_live_cloud_keeps_updating_after_left_drag_or_click(self):
+        for rid in ("a", "b"):
+            self._add_mock_robot(rid, rid)
+            self.dialog._target_rows[rid][0].setChecked(True)
+        dialog = self.dialog
+        points = np.array([[0, 0, 0.1], [1, 1, 0.2]])
+        canvas = dialog._mark_canvas
+        canvas.resize(320, 240)
+        with patch.object(self.manager, "set_mapping_preview"):
+            dialog._preview_btn.click()
+            self.manager.mapping_preview_cloud.emit("b", points, self._frame("b"))
+            QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=QPoint(150, 130))
+            QTest.mouseMove(canvas, QPoint(180, 105))
+            latest = points + [0, 0, 0.25]
+            self.manager.mapping_preview_cloud.emit("b", latest, self._frame("b"))
+            np.testing.assert_array_equal(canvas._points, latest)
+            QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=QPoint(180, 105))
+            QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=QPoint(160, 120))
+            latest = points + [0, 0, 0.5]
+            self.manager.mapping_preview_cloud.emit("b", latest, self._frame("b"))
+
+        self.assertEqual(dialog._preview_ids, {"a", "b"})
+        self.assertEqual(dialog.manual_landmarks, {})
+        np.testing.assert_array_equal(canvas._points, latest)
+        self.assertNotEqual(canvas._yaw, 0.0)
+
+    def test_single_device_cloud_disables_calibration_marking(self):
         self._add_mock_robot()
         dialog = self.dialog
+        dialog._capture_maps["go2"] = PointCloudMap(points=[(1, 0, 0.1)])
+        dialog._landmarks["go2"] = [(1, 0, 0.1)]
+        dialog._update_mark_views()
+
+        self.assertIsNone(dialog._mark_robot_combo.currentData())
+        self.assertFalse(dialog._mark_number.isEnabled())
+        self.assertFalse(dialog._mark_clear_btn.isEnabled())
+        self.assertFalse(dialog._mark_canvas._marking)
+        self.assertEqual(dialog._mark_canvas._landmarks, [])
+        dialog._on_landmark_clicked(2, 0, 0.1)
+        self.assertEqual(dialog.manual_landmarks["go2"], ((1, 0, 0.1),))
+
+    def test_repeated_clicks_replace_the_selected_marker(self):
+        self._add_mock_robot("reference")
+        self._add_mock_robot("go2")
+        dialog = self.dialog
+        dialog._target_rows["go2"][0].setChecked(True)
         points = np.array([[0, 0, 0.1], [1, 1, 0.2], [2, 2, 0.3]])
+        dialog._capture_maps["reference"] = PointCloudMap(points=points)
         dialog._capture_maps["go2"] = PointCloudMap(voxel_size=None, points=points)
         dialog._update_mark_views()
         canvas = dialog._mark_canvas
@@ -309,13 +353,30 @@ class MappingDialogTests(unittest.TestCase):
         self.assertEqual(image.pixelColor(160, 120).name(), "#74c7ec")
 
         initial, _depth, _radius = canvas._project(np.array([[1.0, 0.0, 0.0]]))
-        QTest.mousePress(canvas, Qt.MouseButton.RightButton, pos=QPoint(100, 80))
-        QTest.mouseMove(canvas, QPoint(130, 100))
-        QTest.mouseRelease(canvas, Qt.MouseButton.RightButton, pos=QPoint(130, 100))
+        canvas.set_marking(True)
+        clicked = []
+        canvas.landmark_clicked.connect(lambda *point: clicked.append(point))
+        QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=QPoint(100, 100))
+        QTest.mouseMove(canvas, QPoint(130, 80))
+        QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=QPoint(130, 80))
         rotated, _depth, _radius = canvas._project(np.array([[1.0, 0.0, 0.0]]))
 
         self.assertNotEqual(canvas._yaw, 0.0)
         self.assertFalse(np.allclose(initial, rotated))
+        self.assertEqual(clicked, [])
+
+        angles = canvas._yaw, canvas._pitch
+        QTest.mousePress(canvas, Qt.MouseButton.RightButton, pos=QPoint(100, 80))
+        QTest.mouseMove(canvas, QPoint(130, 100))
+        QTest.mouseRelease(canvas, Qt.MouseButton.RightButton, pos=QPoint(130, 100))
+        moved, _depth, _radius = canvas._project(np.array([[1.0, 0.0, 0.0]]))
+        np.testing.assert_allclose(moved - rotated, [[30, 20]])
+        self.assertEqual((canvas._yaw, canvas._pitch), angles)
+        self.assertEqual(clicked, [])
+        self.assertEqual(canvas.cursor().shape(), Qt.CursorShape.CrossCursor)
+        x, y = moved[0]
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=QPoint(round(x), round(y)))
+        self.assertEqual(clicked, [(1.0, 0.0, 0.0)])
         canvas.close()
 
     def test_ground_cloud_canvas_does_not_invent_device_center_without_pose(self):

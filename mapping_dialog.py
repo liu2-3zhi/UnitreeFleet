@@ -152,7 +152,6 @@ class GroundCloudCanvas(_PreviewSurface):
         super().__init__(tr("三维点云"), parent)
         self.setMinimumSize(240, 210)
         self.setMaximumHeight(270)
-        self.setToolTip(tr("右键拖拽旋转，滚轮缩放，左键标记对应点"))
         self._overlay = np.empty((0, 3), dtype=np.float64)
         self._landmarks: list[tuple[float, float, float]] = []
         self._origins = ()
@@ -160,12 +159,22 @@ class GroundCloudCanvas(_PreviewSurface):
         self._owner_name = ""
         self._message = tr("等待点云…")
         self._marking = False
+        self._update_tooltip()
 
     def set_owner_name(self, name: str):
-        self._owner_name = str(name or "")
-        self.setToolTip(tr("右键拖拽旋转，滚轮缩放，左键标记对应点")
-                        + (f"\n{self._owner_name}" if self._owner_name else ""))
-        self.update()
+        name = str(name or "")
+        if name != self._owner_name:
+            self._owner_name = name
+            self._update_tooltip()
+            self.update()
+
+    def _update_tooltip(self):
+        tip = tr("左键拖拽旋转视角，右键拖拽平移，滚轮缩放")
+        if self._marking:
+            tip += "\n" + tr("左键单击标记对应点")
+        if self._owner_name:
+            tip += "\n" + self._owner_name
+        self.setToolTip(tip)
 
     def set_cloud(self, points, overlay=None, landmarks=(), origins=()):
         points = np.asarray(points, dtype=np.float64)
@@ -185,35 +194,27 @@ class GroundCloudCanvas(_PreviewSurface):
         self.update()
 
     def set_marking(self, enabled):
-        self._marking = bool(enabled)
-        self.setCursor(Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor)
+        if self._marking != enabled:
+            self._marking = enabled
+            self._update_tooltip()
+            if not self._dragging:
+                self.setCursor(self._idle_cursor())
+
+    def _idle_cursor(self):
+        return Qt.CursorShape.CrossCursor if self._marking else super()._idle_cursor()
 
     def clear_landmarks(self):
         self._landmarks.clear()
         self.update()
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.RightButton:
-            self._dragging = True
-            self._last_mouse = event.position().toPoint()
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            event.accept()
+    def _on_view_click(self, position):
+        if not self._marking or not len(self._points) or position.x() < self._height_scale_width:
             return
-        if self._marking and event.button() == Qt.MouseButton.LeftButton and len(self._points):
-            if event.position().x() < self._height_scale_width:
-                return
-            pixels, depths, _radius = self._project(self._points, self._scene_radius)
-            click = np.array([event.position().x(), event.position().y()])
-            distances = np.sum((pixels - click) ** 2, axis=1)
-            nearest_distance = distances.min()
-            nearest = np.flatnonzero(distances == nearest_distance)
-            point = self._points[nearest[np.argmin(depths[nearest])]]
-            landmark = tuple(float(value) for value in point)
-            self.landmark_clicked.emit(*landmark)
-            self.update()
-            event.accept()
-            return
-        super().mousePressEvent(event)
+        pixels, depths, _radius = self._project(self._points, self._scene_radius)
+        distances = np.sum((pixels - [position.x(), position.y()]) ** 2, axis=1)
+        nearest = np.flatnonzero(distances == distances.min())
+        point = self._points[nearest[np.argmin(depths[nearest])]]
+        self.landmark_clicked.emit(*(float(value) for value in point))
 
     def paintEvent(self, event):
         if not len(self._points) and not len(self._overlay):
@@ -254,15 +255,6 @@ class GroundCloudCanvas(_PreviewSurface):
                         min(ox + 12, self.width() - painter.fontMetrics().horizontalAdvance(name) - 4))
                 painter.drawText(x, oy + (16 if index else -10), name)
         self._draw_orientation_axes(painter)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.RightButton:
-            self._dragging = False
-            self.unsetCursor()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
 
 
 class MappingDialog(QDialog):
@@ -456,7 +448,6 @@ class MappingDialog(QDialog):
         mark_column.addWidget(self._mark_title)
         self._mark_canvas = GroundCloudCanvas()
         self._mark_canvas.landmark_clicked.connect(self._on_landmark_clicked)
-        self._mark_canvas.set_marking(True)
         mark_column.addWidget(self._mark_canvas)
         comparison_column = QVBoxLayout()
         self._comparison_title = QLabel()
@@ -634,7 +625,7 @@ class MappingDialog(QDialog):
     def _reference_changed(self):
         self._sync_mark_robot_combo()
 
-    def _marking_robot_id(self):
+    def _display_robot_id(self):
         reference_id = self._reference_combo.currentData()
         if self._mark_robot_id is None:
             return reference_id
@@ -668,14 +659,19 @@ class MappingDialog(QDialog):
                 reference_id, next(iter(self._capture_maps.values()), None))
 
     def _update_mark_views(self):
-        robot_id = self._marking_robot_id()
-        points = np.empty((0, 3))
-        robot_center = None
+        robot_id = self._display_robot_id()
+        pair = self._selected_pair()
+        motion_active = self._motion is not None
+        ready = self._alignment_future is None and not self._active_robot_ids and not motion_active
+        show_marks = pair is not None and not self._preview_ids and not self._active_robot_ids
+        marking = ready and show_marks
         if not robot_id:
-            self._mark_title.setText(tr("当前设备三维点云，点击两处相同地面特征"))
+            self._mark_title.setText(tr("三维点云"))
             self._mark_canvas.set_owner_name("")
             self._mark_canvas.set_cloud(np.empty((0, 3)))
         else:
+            points = np.empty((0, 3))
+            robot_center = None
             scanning = (self._active_robot_ids
                         or (len(self._selected_robot_ids) == 1 and robot_id in self._scan_maps))
             point_map = (self._scan_maps if scanning else self._capture_maps).get(robot_id)
@@ -688,16 +684,15 @@ class MappingDialog(QDialog):
                 robot_center = self._map_robot_center(point_map)
             owner_name = (self._mark_robot_combo.currentText() if robot_id == self._mark_robot_id
                           else self._reference_combo.currentText())
-            self._mark_title.setText(tr("设备 {name} 的三维点云，点击相同地面特征",
-                                        name=owner_name))
+            title = ("设备 {name} 的三维点云，点击相同地面特征" if marking
+                     else "设备 {name} 的三维点云")
+            self._mark_title.setText(tr(title, name=owner_name))
             self._mark_canvas.set_owner_name(owner_name)
-            marks = self._landmarks.get(robot_id, []) if not self._preview_ids else []
+            marks = self._landmarks.get(robot_id, []) if show_marks else []
             origins = ((owner_name, robot_center, "#74c7ec"),) if robot_center is not None else ()
             self._mark_canvas.set_cloud(points, landmarks=marks, origins=origins)
             self._mark_number.setMaximum(len(marks) + 1)
         self._update_comparison_view()
-        motion_active = self._motion is not None
-        ready = self._alignment_future is None and not self._active_robot_ids and not motion_active
         self._mark_robot_combo.setEnabled(not self._active_robot_ids and not motion_active
                                           and bool(self._mark_robot_id))
         self._reference_combo.setEnabled(not self._active_robot_ids and not motion_active)
@@ -707,7 +702,6 @@ class MappingDialog(QDialog):
         self._mark_reference_check.setEnabled(
             ready and self._reference_combo.currentData() in self._selected_robot_ids
             and self._mark_robot_id in self._selected_robot_ids)
-        pair = self._selected_pair()
         self._candidate_combo.setVisible(
             not self._preview_ids and len(self._pair_options) > 1
             and self._pair_candidate is not None and self._pair_candidate[:2] == pair)
@@ -725,9 +719,9 @@ class MappingDialog(QDialog):
         self._merge_btn.setEnabled(
             ready and self._scan_finished and self._scan_alignment is not None
             and self._merged_map is None and not self._scan_issues())
-        self._mark_clear_btn.setEnabled(ready and not self._preview_ids)
-        self._mark_number.setEnabled(ready and bool(len(points)))
-        self._mark_canvas.set_marking(ready and bool(len(points)))
+        self._mark_clear_btn.setEnabled(marking)
+        self._mark_number.setEnabled(marking)
+        self._mark_canvas.set_marking(marking)
         self._preview_btn.setEnabled(ready and bool(self._selected_robot_ids or self._preview_ids))
         self._compare_btn.setEnabled(ready and not self._preview_ids and pair is not None)
         self._allow_motion.setEnabled(ready and not self._preview_ids)
@@ -886,7 +880,7 @@ class MappingDialog(QDialog):
         if frame_id in _REGISTERED_FRAMES:
             self._preview_history.setdefault(robot_id, deque(maxlen=10)).append((points, frame))
         self._preview_frames[robot_id] = (points, frame)
-        if robot_id == self._marking_robot_id() or first_scan:
+        if robot_id == self._display_robot_id() or first_scan:
             self._update_mark_views()
         if first_scan:
             logger.info("pointcloud_preview_first_frame device=%s name=%r points=%d frame=%r",
@@ -1037,11 +1031,10 @@ class MappingDialog(QDialog):
                     motion.attempt, motion.stage, message)
 
     def _on_landmark_clicked(self, x, y, z):
-        robot_id = self._marking_robot_id()
-        if not robot_id or self._alignment_future is not None or self._active_robot_ids:
+        if (self._preview_ids or self._selected_pair() is None or self._motion is not None
+                or self._alignment_future is not None or self._active_robot_ids):
             return
-        if self._preview_ids:
-            self._stop_preview(freeze=True)
+        robot_id = self._display_robot_id()
         marks = self._landmarks.setdefault(robot_id, [])
         index = self._mark_number.value() - 1
         replaced = index < len(marks)
@@ -1056,9 +1049,9 @@ class MappingDialog(QDialog):
                                 name=self._mark_canvas._owner_name, number=index + 1))
 
     def _clear_current_landmarks(self):
-        robot_id = self._marking_robot_id()
-        if not robot_id:
+        if not self._mark_clear_btn.isEnabled():
             return
+        robot_id = self._display_robot_id()
         logger.debug("pointcloud_markers_cleared device=%s count=%d",
                      robot_id, len(self._landmarks.get(robot_id, ())))
         self._landmarks[robot_id] = []
@@ -1080,7 +1073,7 @@ class MappingDialog(QDialog):
         if values.ndim != 2 or values.shape[1] != 3 or not np.isfinite(values).all():
             raise ValueError("landmarks must have shape (N, 3) with finite values")
         self._landmarks[robot_id] = [tuple(float(value) for value in row) for row in values]
-        if robot_id == self._marking_robot_id():
+        if robot_id == self._display_robot_id():
             self._update_mark_views()
 
     @staticmethod

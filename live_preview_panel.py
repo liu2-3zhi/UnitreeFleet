@@ -5,7 +5,7 @@ import math
 import numpy as np
 from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
 from PyQt6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPen
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from i18n import tr
 from point_cloud_colors import AXIS_COLORS, HEIGHT_COLORS
@@ -34,6 +34,7 @@ class _PreviewSurface(QWidget):
         self.setMinimumHeight(130)
         self.setMaximumHeight(180)
         self.setMouseTracking(True)
+        self._drag_button = Qt.MouseButton.NoButton
         self._dragging = False
         self._last_mouse = QPoint()
         self.clear("")
@@ -44,9 +45,11 @@ class _PreviewSurface(QWidget):
         self._yaw = 0.0
         self._pitch = _TOP_PITCH
         self._zoom = 2.8
-        if self._dragging:
+        self._pan = QPoint()
+        if self._drag_button != Qt.MouseButton.NoButton:
+            self._drag_button = Qt.MouseButton.NoButton
             self._dragging = False
-            self.unsetCursor()
+            self.setCursor(self._idle_cursor())
         self.update()
 
     def clear(self, message):
@@ -72,33 +75,54 @@ class _PreviewSurface(QWidget):
         self.update()
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._dragging = True
+        if (event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton)
+                and self._points is not None and len(self._points)
+                and self._drag_button == Qt.MouseButton.NoButton):
+            self._drag_button = event.button()
             self._last_mouse = event.position().toPoint()
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
         super().mousePressEvent(event)
 
-    def mouseMoveEvent(self, event):
-        if self._dragging:
-            current = event.position().toPoint()
-            delta = current - self._last_mouse
-            self._last_mouse = current
+    def _drag_to(self, current):
+        delta = current - self._last_mouse
+        if not self._dragging and delta.manhattanLength() < QApplication.startDragDistance():
+            return
+        self._dragging = True
+        self._last_mouse = current
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        if self._drag_button == Qt.MouseButton.LeftButton:
             self._yaw += delta.x() * 0.012
             self._pitch = max(-_TOP_PITCH, min(_TOP_PITCH, self._pitch + delta.y() * 0.012))
-            self.update()
+        else:
+            self._pan += delta
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_button != Qt.MouseButton.NoButton:
+            self._drag_to(event.position().toPoint())
             event.accept()
             return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == self._drag_button:
+            self._drag_to(event.position().toPoint())
+            clicked = not self._dragging and event.button() == Qt.MouseButton.LeftButton
+            self._drag_button = Qt.MouseButton.NoButton
             self._dragging = False
-            self.unsetCursor()
+            self.setCursor(self._idle_cursor())
+            if clicked:
+                self._on_view_click(event.position())
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def _idle_cursor(self):
+        return Qt.CursorShape.ArrowCursor
+
+    def _on_view_click(self, position):
+        pass
 
     def wheelEvent(self, event):
         delta = event.angleDelta().y()
@@ -234,7 +258,8 @@ class _PreviewSurface(QWidget):
         focal = max(1.0, min(self.width(), self.height()) * 0.82)
         scale = (focal / distance if self._is_top_view()
                  else focal / np.maximum(depths[:, None], radius * 0.08))
-        pixels = [self.width() * 0.5, self.height() * 0.5] + directions[:, :2] * scale
+        center = [self.width() * 0.5 + self._pan.x(), self.height() * 0.5 + self._pan.y()]
+        pixels = center + directions[:, :2] * scale
         return pixels, depths, radius
 
     def _is_top_view(self):
@@ -353,7 +378,7 @@ class LivePreviewPanel(QWidget):
         column.addWidget(heading)
         surface = _PreviewSurface(title)
         if title == tr("实时三维点云"):
-            surface.setToolTip(tr("拖动旋转，滚轮缩放"))
+            surface.setToolTip(tr("左键拖拽旋转视角，右键拖拽平移，滚轮缩放"))
         column.addWidget(surface)
         row.addLayout(column, 1)
         return surface
