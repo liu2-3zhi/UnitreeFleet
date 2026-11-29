@@ -173,6 +173,22 @@ class LidarMappingTests(unittest.TestCase):
         self.assertLess(dy, -abs(dx))
         self.assertLess(abs(math.degrees(result.pose[3])), 15)
 
+    def test_live_sparse_overlap_returns_a_reciprocally_supported_candidate(self):
+        root = Path(__file__).parent / "testdata" / "pointcloud" / "live-20261129-194749-static"
+        capture = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
+        devices = ("学校的", "宇凡的")
+        source, target = (PointCloudMap.from_pcd(root / capture["clouds"][name]["file"]).snapshot()
+                          for name in devices)
+        centers = tuple(np.asarray(capture["metadata"]["devices"][name]["center"])
+                        for name in devices)
+
+        candidates = estimate_planar_candidates(source, target, robot_centers=centers)
+
+        self.assertEqual(len(candidates), 1)
+        dx, dy, _ = transform_points([centers[0]], candidates[0])[0] - centers[1]
+        self.assertLess(dy, -abs(dx))
+        self.assertLess(abs(math.degrees(candidates[0][3])), 35)
+
     def test_fine_registration_uses_markers_along_an_underconstrained_wall(self):
         from lidar_mapping import refine_planar_alignment
 

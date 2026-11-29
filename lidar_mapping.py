@@ -1102,6 +1102,11 @@ def estimate_planar_candidates(
 
     searches = [*bands, ("all", source, target)]
     source_center = np.median(source[:, :2], axis=0)
+
+    def height_band_overlap(pose):
+        return max((_registration_overlap(_transform_points(a, pose), b, distance_limit=0.18)
+                    for _, a, b in bands), default=0.0)
+
     refined = []
     seed_count = refined_count = 0
     best_overlap = best_feature_overlap = 0.0
@@ -1128,11 +1133,7 @@ def estimate_planar_candidates(
             if overlaps_bodies(pose):
                 continue
             overlap = _registration_overlap(_transform_points(source, pose), target)
-            feature_overlap = max(
-                (_registration_overlap(_transform_points(a, pose), b, distance_limit=0.18)
-                 for _, a, b in bands),
-                default=0.0,
-            )
+            feature_overlap = height_band_overlap(pose)
             best_overlap = max(best_overlap, overlap)
             best_feature_overlap = max(best_feature_overlap, feature_overlap)
             if overlap >= 0.23 or (overlap >= 0.12 and feature_overlap >= 0.38):
@@ -1309,6 +1310,47 @@ def estimate_planar_candidates(
         candidates = elevated_candidates
     elif robot_centers is not None and precise_distinct:
         candidates = precise_distinct
+    if not candidates and min_elevated_overlap and not structure_search:
+        # A different crop can weaken each individual score. In that case
+        # require an independently seeded reverse match before showing a preview.
+        eligible = [pose for _, pose, overlap, features, _ in ranked
+                    if overlap >= 0.49 and features >= 0.23 and elevated_scores[pose] >= 0.25]
+        eligible.sort(key=elevated_scores.__getitem__, reverse=True)
+        if eligible:
+            source_body = np.array([robot_centers[0]])
+            reverse_source = _registration_sample(target_bands[target_heights >= 0.30], 2400)
+            reverse_target = _registration_sample(source_bands[source_heights >= 0.30], 3500)
+            seeds, limit = _registration_seeds(cv2, reverse_source[:, :2], reverse_target[:, :2], limit=6)
+            reverse_matches = []
+            for x, y, yaw in seeds:
+                reverse = register_planar_frame(
+                    reverse_source, reverse_target, (x, y, -dz, yaw), max_translation_correction=limit,
+                    max_yaw_correction=math.radians(16))
+                if reverse is None:
+                    continue
+                rx, ry, rz, angle = reverse
+                c, s = math.cos(angle), math.sin(angle)
+                inverse = (-c * rx - s * ry, s * rx - c * ry, -rz, -angle)
+                if (elevated_overlap(inverse) >= 0.25 and height_band_overlap(inverse) >= 0.23
+                        and _registration_overlap(_transform_points(source, inverse), target) >= 0.49):
+                    reverse_matches.append(reverse)
+            accepted_centers = []
+            for pose in eligible:
+                moved = _transform_points(source_body, pose)
+                if any(math.dist(moved[0, :2], center) <= 0.40
+                       and abs(math.remainder(pose[3] - other[3], math.tau)) <= math.radians(12)
+                       for center, other in zip(accepted_centers, candidates)):
+                    continue
+                for reverse in reverse_matches:
+                    return_error = np.linalg.norm(_transform_points(moved, reverse) - source_body)
+                    yaw_error = abs(math.remainder(pose[3] + reverse[3], math.tau))
+                    if return_error <= 0.25 and yaw_error <= math.radians(8):
+                        candidates.append(pose)
+                        accepted_centers.append(moved[0, :2])
+                        logger.info(
+                            "点云位置估算 attempt=%s reciprocal_coarse pose=%s return_m=%.3f return_yaw_deg=%.2f",
+                            attempt, pose, return_error, math.degrees(yaw_error))
+                        break
     candidates = candidates[:4]
     logger.info(
         "点云位置估算 attempt=%s outcome=%s candidates=%d source_points=%d target_points=%d "
