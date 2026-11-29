@@ -10,6 +10,7 @@ from lidar_mapping import (
     PointCloudMap,
     estimate_planar_candidates,
     estimate_planar_frame,
+    go2_centers_separated,
     registration_attempt,
     register_planar_frame,
     parse_native_lidar_message,
@@ -182,12 +183,12 @@ class LidarMappingTests(unittest.TestCase):
         centers = tuple(np.asarray(capture["metadata"]["devices"][name]["center"])
                         for name in devices)
 
-        candidates = estimate_planar_candidates(source, target, robot_centers=centers)
+        with self.assertLogs("unitree.mapping.solver", level="INFO") as logs:
+            candidates = estimate_planar_candidates(source, target, robot_centers=centers)
 
         self.assertEqual(len(candidates), 1)
-        dx, dy, _ = transform_points([centers[0]], candidates[0])[0] - centers[1]
-        self.assertLess(dy, -abs(dx))
-        self.assertLess(abs(math.degrees(candidates[0][3])), 35)
+        self.assertTrue(go2_centers_separated(candidates[0], *centers))
+        self.assertIn("reciprocal_coarse", "\n".join(logs.output))
 
     def test_live_side_by_side_alignment_survives_switching_the_reference(self):
         from lidar_mapping import refine_planar_candidate
@@ -203,8 +204,8 @@ class LidarMappingTests(unittest.TestCase):
 
         forward = estimate_planar_candidates(source, target, robot_centers=centers)
         reverse = estimate_planar_candidates(target, source, robot_centers=centers[::-1])
-        self.assertTrue(forward)
-        self.assertTrue(reverse)
+        self.assertEqual(len(forward), 1)
+        self.assertEqual(len(reverse), 1)
         source_in_target = transform_points([centers[0]], forward[0])
         dx, dy, _ = source_in_target[0] - centers[1]
         self.assertLess(dy, -abs(dx))

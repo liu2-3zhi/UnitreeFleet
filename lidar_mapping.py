@@ -830,6 +830,98 @@ def _registration_overlap(source: np.ndarray, target: np.ndarray, distance_limit
     return math.sqrt(scores[0] * scores[1])
 
 
+def _raised_registration_structure(cloud, center):
+    points = voxel_downsample(cloud, 0.10)
+    # Fit the floor to the lower envelope so furniture and taller walls do not
+    # determine which returns are considered elevated.
+    ordered = points[np.argsort(points[:, 2])]
+    _, lowest = np.unique(np.floor(ordered[:, :2] / 0.45), axis=0, return_index=True)
+    floor_samples = ordered[lowest]
+    if len(floor_samples) < 30:
+        return points[:0]
+    floor_xy = floor_samples[:, :2] - center[:2]
+    design = np.column_stack((floor_xy, np.ones(len(floor_samples))))
+    height = floor_samples[:, 2]
+    best_score, best_plane = 0.0, None
+    for sample in np.random.default_rng(12).integers(0, len(design), (768, 3)):
+        system = design[sample]
+        if abs(np.linalg.det(system)) < 0.15:
+            continue
+        plane = np.linalg.solve(system, height[sample])
+        if np.linalg.norm(plane[:2]) > 0.25:
+            continue
+        residual = height - design @ plane
+        score = np.count_nonzero(np.abs(residual) <= 0.065) - 0.8 * np.count_nonzero(residual < -0.12)
+        if score > best_score:
+            best_score, best_plane = score, plane
+    if best_plane is None:
+        return points[:0]
+    inliers = np.abs(height - design @ best_plane) <= 0.065
+    if np.count_nonzero(inliers) < max(24, len(floor_samples) * 0.20):
+        return points[:0]
+    plane = np.linalg.lstsq(design[inliers], height[inliers], rcond=None)[0]
+    xy = points[:, :2] - center[:2]
+    height_above_ground = points[:, 2] - (xy @ plane[:2] + plane[2])
+    elevated = points[(height_above_ground >= 0.40) & (height_above_ground <= 1.35)
+                      & (np.linalg.norm(xy, axis=1) >= 0.25)]
+    if len(elevated) < 30:
+        return elevated[:0]
+    elevated_xy = np.ascontiguousarray(elevated[:, :2], dtype=np.float32)
+    ids, squared_distances = _neighbor_index(elevated_xy).knnSearch(
+        elevated_xy, min(32, len(elevated)), params=dict(checks=64))
+    # Line-like wall returns provide little evidence for choosing between
+    # poses displaced along the wall.
+    nearby = squared_distances <= 0.35 ** 2
+    count = nearby.sum(axis=1)
+    neighbors = elevated_xy[ids]
+    mean = (neighbors * nearby[..., None]).sum(axis=1) / count[:, None]
+    offsets = (neighbors - mean[:, None, :]) * nearby[..., None]
+    eigenvalues = np.linalg.eigvalsh(offsets.transpose(0, 2, 1) @ offsets)
+    distinctive = (count >= 6) & (eigenvalues[:, 0] >= 0.20 * eigenvalues[:, 1]) & (eigenvalues[:, 1] > 0)
+    return elevated[distinctive]
+
+
+def _prefer_supported_raised_alignment(source, target, centers, candidates, attempt):
+    source_center, target_center = map(np.asarray, centers)
+    source = _raised_registration_structure(source, source_center)
+    target = _raised_registration_structure(target, target_center)
+    if min(len(source), len(target)) < 30:
+        return candidates
+
+    scores = []
+    supported_cells = []
+    for pose in candidates:
+        moved = _transform_points(source, pose)
+        moved_center = _transform_points(source_center[None, :], pose)[0]
+        source_returns = moved[np.linalg.norm(moved[:, :2] - target_center[:2], axis=1) >= 0.25]
+        target_returns = target[np.linalg.norm(target[:, :2] - moved_center[:2], axis=1) >= 0.25]
+        if min(len(source_returns), len(target_returns)) < 30:
+            return candidates
+        direction_scores, direction_cells = [], []
+        for points, reference in ((source_returns, target_returns), (target_returns, source_returns)):
+            _, squared_distances = _nearest_neighbors(points, _neighbor_index(reference))
+            distances = np.sqrt(np.maximum(squared_distances, 0.0))
+            direction_scores.append(float(np.maximum(0.0, 1.0 - distances / 0.20).mean()))
+            matched_xy = points[distances <= 0.12, :2]
+            direction_cells.append(len(np.unique(np.floor(matched_xy / 0.20), axis=0)))
+        scores.append(direction_scores)
+        supported_cells.append(direction_cells)
+
+    scores = np.asarray(scores)
+    best = scores[0]
+    # Require agreement with the overall geometry and corroboration from both views.
+    # Keep alternatives with comparable support or too little shared structure.
+    if min(best) < 0.15 or min(supported_cells[0]) < 12:
+        return candidates
+    weaker = np.all(best - scores[1:] >= np.maximum(0.03, best * 0.15), axis=1)
+    if not weaker.any():
+        return candidates
+    kept = [candidates[0], *(pose for pose, discard in zip(candidates[1:], weaker) if not discard)]
+    logger.info("点云离地结构复核 attempt=%s kept=%d total=%d directional_scores=%s supported_cells=%s",
+                attempt, len(kept), len(candidates), scores.round(3).tolist(), supported_cells)
+    return kept
+
+
 def _registration_distance_likelihood(cv2, source_xy, target_xy):
     """Score occupied cells by their distance to the nearest return in both views."""
     cell_size = 0.08
@@ -1366,6 +1458,9 @@ def estimate_planar_candidates(
                             attempt, pose, return_error, math.degrees(yaw_error))
                         break
     candidates = candidates[:4]
+    if robot_centers is not None and len(candidates) > 1:
+        candidates = _prefer_supported_raised_alignment(
+            full_source, full_target, robot_centers, candidates, attempt)
     logger.info(
         "点云位置估算 attempt=%s outcome=%s candidates=%d source_points=%d target_points=%d "
         "seeds=%d refined=%d overlap_passed=%d best_score=%.3f overlapping_bodies=%d elapsed_ms=%.1f",
