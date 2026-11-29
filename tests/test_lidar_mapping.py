@@ -1,5 +1,6 @@
 import math
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -239,6 +240,18 @@ class LidarMappingTests(unittest.TestCase):
         self.assertIsNotNone(estimate)
         np.testing.assert_allclose(estimate[:3], pose[:3], atol=0.12)
         self.assertAlmostEqual(estimate[3], pose[3], delta=math.radians(2.0))
+
+    def test_live_pcd_estimate_includes_near_zero_shared_odom_solution(self):
+        root = Path(__file__).parent / "testdata" / "pointcloud" / "live-20261129-131922"
+        source = PointCloudMap.from_pcd(root / "宇凡的.pcd").snapshot()
+        target = PointCloudMap.from_pcd(root / "学校的.pcd").snapshot()
+
+        candidates = estimate_planar_candidates(source, target)
+
+        self.assertEqual(len(candidates), 1)
+        best = candidates[0]
+        self.assertLess(math.hypot(best[0], best[1]), 0.05)
+        self.assertLess(abs(math.remainder(best[3], math.tau)), math.radians(5))
 
     def test_automatic_planar_estimate_rejects_symmetric_geometry(self):
         rng = np.random.default_rng(11)

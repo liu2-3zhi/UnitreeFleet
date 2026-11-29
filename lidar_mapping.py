@@ -17,6 +17,10 @@ import numpy as np
 
 logger = logging.getLogger("unitree.mapping.solver")
 registration_attempt = ContextVar("registration_attempt", default="-")
+_IDENTITY_PRIOR_OVERLAP_THRESHOLD = 0.62
+_IDENTITY_PRIOR_BONUS = 0.18
+_IDENTITY_PRIOR_TRANSLATION_LIMIT_M = 0.08
+_IDENTITY_PRIOR_HEADING_LIMIT_RAD = math.radians(8)
 
 
 __all__ = [
@@ -979,14 +983,21 @@ def estimate_planar_candidates(
     refined = []
     seed_count = refined_count = 0
     best_overlap = best_feature_overlap = 0.0
+    identity_seed_pose = None
     for band, search_source, search_target in searches:
         search_started = time.perf_counter()
         refined_before = refined_count
         passed_before = len(refined)
         seeds, translation_limit = _registration_seeds(
             cv2, search_source[:, :2], search_target[:, :2], limit=6)
+        if band == "all":
+            # The Unitree odometry stream can provide multiple clouds in the
+            # same reference frame. Occupancy matching may omit that near-zero
+            # solution when the floor dominates the image, so always probe it
+            # once alongside the geometric seeds.
+            seeds.insert(0, (0.0, 0.0, 0.0))
         seed_count += len(seeds)
-        for x, y, yaw in seeds:
+        for seed_index, (x, y, yaw) in enumerate(seeds):
             pose = register_planar_frame(
                 search_source, search_target, (x, y, dz, yaw),
                 max_translation_correction=translation_limit,
@@ -994,6 +1005,8 @@ def estimate_planar_candidates(
             )
             if pose is None:
                 continue
+            if band == "all" and seed_index == 0:
+                identity_seed_pose = pose
             refined_count += 1
             overlap = _registration_overlap(_transform_points(source, pose), target)
             feature_overlap = max(
@@ -1064,7 +1077,24 @@ def estimate_planar_candidates(
     # Give a strong shared feature match more weight than coverage of the floor.
     feature_weight = 1.5 if max(features for _, features, _, _ in refined) >= 0.38 else 0.0
     overlap_weight = 0.5 if structure_search else 1.0
-    ranked = [(overlap_weight * overlap + feature_weight * features, pose, overlap, features, likelihood)
+    identity_overlap = None
+    identity_prior_enabled = False
+    if identity_seed_pose is not None:
+        identity_overlap = _registration_overlap(full_source, full_target)
+        identity_prior_enabled = identity_overlap >= _IDENTITY_PRIOR_OVERLAP_THRESHOLD
+
+    def identity_bonus(pose):
+        if not identity_prior_enabled:
+            return 0.0
+        translation = math.hypot(pose[0], pose[1])
+        heading = abs(math.remainder(pose[3], math.tau))
+        return (_IDENTITY_PRIOR_BONUS
+                if (translation <= _IDENTITY_PRIOR_TRANSLATION_LIMIT_M
+                        and heading <= _IDENTITY_PRIOR_HEADING_LIMIT_RAD)
+                else 0.0)
+
+    ranked = [(overlap_weight * overlap + feature_weight * features + identity_bonus(pose),
+               pose, overlap, features, likelihood)
               for overlap, features, pose, likelihood in refined]
     best_score = max(item[0] for item in ranked)
     ranked = [item for item in ranked if item[0] >= best_score * 0.92]
@@ -1104,9 +1134,12 @@ def estimate_planar_candidates(
     distinct = precise_distinct
     logger.info(
         "点云位置估算 attempt=%s outcome=%s candidates=%d source_points=%d target_points=%d "
-        "seeds=%d refined=%d overlap_passed=%d best_score=%.3f elapsed_ms=%.1f",
+        "seeds=%d refined=%d overlap_passed=%d best_score=%.3f identity_overlap=%s "
+        "identity_prior=%s elapsed_ms=%.1f",
         attempt, "ambiguous" if len(distinct) > 1 else "unique", len(distinct),
         len(source), len(target), seed_count, refined_count, len(refined), best_score,
+        None if identity_overlap is None else round(identity_overlap, 3),
+        identity_prior_enabled,
         (time.perf_counter() - started) * 1000,
     )
     return tuple(pose for _, pose in distinct)
