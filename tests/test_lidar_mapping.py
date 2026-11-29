@@ -121,6 +121,28 @@ class LidarMappingTests(unittest.TestCase):
 
         self.assertIsNone(refine_planar_alignment(source, target, (0, 0, 0, 0)))
 
+    def test_fine_registration_uses_markers_along_an_underconstrained_wall(self):
+        from lidar_mapping import refine_planar_alignment
+
+        rng = np.random.default_rng(62)
+        floor = rng.uniform((-3, -2, -0.01), (3, 2, 0.01), (2200, 3))
+        wall = rng.uniform((-3, 1.8, 0.1), (3, 1.806, 1.2), (450, 3))
+        source = np.concatenate((floor, wall))
+        pose = (-0.8, -0.12, -0.04, math.radians(4))
+        target = transform_points(source, pose)
+        marks = np.array(((-1.5, 1.80, 0.4), (0.9, 1.80, 0.8), (2.0, 1.80, 0.5)))
+        paired_marks = transform_points(marks, pose)
+        seed = (-0.68, -0.16, 0.0, math.radians(5))
+
+        self.assertIsNone(refine_planar_alignment(source, target, seed))
+        estimate = refine_planar_alignment(source, target, seed, landmark_pairs=(marks, paired_marks))
+        self.assertIsNotNone(estimate)
+        np.testing.assert_allclose(estimate, pose, atol=0.025)
+
+        paired_marks[1, 0] += 0.6
+        self.assertIsNone(refine_planar_alignment(
+            source, target, seed, landmark_pairs=(marks, paired_marks)))
+
     def test_fine_registration_uses_all_centimeter_spaced_points(self):
         from lidar_mapping import _registration_normals, refine_planar_alignment
 
@@ -278,6 +300,20 @@ class LidarMappingTests(unittest.TestCase):
         centers = ((-1.6, 0.2, 0.32), (0.0, 0.0, 0.32))
 
         self.assertEqual(estimate_planar_candidates(floor, floor, robot_centers=centers), ())
+
+    def test_estimate_keeps_feature_match_with_separate_odom_origins(self):
+        rng = np.random.default_rng(833)
+        floor = rng.uniform((-3, -2, 0), (3, 2, 0), (2000, 3))
+        wall = rng.uniform((-2.6, 1.8, 0.20), (2.7, 1.8, 1.2), (600, 3))
+        points = np.concatenate((floor, wall))
+        pose = (-0.8, -0.12, -0.04, math.radians(4))
+        center = (-0.29, 0.0, 0.32)
+
+        candidates = estimate_planar_candidates(
+            points, transform_points(points, pose), robot_centers=(center, center))
+
+        self.assertTrue(candidates)
+        np.testing.assert_allclose(candidates[0], pose, atol=0.06)
 
     def test_distinct_robots_can_be_located_from_shared_surfaces(self):
         rng = np.random.default_rng(30)

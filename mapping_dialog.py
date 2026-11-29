@@ -1196,6 +1196,10 @@ class MappingDialog(QDialog):
         solver = refine_planar_alignment if initial is not None else estimate_planar_candidates
         if initial is None and (centers := self._pair_robot_centers(pair)) is not None:
             solver = partial(solver, robot_centers=centers)
+        elif seed_kind == "markers":
+            source_marks = tuple(self._landmarks[pair[::-1]])
+            target_marks = tuple(self._landmarks[pair])
+            solver = partial(solver, landmark_pairs=(source_marks, target_marks))
         args = (source, target, initial) if initial is not None else (source, target)
         self._status.setText(tr("正在对比 {reference} 与 {current} 的点云…",
                                 reference=self._robot_name(pair[0]),

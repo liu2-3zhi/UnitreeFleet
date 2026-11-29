@@ -386,9 +386,14 @@ class MappingDialogTests(unittest.TestCase):
         dialog._reference_combo.setCurrentIndex(dialog._reference_combo.findData("b"))
         dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData("a"))
         self.assertEqual(dialog.manual_landmarks, original)
-        with patch.object(dialog, "_start_pair_alignment") as refine:
+        pose = (2.0, 0.0, 0.0, 0.0)
+        with patch("mapping_dialog.refine_planar_alignment", return_value=pose) as refine:
             dialog._compare_clouds()
-        refine.assert_called_once_with(("b", "a"), (2.0, 0.0, 0.0, 0.0), seed_kind="markers")
+            dialog._alignment_future.result(timeout=3)
+            dialog._poll_alignment()
+        refine.assert_called_once()
+        self.assertEqual(refine.call_args.args[2], pose)
+        self.assertEqual(refine.call_args.kwargs.get("landmark_pairs"), (original["a"], original["b"]))
 
     def test_ground_cloud_canvas_renders_origin_at_center_and_supports_orbit(self):
         canvas = GroundCloudCanvas()

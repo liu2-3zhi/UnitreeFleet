@@ -614,11 +614,14 @@ def refine_planar_alignment(
     source_points: Any,
     target_points: Any,
     initial_pose: Sequence[float],
+    *,
+    landmark_pairs: tuple[Any, Any] | None = None,
 ) -> tuple[float, float, float, float] | None:
     """Refine an approximate pose against local surfaces in both point clouds.
 
     The fit constrains XYZ translation and yaw. Return None when the matched
     geometry does not constrain all four components or has inadequate overlap.
+    Paired landmarks can constrain horizontal motion along featureless surfaces.
     """
     started = time.perf_counter()
     attempt = registration_attempt.get()
@@ -637,6 +640,32 @@ def refine_planar_alignment(
     if min(len(source), len(target)) < 30:
         reject("insufficient_input_points")
         return None
+    if landmark_pairs is not None:
+        source_marks, target_marks = map(_as_points, landmark_pairs)
+        if (len(source_marks) < 2 or len(source_marks) != len(target_marks)
+                or any(np.max(np.linalg.norm(marks[:, :2] - marks[:, :2].mean(axis=0), axis=1)) < 0.15
+                       for marks in (source_marks, target_marks))):
+            reject("invalid_landmark_geometry")
+            return None
+
+    def fit_system(paired_source, paired_target, normals, pose):
+        origin, radius, system, residuals, weights = _plane_fit_system(
+            paired_source, paired_target, normals)
+        weighted_residuals = residuals * weights
+        if landmark_pairs is not None:
+            moved = _transform_points(source_marks, pose)[:, :2]
+            xy = (moved - origin[:2]) / radius
+            jacobian = np.zeros((len(moved), 2, 4))
+            jacobian[:, 0, 0] = jacobian[:, 1, 1] = 1
+            jacobian[:, 0, 3], jacobian[:, 1, 3] = -xy[:, 1], xy[:, 0]
+            # Keep the clicked points soft while making their weight independent
+            # of the number of repeated returns on the same surface.
+            weight = 0.20 * np.linalg.norm(weights) / math.sqrt(len(moved))
+            system = np.vstack((system, weight * jacobian.reshape(-1, 4)))
+            weighted_residuals = np.concatenate((
+                weighted_residuals, weight * (moved - target_marks[:, :2]).ravel()))
+        return origin, radius, system, residuals, weighted_residuals
+
     models = []
     for points in (source, target):
         index = _neighbor_index(points)
@@ -649,9 +678,9 @@ def refine_planar_alignment(
             if min(forward, reverse) < 30:
                 reject("too_few_surface_matches", forward=forward, reverse=reverse)
                 return None
-            origin, radius, system, residuals, weights = _plane_fit_system(
-                paired_source, paired_target, normals)
-            delta, _, _, singular = np.linalg.lstsq(system, -residuals * weights, rcond=None)
+            origin, radius, system, _, weighted_residuals = fit_system(
+                paired_source, paired_target, normals, pose)
+            delta, _, _, singular = np.linalg.lstsq(system, -weighted_residuals, rcond=None)
             if singular[-1] < 0.045 * singular[0]:
                 reject("underconstrained_pose", strength=round(float(singular[-1] / singular[0]), 4))
                 return None
@@ -668,7 +697,7 @@ def refine_planar_alignment(
     if min(forward, reverse) < 30 or min(forward / len(source), reverse / len(target)) < 0.12:
         reject("insufficient_bidirectional_overlap", forward=forward, reverse=reverse)
         return None
-    _, _, system, residuals, _ = _plane_fit_system(paired_source, paired_target, normals)
+    _, _, system, residuals, _ = fit_system(paired_source, paired_target, normals, pose)
     singular = np.linalg.svd(system, compute_uv=False)
     errors = np.abs(residuals)
     median_error, p90_error = np.quantile(errors, (0.50, 0.90))
@@ -682,6 +711,12 @@ def refine_planar_alignment(
         reject("insufficient_surface_fit", median_m=round(float(median_error), 4),
                p90_m=round(float(p90_error), 4), worst_surface_m=round(worst_surface_error, 4))
         return None
+    if landmark_pairs is not None:
+        mark_errors = np.linalg.norm(
+            _transform_points(source_marks, pose)[:, :2] - target_marks[:, :2], axis=1)
+        if np.max(mark_errors) > 0.18:
+            reject("inconsistent_landmarks", max_error_m=round(float(np.max(mark_errors)), 3))
+            return None
     if (np.linalg.norm(pose[:2] - seed[:2]) > 1.5 or abs(pose[2] - seed[2]) > 0.35
             or abs(math.remainder(pose[3] - seed[3], math.tau)) > math.radians(45)):
         reject("correction_limit")
@@ -1103,9 +1138,15 @@ def estimate_planar_candidates(
         and math.dist(robot_centers[0][:2], robot_centers[1][:2]) >= 1.0
     )
     distinct = []
+    structural_coarse = []
     for score, pose, overlap, features, likelihood in ranked:
         center = _transform_points(source_anchor, pose)[0, :2]
         yaw = math.remainder(pose[3], math.tau)
+        pose = (*pose[:3], yaw)
+        if robot_centers is not None and overlap >= 0.35 and features >= 0.39:
+            # Floor coverage varies with the visible crop. Rank coarse choices
+            # by the common height-band structure before coverage.
+            structural_coarse.append((overlap + 4.0 * features, center, pose))
         if any(np.linalg.norm(center - other_center) <= 0.40
                and abs(math.remainder(yaw - other_pose[3], math.tau)) <= math.radians(12)
                for other_center, other_pose, _ in distinct):
@@ -1117,7 +1158,7 @@ def estimate_planar_candidates(
         if len(distinct) >= 4 and not near_origin:
             continue
         keep_coarse = near_origin or (robot_centers is None and features >= 0.38)
-        distinct.append((center, (*pose[:3], yaw), keep_coarse))
+        distinct.append((center, pose, keep_coarse))
         logger.debug(
             "点云配准候选 attempt=%s candidate=%d score=%.3f overlap=%.3f "
             "feature_overlap=%.3f feature_source=%s distance_likelihood=%s "
@@ -1135,7 +1176,23 @@ def estimate_planar_candidates(
         elif keep_coarse:
             coarse_distinct.append(pose)
             logger.info("点云位置估算 attempt=%s coarse_fallback pose=%s", attempt, pose)
-    candidates = (precise_distinct + coarse_distinct)[:4]
+    if robot_centers is not None and not (precise_distinct or coarse_distinct):
+        structure_matches = []
+        for _, center, pose in sorted(structural_coarse, key=lambda item: item[0], reverse=True):
+            if any(np.linalg.norm(center - other_center) <= 0.40
+                   and abs(math.remainder(pose[3] - other_pose[3], math.tau)) <= math.radians(12)
+                   for other_center, other_pose in structure_matches):
+                continue
+            logger.info("点云位置估算 attempt=%s feature_coarse_fallback pose=%s", attempt, pose)
+            structure_matches.append((center, pose))
+            if len(structure_matches) == 4:
+                break
+        if structure_matches:
+            coarse_distinct = [pose for _, pose in structure_matches]
+    candidates = precise_distinct + coarse_distinct
+    if robot_centers is not None and precise_distinct:
+        candidates = precise_distinct
+    candidates = candidates[:4]
     logger.info(
         "点云位置估算 attempt=%s outcome=%s candidates=%d source_points=%d target_points=%d "
         "seeds=%d refined=%d overlap_passed=%d best_score=%.3f overlapping_bodies=%d elapsed_ms=%.1f",
