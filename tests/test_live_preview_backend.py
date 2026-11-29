@@ -163,6 +163,21 @@ class LivePreviewTests(unittest.TestCase):
         self.emit_points(callback)
         self.assertEqual(len(self.preview_clouds), 1)
 
+    def test_mapping_preview_keeps_full_frame_for_calibration(self):
+        received = []
+        self.manager.mapping_preview_cloud.connect(
+            lambda _robot_id, points, metadata: received.append((points, metadata)),
+            Qt.ConnectionType.DirectConnection)
+        self.manager.set_mapping_preview((self.robot.id,)).result(timeout=2)
+        callback = self.robot.conn.subscriptions[self.lidar_topic]
+        points = np.arange(60_003, dtype=np.float64).reshape(-1, 3) / 100
+
+        callback({"data": {"frame_id": "odom", "resolution": 0.01, "data": {"points": points}}})
+
+        preview, metadata = received[0]
+        np.testing.assert_array_equal(preview, points)
+        self.assertEqual(metadata.resolution_m, 0.01)
+
     def test_mapping_preview_shares_stream_with_live_preview_and_capture(self):
         first, conn = self.robot, self.robot.conn
         second = RobotInfo("second", "Second", ROBOT_TYPE_GO2)

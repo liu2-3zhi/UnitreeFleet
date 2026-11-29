@@ -1,5 +1,6 @@
-import json
+import base64
 import os
+import re
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -18,7 +19,39 @@ from mapping_viewer import (
 )
 
 
+def _decode_cloud(html: str) -> np.ndarray:
+    payload = re.search(
+        r'<script id="point-data" type="application/octet-stream" data-float-bytes="([48])">([A-Za-z0-9+/=]*)</script>',
+        html,
+    )
+    if payload is None:
+        raise AssertionError("Expected offline binary point data")
+    return np.frombuffer(base64.b64decode(payload[2]), dtype=f"<f{payload[1]}").reshape(-1, 3)
+
+
 class MappingViewerTests(unittest.TestCase):
+    def test_html_embeds_dense_numpy_cloud_in_height_order_without_dropping_points(self):
+        points = np.zeros((100_001, 3), dtype=np.float64)
+        points[:, 0] = np.arange(len(points))
+        points[:, 2] = np.arange(len(points))[::-1] / 100_000
+
+        with patch("mapping_viewer._three_source", return_value=""):
+            html = build_point_cloud_html(points)
+
+        decoded = _decode_cloud(html)
+        self.assertEqual(decoded.dtype, np.dtype("<f8"))
+        np.testing.assert_array_equal(decoded, points[::-1])
+
+    def test_embedded_float32_data_preserves_noncontiguous_input(self):
+        points = np.array([[1, 2, 0], [3, 4, 0], [5, 6, -0.5]], dtype=">f4")
+
+        with patch("mapping_viewer._three_source", return_value=""):
+            html = build_point_cloud_html(points[::-1])
+
+        decoded = _decode_cloud(html)
+        self.assertEqual(decoded.dtype, np.dtype("<f4"))
+        np.testing.assert_array_equal(decoded, points[::-1])
+
     def test_normalize_points_accepts_sequences_and_xyz_mappings(self):
         points = normalize_points([(1, 2, 3), {"x": 4, "y": 5, "z": 6}])
 
@@ -38,7 +71,7 @@ class MappingViewerTests(unittest.TestCase):
         self.assertIn('id="reset-view"', html)
         self.assertIn('canvas.getContext("webgl2"', html)
         self.assertIn('canvas.getContext("webgl"', html)
-        self.assertIn("1.0,2.0,3.0", html)
+        np.testing.assert_array_equal(_decode_cloud(html), [[1.0, 2.0, 3.0]])
         self.assertNotIn("<script src=", html.lower())
         self.assertNotIn("<link rel=\"preload\"", html.lower())
 
@@ -52,7 +85,9 @@ class MappingViewerTests(unittest.TestCase):
         html = build_point_cloud_html([(1, 2, 3)], title="Axes")
 
         self.assertIn("const nativeToScene = (x, y, z) => [y, z, -x]", html)
-        self.assertIn("nativeToScene(...POINTS[index])", html)
+        self.assertIn("positions[offset] = y;", html)
+        self.assertIn("positions[offset + 1] = z;", html)
+        self.assertIn("positions[offset + 2] = -x;", html)
         self.assertIn("new THREE.Vector3(...nativeToScene(...axis))", html)
         self.assertIn("sceneAxes.geometry.applyMatrix4(new THREE.Matrix4().makeBasis(...axesDirections))", html)
         self.assertIn("size: 3, vertexColors: true, sizeAttenuation: false", html)
@@ -111,7 +146,7 @@ class MappingViewerTests(unittest.TestCase):
         opened_url = open_url.call_args.args[0]
         self.assertIsInstance(opened_url, QUrl)
         self.assertEqual(Path(opened_url.toLocalFile()), output)
-        self.assertEqual(json.loads(output.read_text(encoding="utf-8").split("const POINTS = ", 1)[1].split(";", 1)[0]), [[0.0, 0.0, 0.0]])
+        np.testing.assert_array_equal(_decode_cloud(output.read_text(encoding="utf-8")), [[0, 0, 0]])
 
 
 if __name__ == "__main__":

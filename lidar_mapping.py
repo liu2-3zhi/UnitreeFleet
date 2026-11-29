@@ -102,6 +102,7 @@ class PointCloudMap:
             raise ValueError("max_points must be a positive integer or None")
         self.voxel_size = voxel_size
         self.max_points = int(max_points) if max_points is not None else None
+        self._point_keys: set[bytes] | None = None
         self._voxels: dict[tuple[int, int, int], int] = {}
         self._voxel_counts: dict[tuple[int, int, int], int] = {}
         self._points = np.empty((0, 3), dtype=np.float64)
@@ -111,6 +112,13 @@ class PointCloudMap:
         self._lock = threading.RLock()
         if points is not None:
             self._insert_points(_as_points(points))
+
+    @classmethod
+    def full_resolution(cls) -> "PointCloudMap":
+        """Accumulate distinct XYZ coordinates without re-voxelizing them."""
+        cloud = cls(voxel_size=None, max_points=None)
+        cloud._point_keys = set()
+        return cloud
 
     def _reserve_points(self, size: int) -> None:
         if size <= len(self._points):
@@ -123,6 +131,10 @@ class PointCloudMap:
         self._points = points
 
     def _insert_points(self, points: np.ndarray) -> None:
+        if self._point_keys is not None:
+            self._insert_distinct_points(points, self._point_keys)
+            return
+
         if self.voxel_size is None:
             available = len(points)
             if self.max_points is not None:
@@ -164,6 +176,24 @@ class PointCloudMap:
             return
 
         self._insert_capped_voxels(points, candidates)
+
+    def _insert_distinct_points(self, points: np.ndarray, keys: set[bytes]) -> None:
+        # Use the exact XYZ bytes as the key and normalize negative zero.
+        points += 0.0
+        packed = memoryview(np.ascontiguousarray(points)).cast("B")
+        stride = points.shape[1] * points.itemsize
+        new_rows: dict[bytes, int] = {}
+        for row, start in enumerate(range(0, len(packed), stride)):
+            key = bytes(packed[start:start + stride])
+            if key not in keys:
+                new_rows.setdefault(key, row)
+        if not new_rows:
+            return
+        end = self._size + len(new_rows)
+        self._reserve_points(end)
+        self._points[self._size:end] = points[list(new_rows.values())]
+        keys.update(new_rows)
+        self._size = end
 
     def _insert_capped_voxels(self, points, candidates) -> None:
         # Keep the best-ranked occupied voxels across the entire scan. A
@@ -265,10 +295,8 @@ class PointCloudMap:
     def get_points(self, max_points: int | None = None) -> np.ndarray:
         return self.snapshot(max_points=max_points)
 
-    def to_pcd(self, max_points: int | None = None) -> str:
-        # PCD is the archival path and always includes the complete retained map.
-        del max_points
-        points = self.snapshot()
+    @staticmethod
+    def _pcd_lines(points):
         lines = [
             "# .PCD v0.7 - Point Cloud Data file format",
             "VERSION 0.7",
@@ -282,12 +310,21 @@ class PointCloudMap:
             f"POINTS {len(points)}",
             "DATA ascii",
         ]
-        lines.extend("%.9g %.9g %.9g" % tuple(point) for point in points)
-        return "\n".join(lines) + "\n"
+        yield "\n".join(lines) + "\n"
+        for point in points:
+            yield "%.9g %.9g %.9g\n" % tuple(point)
+
+    def to_pcd(self, max_points: int | None = None) -> str:
+        # PCD is the archival path and always includes the complete retained map.
+        del max_points
+        return "".join(self._pcd_lines(self.snapshot()))
 
     def export_pcd(self, path: os.PathLike[str] | str, max_points: int | None = None) -> Path:
+        del max_points
         target = Path(path)
-        target.write_text(self.to_pcd(max_points=max_points), encoding="utf-8")
+        points = self.snapshot()
+        with target.open("w", encoding="utf-8") as output:
+            output.writelines(self._pcd_lines(points))
         return target
 
     save_pcd = export_pcd
@@ -297,7 +334,7 @@ class PointCloudMap:
         cls,
         source: os.PathLike[str] | str,
         voxel_size: float | None = None,
-        max_points: int | None = 300_000,
+        max_points: int | None = None,
     ) -> "PointCloudMap":
         text = _read_pcd_source(source)
         points = _parse_pcd_ascii(text)
@@ -308,7 +345,7 @@ class PointCloudMap:
         cls,
         path: os.PathLike[str] | str,
         voxel_size: float | None = None,
-        max_points: int | None = 300_000,
+        max_points: int | None = None,
     ) -> "PointCloudMap":
         return cls.from_pcd(path, voxel_size=voxel_size, max_points=max_points)
 
@@ -1203,7 +1240,7 @@ def parse_native_lidar_message(message: Mapping[str, Any]) -> tuple[np.ndarray, 
                     continue
             elif key == "resolution":
                 value = _numeric(value)
-                if value is None:
+                if value is None or value <= 0:
                     continue
             metadata[key] = value
             break

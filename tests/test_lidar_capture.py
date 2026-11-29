@@ -138,6 +138,27 @@ class LidarCaptureTests(unittest.TestCase):
         self.assertEqual(point_map.point_count, 2)
         self.assertEqual(point_map.snapshot().tolist(), [[4.0, 5.0, 6.0], [7.0, 8.0, 9.0]])
 
+    def test_default_capture_preserves_native_detail_and_records_source_resolution(self):
+        from lz4.block import compress
+        from unitree_webrtc_connect.lidar.lidar_decoder_native import LidarDecoder
+
+        self.manager.start_lidar_capture(self.robot.id).result(timeout=2)
+        point_map = self.manager._lidar_sessions[self.robot.id]["map"]
+        callback = self.robot.conn.datachannel.pub_sub.subscriptions["rt/utlidar/voxel_map_compressed"]
+
+        for resolution in (0.025, 0.025, 0.01):
+            data = {"frame_id": "odom", "resolution": resolution, "origin": [0, 0, 0], "src_size": 1}
+            compressed = compress(bytes([0b11000000]), store_size=False)
+            data["data"] = LidarDecoder().decode(compressed, data)
+            callback({"data": data})
+
+        self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
+        self.assertEqual(point_map.snapshot().tolist(), [[0, 0, 0], [0.025, 0, 0], [0.01, 0, 0]])
+        self.assertEqual(point_map.capture_metadata["first"]["resolution_m"], 0.025)
+        self.assertEqual(point_map.capture_metadata["last"]["resolution_m"], 0.01)
+        self.assertEqual(point_map.capture_metadata["source_resolutions_m"], (0.01, 0.025))
+        self.assertIsNone(point_map.max_points)
+
     def test_capture_drops_replayed_frames_until_connection_changes(self):
         topic = "rt/utlidar/voxel_map_compressed"
 

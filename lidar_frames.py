@@ -60,6 +60,7 @@ class LidarFrameMetadata:
     pose: tuple[float, float, float, float] | None
     connection: object
     source_frame_id: str | None = None
+    resolution_m: float | None = None
 
     def diagnostics(self):
         return {
@@ -71,6 +72,7 @@ class LidarFrameMetadata:
             "received_monotonic": self.received_monotonic,
             "captured_monotonic": self.captured_monotonic,
             "pose": self.pose,
+            "resolution_m": self.resolution_m,
         }
 
 
@@ -80,11 +82,13 @@ class LidarSourceClock:
     def __init__(self):
         self._latest = {}
 
-    def observe(self, *, frame_id, source_frame_id, stamp, pose, received, connection):
+    def observe(self, *, frame_id, source_frame_id, stamp, pose, received, connection,
+                resolution_m=None):
         source_time = _source_time(stamp)
         if source_time is None:
             return LidarFrameMetadata(
-                frame_id, deepcopy(stamp), None, None, received, None, pose, connection, source_frame_id)
+                frame_id, deepcopy(stamp), None, None, received, None, pose, connection,
+                source_frame_id, resolution_m)
         domain, source_ns = source_time
         previous = self._latest.get(domain)
         if previous is not None and source_ns <= previous[0]:
@@ -96,4 +100,5 @@ class LidarSourceClock:
         self._latest[domain] = source_ns, offset
         captured = min(received, source_seconds + offset)
         return LidarFrameMetadata(
-            frame_id, deepcopy(stamp), domain, source_ns, received, captured, pose, connection, source_frame_id)
+            frame_id, deepcopy(stamp), domain, source_ns, received, captured, pose, connection,
+            source_frame_id, resolution_m)

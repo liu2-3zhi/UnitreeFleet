@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import atexit
+import base64
 import html
 import json
 import logging
@@ -9,11 +11,11 @@ import math
 import os
 import sys
 import tempfile
-import atexit
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PyQt6.QtCore import QUrl
 from PyQt6.QtGui import QDesktopServices
 from i18n import get_language, tr
@@ -78,9 +80,19 @@ def _three_source() -> str:
 
 def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") -> str:
     """Build a self-contained HTML document with a Three.js point cloud."""
-    normalized = normalize_points(points)
+    if isinstance(points, np.ndarray) and points.ndim == 2 and points.shape[1] == 3 and points.dtype.kind in "fiu":
+        dtype = "<f4" if points.dtype.kind == "f" and points.dtype.itemsize <= 4 else "<f8"
+        coordinates = points.astype(dtype, copy=False)
+        if not np.isfinite(coordinates).all():
+            raise ValueError("point coordinates must be finite")
+    else:
+        coordinates = np.asarray(normalize_points(points), dtype="<f8").reshape(-1, 3)
+    point_count = len(coordinates)
+    if point_count:
+        # A height interval becomes a single draw range in both WebGL 1 and 2.
+        coordinates = coordinates[np.argsort(coordinates[:, 2], kind="stable")]
+    point_data = base64.b64encode(memoryview(coordinates).cast("B")).decode("ascii") if point_count else ""
     safe_title = str(title) if title is not None else "Point Cloud"
-    points_json = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
     english = get_language() == "en"
     count_label = "points" if english else "个点"
     context_lost_label = ("WebGL context lost; reload to restore" if english
@@ -97,9 +109,9 @@ def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") ->
     axes_palette_json = json.dumps(AXIS_COLORS)
     height_legend = ""
     height_filter = ""
-    if normalized:
-        low = min(point[2] for point in normalized)
-        high = max(point[2] for point in normalized)
+    if point_count:
+        low = float(coordinates[0, 2])
+        high = float(coordinates[-1, 2])
         if high > low:
             decimals = min(8, max(2, math.ceil(-math.log10(high - low)) + 1))
             values = [high, (low + high) / 2, low]
@@ -162,20 +174,21 @@ def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") ->
 <body>
 <canvas id="canvas" aria-label="3D point cloud"></canvas>
 <canvas id="orientation-axes" width="76" height="72" aria-label="XY"></canvas>
-{"<div id='origin-marker' aria-hidden='true'></div>" if normalized else ""}
+{"<div id='origin-marker' aria-hidden='true'></div>" if point_count else ""}
 <div id="hud"><strong id="title"></strong><br><span id="count" aria-live="polite"></span><br><span id="status" role="status" aria-live="polite"></span>{height_legend}{height_filter}</div>
 <div id="controls">
   <button class="control" id="zoom-in" type="button" aria-label="{zoom_in_label}" title="{zoom_in_label}">+</button>
   <button class="control" id="zoom-out" type="button" aria-label="{zoom_out_label}" title="{zoom_out_label}">−</button>
   <button class="control" id="reset-view" type="button" aria-label="{reset_label}" title="{reset_label}">↻</button>
 </div>
+<script id="point-data" type="application/octet-stream" data-float-bytes="{coordinates.dtype.itemsize}">{point_data}</script>
 <script>{three_source}</script>
 <script>
 "use strict";
-const POINTS = {points_json};
+const pointCount = {point_count};
 const VIEWER_TITLE = {title_json};
 document.getElementById("title").textContent = VIEWER_TITLE;
-document.getElementById("count").textContent = POINTS.length.toLocaleString() + " {count_label}";
+document.getElementById("count").textContent = pointCount.toLocaleString() + " {count_label}";
 const canvas = document.getElementById("canvas");
 const webgl = canvas.getContext("webgl2", {{antialias: true, preserveDrawingBuffer: false}})
   || canvas.getContext("webgl", {{antialias: true, preserveDrawingBuffer: false}});
@@ -198,30 +211,43 @@ const axesDirections = [[1, 0, 0], [0, 1, 0], [0, 0, 1]].map(
 const axesScale = Math.min(window.devicePixelRatio || 1, 2);
 axesCanvas.width = Math.round(76 * axesScale);
 axesCanvas.height = Math.round(72 * axesScale);
-const positions = new Float32Array(POINTS.length * 3);
-const colors = new Float32Array(POINTS.length * 3);
+const positions = new Float32Array(pointCount * 3);
+const colors = new Float32Array(pointCount * 3);
+const dataElement = document.getElementById("point-data");
+const floatBytes = Number(dataElement.dataset.floatBytes);
+const heights = floatBytes === 4 ? new Float32Array(pointCount) : new Float64Array(pointCount);
+let boundingRadius = pointCount ? 0.001 : 1;
+{{
+  const binary = atob(dataElement.textContent);
+  dataElement.remove();
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  const coordinates = new DataView(bytes.buffer);
+  for (let index = 0; index < pointCount; index++) {{
+    const offset = index * 3;
+    const start = offset * floatBytes;
+    const x = floatBytes === 4 ? coordinates.getFloat32(start, true) : coordinates.getFloat64(start, true);
+    const y = floatBytes === 4 ? coordinates.getFloat32(start + 4, true) : coordinates.getFloat64(start + 8, true);
+    const z = floatBytes === 4 ? coordinates.getFloat32(start + 8, true) : coordinates.getFloat64(start + 16, true);
+    positions[offset] = y;
+    positions[offset + 1] = z;
+    positions[offset + 2] = -x;
+    heights[index] = z;
+    boundingRadius = Math.max(boundingRadius, Math.hypot(x, y, z));
+  }}
+}}
 const heightColors = {palette_json}.map(hex => {{
   const value = Number.parseInt(hex.slice(1), 16);
   return [(value >> 16) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255];
 }});
-let minZ = Infinity;
-let maxZ = -Infinity;
-let boundingRadius = 0.001;
-for (let index = 0; index < POINTS.length; index++) {{
-  const z = POINTS[index][2];
-  const displayPoint = nativeToScene(...POINTS[index]);
-  positions.set(displayPoint, index * 3);
-  minZ = Math.min(minZ, z);
-  maxZ = Math.max(maxZ, z);
-  boundingRadius = Math.max(boundingRadius, Math.hypot(...displayPoint));
-}}
-if (!POINTS.length) boundingRadius = 1;
+const minZ = heights[0];
+const maxZ = heights[pointCount - 1];
 const center = new THREE.Vector3();
 const extent = boundingRadius * 2;
 const zSpan = maxZ - minZ;
 const color = new THREE.Color();
-for (let index = 0; index < POINTS.length; index++) {{
-  const height = zSpan > 0 ? (POINTS[index][2] - minZ) / zSpan : 0.5;
+for (let index = 0; index < pointCount; index++) {{
+  const height = zSpan > 0 ? (heights[index] - minZ) / zSpan : 0.5;
   const position = height * (heightColors.length - 1);
   const start = Math.floor(position);
   const amount = position - start;
@@ -233,15 +259,16 @@ for (let index = 0; index < POINTS.length; index++) {{
     from[2] + (to[2] - from[2]) * amount,
     THREE.SRGBColorSpace
   );
-  colors.set([color.r, color.g, color.b], index * 3);
+  const offset = index * 3;
+  colors[offset] = color.r;
+  colors[offset + 1] = color.g;
+  colors[offset + 2] = color.b;
 }}
 const geometry = new THREE.BufferGeometry();
 geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
 geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-const indexArray = POINTS.length > 65535 ? new Uint32Array(POINTS.length) : new Uint16Array(POINTS.length);
-for (let index = 0; index < indexArray.length; index++) indexArray[index] = index;
-geometry.setIndex(new THREE.BufferAttribute(indexArray, 1));
-geometry.setDrawRange(0, POINTS.length);
+geometry.boundingSphere = new THREE.Sphere(center, boundingRadius);
+geometry.setDrawRange(0, pointCount);
 const material = new THREE.PointsMaterial({{size: 3, vertexColors: true, sizeAttenuation: false}});
 scene.add(new THREE.Points(geometry, material));
 const sceneAxes = new THREE.AxesHelper(extent * 0.35);
@@ -361,6 +388,15 @@ function requestRender() {{
 const minHeightInput = document.getElementById("min-height");
 const maxHeightInput = document.getElementById("max-height");
 const resetHeightButton = document.getElementById("reset-height");
+function heightBoundary(height, inclusive) {{
+  let lo = 0, hi = pointCount;
+  while (lo < hi) {{
+    const middle = Math.floor((lo + hi) / 2);
+    if (heights[middle] < height || (inclusive && heights[middle] === height)) lo = middle + 1;
+    else hi = middle;
+  }}
+  return lo;
+}}
 function applyHeightFilter() {{
   if (!minHeightInput || !maxHeightInput) return;
   const minimum = Number.parseFloat(minHeightInput.value);
@@ -374,16 +410,13 @@ function applyHeightFilter() {{
     status.textContent = "{tr("最低高度必须小于或等于最高高度")}";
     return;
   }}
-  let visible = 0;
-  for (let index = 0; index < POINTS.length; index++) {{
-    const height = POINTS[index][2];
-    if (height >= minimum && height <= maximum) indexArray[visible++] = index;
-  }}
-  geometry.setDrawRange(0, visible);
-  geometry.index.needsUpdate = true;
-  document.getElementById("count").textContent = visible === POINTS.length
-    ? POINTS.length.toLocaleString() + " {count_label}"
-    : visible.toLocaleString() + " / " + POINTS.length.toLocaleString() + " {count_label}";
+  const start = heightBoundary(minimum, false);
+  const end = heightBoundary(maximum, true);
+  const visible = end - start;
+  geometry.setDrawRange(start, visible);
+  document.getElementById("count").textContent = visible === pointCount
+    ? pointCount.toLocaleString() + " {count_label}"
+    : visible.toLocaleString() + " / " + pointCount.toLocaleString() + " {count_label}";
   status.textContent = "";
   requestRender();
 }}

@@ -1598,7 +1598,7 @@ class RobotManager(QObject):
 
             def cloud_callback(points, _metadata):
                 if self._live_preview.get(robot_id) is state:
-                    self.live_preview_cloud.emit(robot_id, points[::max(1, (len(points) + 4999) // 5000)])
+                    self.live_preview_cloud.emit(robot_id, points[::max(1, (len(points) + 19999) // 20000)])
 
             if robot.is_go2:
                 state["cloud_callback"] = cloud_callback
@@ -1664,7 +1664,7 @@ class RobotManager(QObject):
             if not _preview_only and existing.get("preview_only"):
                 existing["preview_only"] = False
                 existing["capture"] = True
-                existing["map"] = map_obj if map_obj is not None else existing["map"]
+                existing["map"] = map_obj if map_obj is not None else PointCloudMap.full_resolution()
                 existing["map_pose"] = tuple(map_pose) if map_pose is not None else None
                 existing["frame_id"] = None
                 existing["frames"] = existing["points"] = existing["discarded_frames"] = 0
@@ -1691,7 +1691,7 @@ class RobotManager(QObject):
             "conn": conn,
             "datachannel": datachannel,
             "pub": pub,
-            "map": map_obj if map_obj is not None else PointCloudMap(voxel_size=0.05),
+            "map": map_obj if map_obj is not None else PointCloudMap.full_resolution(),
             "map_pose": tuple(map_pose) if map_pose is not None else None,
             "frames": 0,
             "points": 0,
@@ -1706,6 +1706,7 @@ class RobotManager(QObject):
             "capture": not _preview_only,
             "preview_callbacks": set(),
             "last_preview_emit": 0.0,
+            "last_resolution_m": None,
             "capture_started": time.monotonic(),
         }
 
@@ -1723,18 +1724,20 @@ class RobotManager(QObject):
                 metadata = clock.observe(
                     frame_id=frame_id, source_frame_id=source_frame_id,
                     stamp=parsed.get("stamp"), pose=parsed.get("pose"),
-                    received=now, connection=conn)
+                    received=now, connection=conn, resolution_m=parsed.get("resolution"))
                 if metadata is None:
                     logger.debug("[%s] Dropped replayed LiDAR stamp %r", robot.name, parsed.get("stamp"))
                     return
+                if metadata.resolution_m != session["last_resolution_m"]:
+                    session["last_resolution_m"] = metadata.resolution_m
+                    logger.info("[%s] LiDAR source resolution_m=%r frame=%s",
+                                robot.name, metadata.resolution_m, frame_id)
                 if session["preview_callbacks"] and now - session["last_preview_emit"] >= 0.25:
                     session["last_preview_emit"] = now
-                    step = max(1, (len(points) + 19999) // 20000)
-                    preview_points = points[::step].copy()
-                    preview_points.setflags(write=False)
+                    points.setflags(write=False)
                     for preview_callback in tuple(session["preview_callbacks"]):
                         try:
-                            preview_callback(preview_points, metadata)
+                            preview_callback(points, metadata)
                         except Exception:
                             logger.debug("[%s] 点云预览回调失败", robot.name, exc_info=True)
                 if session["preview_only"]:
@@ -1767,10 +1770,14 @@ class RobotManager(QObject):
                 session["map"].add_frame(points, pose=session["map_pose"])
                 diagnostics = metadata.diagnostics()
                 previous_capture = getattr(session["map"], "capture_metadata", {})
+                resolutions = previous_capture.get("source_resolutions_m", ())
+                if metadata.resolution_m is not None and metadata.resolution_m not in resolutions:
+                    resolutions = tuple(sorted((*resolutions, metadata.resolution_m)))
                 session["map"].capture_metadata = {
                     "first": previous_capture.get("first", diagnostics),
                     "last": diagnostics,
                     "source_frames": session["frames"] + 1,
+                    "source_resolutions_m": resolutions,
                 }
                 session["frames"] += 1
                 session["points"] += len(points)

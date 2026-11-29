@@ -17,6 +17,14 @@ from lidar_mapping import (
 
 
 class LidarMappingTests(unittest.TestCase):
+    def test_full_resolution_only_deduplicates_identical_coordinates(self):
+        point_map = PointCloudMap.full_resolution()
+
+        point_map.add_frame([[0, 0, 0], [0.025, 0, 0], [0.025, 0, 0]])
+        point_map.add_frame([[-0.0, 0, 0], [0.034, 0, 0], [0.025, 0, 0]])
+
+        self.assertEqual(point_map.snapshot().tolist(), [[0, 0, 0], [0.025, 0, 0], [0.034, 0, 0]])
+
     def test_add_frame_transforms_points_and_downsamples_voxels(self):
         point_map = PointCloudMap(voxel_size=1.0)
 
@@ -360,6 +368,15 @@ class LidarMappingTests(unittest.TestCase):
 
         self.assertEqual(restored.point_count, 10)
         self.assertEqual(restored.max_points, None)
+
+    def test_pcd_import_default_preserves_more_than_old_capture_limit(self):
+        point_map = PointCloudMap.full_resolution()
+        points = np.column_stack((np.arange(300_001), np.zeros(300_001), np.zeros(300_001)))
+        point_map.add_frame(points)
+
+        restored = PointCloudMap.from_pcd(point_map.to_pcd())
+
+        self.assertEqual(restored.point_count, 300_001)
 
     def test_parser_handles_native_nested_data_and_robot_pose(self):
         message = {

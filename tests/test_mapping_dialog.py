@@ -106,7 +106,7 @@ class MappingDialogTests(unittest.TestCase):
         for rid in robot_ids:
             cloud = dialog._scan_maps[rid]
             cloud.coordinate_frame = "odom"
-            cloud.add_frame([(1, 0, 0)])
+            cloud.add_frame([(1, 0, 0), (1.01, 0, 0)])
         with patch.object(self.manager, "stop_lidar_capture", return_value=started) as stop:
             dialog._stop_btn.click()
             self.assertEqual(stop.call_count, 2)
@@ -116,16 +116,39 @@ class MappingDialogTests(unittest.TestCase):
         self.assertIsNone(dialog._current_points())
         _, captured, capture_metadata = self.archive.submit.call_args.args
         self.assertEqual(captured, dialog._scan_maps)
-        self.assertEqual(capture_metadata["devices"][0]["sampling"]["voxel_size"], 0.05)
+        sampling = capture_metadata["devices"][0]["sampling"]
+        self.assertIsNone(sampling["voxel_size"])
+        self.assertIsNone(sampling["max_points"])
         dialog._merge_btn.click()
         dialog._alignment_future.result(timeout=3)
         dialog._poll_alignment()
-        np.testing.assert_allclose(dialog._current_points(), [(1, 0, 0), (2, 4, 0)])
+        np.testing.assert_allclose(dialog._current_points(),
+                                   [(1, 0, 0), (1.01, 0, 0), (2, 4, 0), (2, 4.01, 0)])
         stage, clouds, metadata = self.archive.submit.call_args.args
         self.assertTrue(stage.startswith("combined-"))
         self.assertIs(clouds["combined"], dialog._merged_map)
         self.assertIn("go2-b", metadata["poses"])
-        self.assertEqual(metadata["sampling"]["point_count"], 2)
+        self.assertEqual(metadata["sampling"]["point_count"], 4)
+
+    def test_three_device_merge_keeps_close_points_after_pose_transforms(self):
+        maps = {
+            "a": PointCloudMap.full_resolution(),
+            "b": PointCloudMap.full_resolution(),
+            "c": PointCloudMap.full_resolution(),
+        }
+        for point_map in maps.values():
+            point_map.add_frame([[0, 0, 0], [0.025, 0, 0]])
+        poses = {
+            "a": (0, 0, 0, 0),
+            "b": (0.001, 0, 0, math.pi / 4),
+            "c": (0.002, 0, 0, -math.pi / 4),
+        }
+
+        merged = MappingDialog._merge_scanned_clouds(maps, poses)
+
+        self.assertEqual(merged.point_count, 6)
+        self.assertIsNone(merged.max_points)
+        self.assertIsNone(merged.voxel_size)
 
     def test_joint_scan_cannot_merge_if_data_is_missing_or_frame_changes(self):
         for rid in ("a", "b"):
@@ -616,9 +639,12 @@ class MappingDialogTests(unittest.TestCase):
         self.assertIn("设备甲", self.dialog._stats.text())
         self.assertNotIn("设备乙", self.dialog._stats.text())
 
-    def test_pcd_export_keeps_points_above_preview_sample_limit(self):
+    def test_viewer_and_pcd_export_keep_points_above_previous_sample_limit(self):
         points = [[float(index), 0.0, 0.0] for index in range(100_001)]
         self.dialog._map = PointCloudMap(voxel_size=None, points=points, max_points=None)
+        with patch("mapping_dialog.open_point_cloud_viewer") as view:
+            self.dialog._open_viewer()
+        self.assertEqual(len(view.call_args.args[0]), 100_001)
 
         with tempfile.TemporaryDirectory() as temp_dir:
             output = str(Path(temp_dir) / "full.pcd")

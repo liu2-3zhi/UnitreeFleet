@@ -49,6 +49,7 @@ from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED
 _IDENTITY_POSE = (0.0, 0.0, 0.0, 0.0)
 logger = logging.getLogger("unitree.mapping")
 _REGISTERED_FRAMES = {"odom", "map", "world"}
+_CANVAS_POINT_LIMIT = 20_000
 _CYCLE_TRANSLATION_TOLERANCE_M = 0.15
 _CYCLE_HEADING_TOLERANCE_DEG = 5.0
 
@@ -135,13 +136,15 @@ class GroundCloudCanvas(_PreviewSurface):
     def set_cloud(self, points, overlay=None, landmarks=(), origins=()):
         points = np.asarray(points, dtype=np.float64)
         self._points = points if points.ndim == 2 and points.shape[1:] == (3,) else np.empty((0, 3))
-        if len(self._points) > 8000:
-            self._points = self._points[np.linspace(0, len(self._points) - 1, 8000, dtype=np.int64)]
+        if len(self._points) > _CANVAS_POINT_LIMIT:
+            indices = np.linspace(0, len(self._points) - 1, _CANVAS_POINT_LIMIT, dtype=np.int64)
+            self._points = self._points[indices]
         self._overlay = np.asarray(overlay, dtype=np.float64) if overlay is not None else np.empty((0, 3))
         if self._overlay.ndim != 2 or self._overlay.shape[1:] != (3,):
             self._overlay = np.empty((0, 3))
-        if len(self._overlay) > 8000:
-            self._overlay = self._overlay[np.linspace(0, len(self._overlay) - 1, 8000, dtype=np.int64)]
+        if len(self._overlay) > _CANVAS_POINT_LIMIT:
+            indices = np.linspace(0, len(self._overlay) - 1, _CANVAS_POINT_LIMIT, dtype=np.int64)
+            self._overlay = self._overlay[indices]
         self._landmarks = list(landmarks)
         self._origins = tuple(origins)
         self._scene_radius = max(
@@ -640,7 +643,7 @@ class MappingDialog(QDialog):
                 if robot_id in self._preview_frames:
                     points = self._preview_frames[robot_id][0]
             elif point_map:
-                points = point_map.snapshot(max_points=8000)
+                points = point_map.snapshot(max_points=_CANVAS_POINT_LIMIT)
             owner_name = (self._mark_robot_combo.currentText() if robot_id == self._mark_robot_id
                           else self._reference_combo.currentText())
             self._mark_title.setText(tr("设备 {name} 的三维点云，点击相同地面特征",
@@ -723,10 +726,11 @@ class MappingDialog(QDialog):
         samples = list(history or [latest])
         points, frame = latest
         if len(samples) > 1:
-            cloud = PointCloudMap(voxel_size=0.05,
-                                  points=np.concatenate([points for points, _ in samples]))
+            cloud = PointCloudMap.full_resolution()
+            for sample_points, _ in samples:
+                cloud.add_frame(sample_points)
         else:
-            cloud = PointCloudMap(voxel_size=None, points=points)
+            cloud = PointCloudMap(voxel_size=None, points=points, max_points=None)
         cloud.coordinate_frame = frame.frame_id or None
         cloud.capture_metadata = {"frames": [metadata.diagnostics() for _, metadata in samples]}
         return cloud
@@ -1357,8 +1361,8 @@ class MappingDialog(QDialog):
         self._comparison_canvas.set_owner_name(
             tr("参考 {reference} / 当前 {current}",
                reference=reference_name, current=current_name))
-        reference_points = self._capture_maps[reference_id].snapshot(max_points=8000)
-        source = self._capture_maps[robot_id].snapshot(max_points=8000)
+        reference_points = self._capture_maps[reference_id].snapshot(max_points=_CANVAS_POINT_LIMIT)
+        source = self._capture_maps[robot_id].snapshot(max_points=_CANVAS_POINT_LIMIT)
         estimate_name = tr("{name}（估算）", name=current_name) if estimated else current_name
         self._comparison_canvas.set_cloud(
             reference_points, overlay=transform_points(source, correction),
@@ -1443,7 +1447,7 @@ class MappingDialog(QDialog):
         self._scan_alignment = self._confirmed_alignment if len(robot_ids) > 1 else None
         self._scan_archive = self._get_calibration_archive() if self._scan_alignment else PointCloudArchive()
         self._scan_id = uuid4().hex[:8]
-        self._scan_maps = {robot_id: PointCloudMap(voxel_size=0.05) for robot_id in robot_ids}
+        self._scan_maps = {robot_id: PointCloudMap.full_resolution() for robot_id in robot_ids}
         self._active_robot_ids = set(robot_ids)
         self._active_robot_id = robot_ids[0]
         self._operations.clear()
@@ -1519,7 +1523,7 @@ class MappingDialog(QDialog):
 
     @staticmethod
     def _merge_scanned_clouds(maps, poses):
-        merged = PointCloudMap(voxel_size=0.04, max_points=500000)
+        merged = PointCloudMap(voxel_size=None, max_points=None)
         for rid, pose in poses.items():
             merged.add_frame(maps[rid].snapshot(), pose=pose)
         return merged
@@ -1706,7 +1710,7 @@ class MappingDialog(QDialog):
 
     def _current_points(self) -> Optional[np.ndarray]:
         map_obj = self._output_map()
-        return map_obj.snapshot(max_points=100000) if map_obj is not None else None
+        return map_obj.snapshot() if map_obj is not None else None
 
     def _output_unavailable(self, operation):
         if len(self._scan_maps) > 1 or len(self._capture_maps) > 1:
