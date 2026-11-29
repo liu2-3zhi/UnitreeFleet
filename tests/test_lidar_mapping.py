@@ -189,6 +189,29 @@ class LidarMappingTests(unittest.TestCase):
         self.assertLess(dy, -abs(dx))
         self.assertLess(abs(math.degrees(candidates[0][3])), 35)
 
+    def test_live_side_by_side_alignment_survives_switching_the_reference(self):
+        from lidar_mapping import refine_planar_candidate
+
+        root = (Path(__file__).parent / "testdata" / "pointcloud"
+                / "live-20261129-201737-side-by-side-reversed")
+        capture = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
+        devices = ("学校的", "宇凡的")
+        source, target = (PointCloudMap.from_pcd(root / capture["clouds"][name]["file"]).snapshot()
+                          for name in devices)
+        centers = tuple(np.asarray(capture["metadata"]["devices"][name]["center"])
+                        for name in devices)
+
+        forward = estimate_planar_candidates(source, target, robot_centers=centers)
+        reverse = estimate_planar_candidates(target, source, robot_centers=centers[::-1])
+        self.assertTrue(forward)
+        self.assertTrue(reverse)
+        source_in_target = transform_points([centers[0]], forward[0])
+        dx, dy, _ = source_in_target[0] - centers[1]
+        self.assertLess(dy, -abs(dx))
+        np.testing.assert_allclose(transform_points(source_in_target, reverse[0])[0], centers[0], atol=0.03)
+        self.assertAlmostEqual(forward[0][3] + reverse[0][3], 0.0, delta=math.radians(1))
+        self.assertIsNotNone(refine_planar_candidate(target, source, reverse[0]))
+
     def test_fine_registration_uses_markers_along_an_underconstrained_wall(self):
         from lidar_mapping import refine_planar_alignment
 

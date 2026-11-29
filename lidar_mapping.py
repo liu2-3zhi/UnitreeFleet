@@ -375,6 +375,12 @@ def transform_points(points: Any, pose: Sequence[float]) -> np.ndarray:
     return _transform_points(_as_points(points), pose)
 
 
+def _inverse_planar_pose(pose):
+    x, y, z, yaw = pose
+    cosine, sine = math.cos(yaw), math.sin(yaw)
+    return (-cosine * x - sine * y, sine * x - cosine * y, -z, -yaw)
+
+
 def _neighbor_index(target: np.ndarray):
     try:
         import cv2
@@ -1036,8 +1042,9 @@ def estimate_planar_candidates(
     Multiple poses represent distinct matches with similar geometric support.
     When supplied, robot_centers are the source and target Go2 body centers in
     their respective cloud frames. For distinct robots, reject overlapping
-    bodies. Matches with insufficient surface constraints can be shown as
-    coarse candidates, subject to the overlap and pose checks below.
+    bodies. When coverage differs substantially, use the smaller cloud as
+    the query. Matches with insufficient surface constraints can be shown as
+    coarse candidates.
     """
     started = time.perf_counter()
     attempt = registration_attempt.get()
@@ -1048,6 +1055,17 @@ def estimate_planar_candidates(
 
     full_source = _as_points(source_points)
     full_target = _as_points(target_points)
+    source = voxel_downsample(full_source, 0.10)
+    target = voxel_downsample(full_target, 0.10)
+    # Directed nearest-neighbor fits favor the better covered search surface.
+    # Small coverage differences alone do not justify changing direction.
+    swapped = robot_centers is not None and len(target) < 0.80 * len(source)
+    if swapped:
+        full_source, full_target = full_target, full_source
+        source, target = target, source
+        robot_centers = robot_centers[::-1]
+        logger.debug("点云位置估算 attempt=%s using_smaller_query source_points=%d target_points=%d",
+                     attempt, len(source), len(target))
     overlapping_bodies = 0
 
     def overlaps_bodies(pose):
@@ -1057,8 +1075,6 @@ def estimate_planar_candidates(
         overlapping_bodies += 1
         return True
 
-    source = voxel_downsample(full_source, 0.10)
-    target = voxel_downsample(full_target, 0.10)
     if min(len(source), len(target)) < 30:
         logger.info(
             "点云位置估算 attempt=%s outcome=rejected reason=insufficient_downsampled_points "
@@ -1328,9 +1344,7 @@ def estimate_planar_candidates(
                     max_yaw_correction=math.radians(16))
                 if reverse is None:
                     continue
-                rx, ry, rz, angle = reverse
-                c, s = math.cos(angle), math.sin(angle)
-                inverse = (-c * rx - s * ry, s * rx - c * ry, -rz, -angle)
+                inverse = _inverse_planar_pose(reverse)
                 if (elevated_overlap(inverse) >= 0.25 and height_band_overlap(inverse) >= 0.23
                         and _registration_overlap(_transform_points(source, inverse), target) >= 0.49):
                     reverse_matches.append(reverse)
@@ -1361,7 +1375,7 @@ def estimate_planar_candidates(
         overlapping_bodies,
         (time.perf_counter() - started) * 1000,
     )
-    return tuple(candidates)
+    return tuple(map(_inverse_planar_pose, candidates)) if swapped else tuple(candidates)
 
 
 def go2_centers_separated(pose, source_center, target_center):
