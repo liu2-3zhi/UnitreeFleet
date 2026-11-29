@@ -72,6 +72,17 @@ def _validate_voxel_size(value: Any) -> float:
     return size
 
 
+def _voxel_hashes(keys: np.ndarray) -> np.ndarray:
+    unsigned = np.asarray(keys, dtype=np.uint64)
+    values = ((unsigned[:, 0] * np.uint64(73856093))
+              ^ (unsigned[:, 1] * np.uint64(19349663))
+              ^ (unsigned[:, 2] * np.uint64(83492791)))
+    values ^= values >> np.uint64(13)
+    values *= np.uint64(1274126177)
+    values ^= values >> np.uint64(16)
+    return values
+
+
 class PointCloudMap:
     """Thread-safe world-frame point cloud accumulator."""
 
@@ -91,28 +102,39 @@ class PointCloudMap:
             raise ValueError("max_points must be a positive integer or None")
         self.voxel_size = voxel_size
         self.max_points = int(max_points) if max_points is not None else None
-        self._voxels: dict[tuple[int, int, int], np.ndarray] = {}
-        self._raw_points: dict[int, np.ndarray] = {}
-        self._next_raw_key = 0
+        self._voxels: dict[tuple[int, int, int], int] = {}
+        self._voxel_counts: dict[tuple[int, int, int], int] = {}
+        self._points = np.empty((0, 3), dtype=np.float64)
+        self._size = 0
         self._dropped_points = 0
         self._cap_reached = False
         self._lock = threading.RLock()
         if points is not None:
             self._insert_points(_as_points(points))
 
-    def _insert_points(self, points: np.ndarray) -> int:
-        current_count = self.point_count
+    def _reserve_points(self, size: int) -> None:
+        if size <= len(self._points):
+            return
+        capacity = max(size, 256, 2 * len(self._points))
+        if self.max_points is not None:
+            capacity = min(capacity, self.max_points)
+        points = np.empty((capacity, 3), dtype=np.float64)
+        points[:self._size] = self._points[:self._size]
+        self._points = points
+
+    def _insert_points(self, points: np.ndarray) -> None:
         if self.voxel_size is None:
             available = len(points)
             if self.max_points is not None:
-                available = min(available, max(0, self.max_points - current_count))
-            for offset, point in enumerate(points[:available]):
-                self._raw_points[self._next_raw_key + offset] = point.copy()
-            self._next_raw_key += available
+                available = min(available, max(0, self.max_points - self._size))
+            end = self._size + available
+            self._reserve_points(end)
+            self._points[self._size:end] = points[:available]
+            self._size = end
             dropped = len(points) - available
             self._dropped_points += dropped
             self._cap_reached |= dropped > 0
-            return available
+            return
 
         voxel_indices = np.floor(points / self.voxel_size).astype(np.int64)
         _, first_indices, voxel_counts = np.unique(
@@ -124,30 +146,79 @@ class PointCloudMap:
         source_order = np.argsort(first_indices)
         first_indices = first_indices[source_order]
         voxel_counts = voxel_counts[source_order]
-        unique_points = points[first_indices]
-        unique_voxels = voxel_indices[first_indices]
-
         candidates = []
-        for voxel, point, count in zip(unique_voxels, unique_points, voxel_counts):
-            key = tuple(int(axis) for axis in voxel)
-            if key not in self._voxels:
-                candidates.append((key, point, int(count)))
+        for voxel, index, count in zip(voxel_indices[first_indices].tolist(), first_indices, voxel_counts):
+            key = tuple(voxel)
+            if key in self._voxels:
+                self._voxel_counts[key] += int(count)
+            else:
+                candidates.append((key, index, int(count)))
 
-        available = len(candidates)
-        if self.max_points is not None:
-            available = min(available, max(0, self.max_points - current_count))
-        for key, point, _ in candidates[:available]:
-            self._voxels[key] = point.copy()
+        end = self._size + len(candidates)
+        if self.max_points is None or end <= self.max_points:
+            self._reserve_points(end)
+            self._points[self._size:end] = points[[index for _, index, _ in candidates]]
+            self._voxels.update((key, row) for row, (key, _, _) in enumerate(candidates, self._size))
+            self._voxel_counts.update((key, count) for key, _, count in candidates)
+            self._size = end
+            return
 
-        dropped = sum(count for _, _, count in candidates[available:])
-        self._dropped_points += dropped
-        self._cap_reached |= dropped > 0
-        return available
+        self._insert_capped_voxels(points, candidates)
+
+    def _insert_capped_voxels(self, points, candidates) -> None:
+        # Keep the best-ranked occupied voxels across the entire scan. A
+        # deterministic bottom-k selection makes the result independent of
+        # frame order while processing each incoming frame in one batch.
+        self._reserve_points(self.max_points)
+        existing_keys = tuple(self._voxels)
+        existing_rows = np.fromiter(self._voxels.values(), dtype=np.int64, count=len(existing_keys))
+        existing_key_array = np.asarray(existing_keys, dtype=np.int64).reshape(-1, 3)
+        incoming_keys = np.asarray([key for key, _, _ in candidates], dtype=np.int64).reshape(-1, 3)
+        keys = np.concatenate((existing_key_array, incoming_keys), axis=0)
+        existing_counts = np.fromiter(
+            (self._voxel_counts[key] for key in existing_keys), dtype=np.int64, count=len(existing_keys))
+        incoming_counts = np.asarray([count for _, _, count in candidates], dtype=np.int64)
+        counts = np.concatenate((existing_counts, incoming_counts))
+        ranks = _voxel_hashes(keys)
+        limit = self.max_points
+        selected = np.argpartition(ranks, limit - 1)[:limit]
+        if len(np.unique(ranks[selected])) < limit:
+            cutoff = ranks[selected].max()
+            lower = np.flatnonzero(ranks < cutoff)
+            tied = np.flatnonzero(ranks == cutoff)
+            tied_keys = keys[tied]
+            tied_order = np.lexsort((tied_keys[:, 2], tied_keys[:, 1], tied_keys[:, 0]))
+            selected = np.concatenate((lower, tied[tied_order[:limit - len(lower)]]))
+
+        existing_selected = selected[selected < len(existing_keys)]
+        keep_existing = np.zeros(len(existing_keys), dtype=bool)
+        keep_existing[existing_selected] = True
+        removed_indices = np.flatnonzero(~keep_existing)
+        removed_rows = existing_rows[removed_indices]
+        for index in removed_indices:
+            key = existing_keys[index]
+            self._voxels.pop(key)
+            self._voxel_counts.pop(key)
+
+        incoming_selected = selected[selected >= len(existing_keys)] - len(existing_keys)
+        free_rows = np.concatenate((
+            np.arange(self._size, limit, dtype=np.int64),
+            removed_rows,
+        ))
+        for candidate_index, row in zip(incoming_selected, free_rows):
+            key, point_index, count = candidates[candidate_index]
+            self._voxels[key] = int(row)
+            self._voxel_counts[key] = int(count)
+            self._points[row] = points[point_index]
+
+        self._size = limit
+        self._dropped_points += int(counts.sum() - counts[selected].sum())
+        self._cap_reached = True
 
     @property
     def point_count(self) -> int:
         with self._lock:
-            return len(self._voxels) if self.voxel_size is not None else len(self._raw_points)
+            return self._size
 
     @property
     def cap_reached(self) -> bool:
@@ -181,23 +252,15 @@ class PointCloudMap:
 
     def snapshot(self, max_points: int | None = None) -> np.ndarray:
         """Return a copy of the map, optionally sampled down to a point limit."""
+        if max_points is not None and (
+            isinstance(max_points, bool) or not isinstance(max_points, (int, np.integer)) or max_points <= 0
+        ):
+            raise ValueError("max_points must be a positive integer or None")
         with self._lock:
-            if self.voxel_size is None:
-                points = np.asarray(list(self._raw_points.values()), dtype=np.float64)
-            else:
-                points = np.asarray(list(self._voxels.values()), dtype=np.float64)
-            if points.size == 0:
-                points = np.empty((0, 3), dtype=np.float64)
-        if max_points is None:
-            return points
-        if isinstance(max_points, bool) or not isinstance(max_points, (int, np.integer)):
-            raise ValueError("max_points must be a positive integer or None")
-        if max_points <= 0:
-            raise ValueError("max_points must be a positive integer or None")
-        if len(points) <= max_points:
-            return points
-        indices = np.linspace(0, len(points) - 1, int(max_points), dtype=np.int64)
-        return points[indices]
+            if max_points is None or self._size <= max_points:
+                return self._points[:self._size].copy()
+            indices = np.linspace(0, self._size - 1, int(max_points), dtype=np.int64)
+            return self._points[indices]
 
     def get_points(self, max_points: int | None = None) -> np.ndarray:
         return self.snapshot(max_points=max_points)
@@ -607,6 +670,29 @@ def _registration_overlap(source: np.ndarray, target: np.ndarray, distance_limit
     return math.sqrt(scores[0] * scores[1])
 
 
+def _registration_distance_likelihood(cv2, source_xy, target_xy):
+    """Score occupied cells by their distance to the nearest return in both views."""
+    cell_size = 0.08
+    max_grid_side = 512
+    origin = np.minimum(source_xy.min(axis=0), target_xy.min(axis=0))
+    extent = np.maximum(source_xy.max(axis=0), target_xy.max(axis=0)) - origin
+    # Keep the physical scale fixed. Far outliers must not coarsen all grid cells.
+    if np.any(extent >= cell_size * (max_grid_side - 2)):
+        return None
+    source_cells = np.unique(np.rint((source_xy - origin) / cell_size).astype(np.int64), axis=0)
+    target_cells = np.unique(np.rint((target_xy - origin) / cell_size).astype(np.int64), axis=0)
+    grid_shape = np.maximum(source_cells.max(axis=0), target_cells.max(axis=0)) + 1
+    scores = []
+    for queries, occupied_cells in ((source_cells, target_cells), (target_cells, source_cells)):
+        image = np.ones(grid_shape, dtype=np.uint8)
+        image[tuple(occupied_cells.T)] = 0
+        distance = cv2.distanceTransform(image, cv2.DIST_L2, 5)
+        nearest = distance[tuple(queries.T)] * cell_size
+        # Use observed endpoints only. Empty grid cells carry no free-space evidence.
+        scores.append(float(np.exp(-0.5 * (nearest / 0.12) ** 2).mean()))
+    return math.sqrt(scores[0] * scores[1])
+
+
 def _registration_seeds(cv2, source_xy, target_xy, limit):
     source_center = np.median(source_xy, axis=0)
     target_center = np.median(target_xy, axis=0)
@@ -867,7 +953,7 @@ def estimate_planar_candidates(
             best_overlap = max(best_overlap, overlap)
             best_feature_overlap = max(best_feature_overlap, feature_overlap)
             if overlap >= 0.23 or (overlap >= 0.12 and feature_overlap >= 0.38):
-                refined.append((overlap, feature_overlap, pose))
+                refined.append((overlap, feature_overlap, pose, None))
         logger.debug(
             "点云高度段 attempt=%s band=%s source_points=%d target_points=%d seeds=%d "
             "refined=%d overlap_passed=%d elapsed_ms=%.1f",
@@ -894,13 +980,15 @@ def estimate_planar_candidates(
                 if planar is None:
                     continue
                 refined_count += 1
-                score = _registration_overlap(
-                    _transform_points(source_structure, planar), target_structure, distance_limit=0.18)
+                moved_structure = _transform_points(source_structure, planar)
+                score = _registration_overlap(moved_structure, target_structure, distance_limit=0.18)
                 pose = (planar[0], planar[1], dz, planar[3])
                 overlap = _registration_overlap(_transform_points(source, pose), target)
                 best_overlap = max(best_overlap, overlap)
                 if score >= 0.45 and overlap >= 0.12:
-                    structure_matches.append((overlap, score, pose))
+                    likelihood = _registration_distance_likelihood(
+                        cv2, moved_structure[:, :2], target_structure[:, :2])
+                    structure_matches.append((overlap, score, pose, likelihood))
             if structure_matches:
                 refined = structure_matches
                 structure_search = True
@@ -923,16 +1011,19 @@ def estimate_planar_candidates(
         return ()
     # Overlap across different views of a floor can favor the wrong crop.
     # Give a strong shared feature match more weight than coverage of the floor.
-    feature_weight = 1.5 if max(features for _, features, _ in refined) >= 0.38 else 0.0
+    feature_weight = 1.5 if max(features for _, features, _, _ in refined) >= 0.38 else 0.0
     overlap_weight = 0.5 if structure_search else 1.0
-    ranked = sorted(((overlap_weight * overlap + feature_weight * features, pose, overlap, features)
-                     for overlap, features, pose in refined), reverse=True)
-    best_score = ranked[0][0]
+    ranked = [(overlap_weight * overlap + feature_weight * features, pose, overlap, features, likelihood)
+              for overlap, features, pose, likelihood in refined]
+    best_score = max(item[0] for item in ranked)
+    ranked = [item for item in ranked if item[0] >= best_score * 0.92]
+    # Supplement the ordering only when the same likelihood evidence is available
+    # for every plausible pose. The overlap thresholds still decide plausibility.
+    likelihood_weight = 0.5 if all(item[4] is not None for item in ranked) else 0.0
+    ranked.sort(key=lambda item: item[0] + likelihood_weight * (item[4] or 0.0), reverse=True)
     source_anchor = np.array([[*source_center, 0.0]])
     distinct = []
-    for score, pose, overlap, features in ranked:
-        if score < best_score * 0.92:
-            break
+    for score, pose, overlap, features, likelihood in ranked:
         center = _transform_points(source_anchor, pose)[0, :2]
         yaw = math.remainder(pose[3], math.tau)
         if any(np.linalg.norm(center - other_center) <= 0.40
@@ -942,8 +1033,10 @@ def estimate_planar_candidates(
         distinct.append((center, (*pose[:3], yaw)))
         logger.debug(
             "点云配准候选 attempt=%s candidate=%d score=%.3f overlap=%.3f "
-            "feature_overlap=%.3f feature_source=%s x_m=%.3f y_m=%.3f z_m=%.3f yaw_deg=%.2f",
+            "feature_overlap=%.3f feature_source=%s distance_likelihood=%s "
+            "x_m=%.3f y_m=%.3f z_m=%.3f yaw_deg=%.2f",
             attempt, len(distinct), score, overlap, features, "projected" if structure_search else "height_bands",
+            None if likelihood is None else round(likelihood, 3),
             *pose[:3], math.degrees(yaw),
         )
         if len(distinct) == 4:

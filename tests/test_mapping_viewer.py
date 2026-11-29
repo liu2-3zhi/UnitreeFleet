@@ -82,6 +82,16 @@ class MappingViewerTests(unittest.TestCase):
         self.assertIn("sceneAxes.geometry.setDrawRange(0, axisCount * 2)", html)
         self.assertIn("drawOrientationAxes(axisCount);", html)
 
+    def test_height_filter_starts_at_exact_extrema_and_omits_empty_cloud(self):
+        with patch("mapping_viewer._three_source", return_value=""):
+            html = build_point_cloud_html([(100, 200, 0.10000001), (-100, -200, -0.01000002)])
+            empty_html = build_point_cloud_html([])
+
+        self.assertIn('id="min-height" type="number" step="any" value="-0.01000002"', html)
+        self.assertIn('id="max-height" type="number" step="any" value="0.10000001"', html)
+        self.assertIn('id="reset-height"', html)
+        self.assertNotIn('id="height-filter"', empty_html)
+
     def test_cleanup_viewer_removes_temporary_file(self):
         with patch("mapping_viewer.QDesktopServices.openUrl", return_value=True):
             output = open_point_cloud_viewer([(0, 0, 0)])

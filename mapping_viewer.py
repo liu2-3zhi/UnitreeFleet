@@ -89,9 +89,14 @@ def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") ->
     zoom_out_label = "Zoom out" if english else "缩小"
     reset_label = "Reset view" if english else "重置视图"
     height_label = tr("高度 (m)")
+    height_filter_label = tr("筛选高度 (m)")
+    min_label = tr("最低")
+    max_label = tr("最高")
+    show_all_label = tr("显示全部高度")
     palette_json = json.dumps(HEIGHT_COLORS)
     axes_palette_json = json.dumps(AXIS_COLORS)
     height_legend = ""
+    height_filter = ""
     if normalized:
         low = min(point[2] for point in normalized)
         high = max(point[2] for point in normalized)
@@ -107,6 +112,14 @@ def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") ->
         height_legend = f"""<div id="height-scale" aria-label="{height_label}">
   <span>{height_label}</span>
   <div id="height-ramp"><div id="height-strip" style="background:{gradient}"></div><div id="height-ticks">{ticks}</div></div>
+</div>"""
+        height_filter = f"""<div id="height-filter" aria-label="{height_filter_label}">
+  <span>{height_filter_label}</span>
+  <div id="height-range">
+    <label>{min_label}<input id="min-height" type="number" step="any" value="{low!r}"></label>
+    <label>{max_label}<input id="max-height" type="number" step="any" value="{high!r}"></label>
+    <button id="reset-height" type="button" title="{show_all_label}" aria-label="{show_all_label}">↺</button>
+  </div>
 </div>"""
     title_json = (json.dumps(safe_title, ensure_ascii=False)
                   .replace("<", "\\u003c")
@@ -132,6 +145,12 @@ def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") ->
     #height-strip {{ width: 10px; height: clamp(56px, 24vh, 144px); }}
     #height-ticks {{ display: flex; flex-direction: column; justify-content: space-between; line-height: 1; }}
     #height-ticks:has(:only-child) {{ justify-content: center; }}
+    #height-filter {{ margin-top: 8px; pointer-events: auto; }}
+    #height-range {{ display: grid; grid-template-columns: 1fr 1fr auto; gap: 4px; align-items: center; margin-top: 4px; }}
+    #height-range label {{ display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 3px; font-size: 11px; }}
+    #height-range input {{ width: 58px; min-width: 0; box-sizing: border-box; padding: 3px 4px; border: 1px solid #526273; border-radius: 3px; background: #10151c; color: #e5edf5; font: inherit; }}
+    #reset-height {{ width: 25px; height: 25px; border: 1px solid #526273; border-radius: 3px; background: #1b2733; color: #e5edf5; cursor: pointer; }}
+    #reset-height:hover {{ background: #2a3948; }}
     #origin-marker {{ position: fixed; top: 50%; left: 50%; width: 8px; height: 8px; box-sizing: content-box; transform: translate(-50%, -50%); border: 1px solid #e6f7ff; border-radius: 50%; background: #74c7ec; pointer-events: none; }}
     #orientation-axes {{ position: fixed; top: 12px; right: 14px; width: 76px; height: 72px; background: rgba(16,21,28,.9); border: 1px solid #354454; border-radius: 5px; pointer-events: none; }}
     #controls {{ position: fixed; top: 92px; right: 14px; display: flex; gap: 6px; }}
@@ -144,7 +163,7 @@ def build_point_cloud_html(points: Iterable[Any], title: str = "Point Cloud") ->
 <canvas id="canvas" aria-label="3D point cloud"></canvas>
 <canvas id="orientation-axes" width="76" height="72" aria-label="XY"></canvas>
 {"<div id='origin-marker' aria-hidden='true'></div>" if normalized else ""}
-<div id="hud"><strong id="title"></strong><br><span id="count"></span><br><span id="status" role="status" aria-live="polite"></span>{height_legend}</div>
+<div id="hud"><strong id="title"></strong><br><span id="count" aria-live="polite"></span><br><span id="status" role="status" aria-live="polite"></span>{height_legend}{height_filter}</div>
 <div id="controls">
   <button class="control" id="zoom-in" type="button" aria-label="{zoom_in_label}" title="{zoom_in_label}">+</button>
   <button class="control" id="zoom-out" type="button" aria-label="{zoom_out_label}" title="{zoom_out_label}">−</button>
@@ -219,6 +238,10 @@ for (let index = 0; index < POINTS.length; index++) {{
 const geometry = new THREE.BufferGeometry();
 geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
 geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+const indexArray = POINTS.length > 65535 ? new Uint32Array(POINTS.length) : new Uint16Array(POINTS.length);
+for (let index = 0; index < indexArray.length; index++) indexArray[index] = index;
+geometry.setIndex(new THREE.BufferAttribute(indexArray, 1));
+geometry.setDrawRange(0, POINTS.length);
 const material = new THREE.PointsMaterial({{size: 3, vertexColors: true, sizeAttenuation: false}});
 scene.add(new THREE.Points(geometry, material));
 const sceneAxes = new THREE.AxesHelper(extent * 0.35);
@@ -334,6 +357,44 @@ function requestRender() {{
   if (renderPending) return;
   renderPending = true;
   requestAnimationFrame(render);
+}}
+const minHeightInput = document.getElementById("min-height");
+const maxHeightInput = document.getElementById("max-height");
+const resetHeightButton = document.getElementById("reset-height");
+function applyHeightFilter() {{
+  if (!minHeightInput || !maxHeightInput) return;
+  const minimum = Number.parseFloat(minHeightInput.value);
+  const maximum = Number.parseFloat(maxHeightInput.value);
+  const status = document.getElementById("status");
+  if (!Number.isFinite(minimum) || !Number.isFinite(maximum)) {{
+    status.textContent = "{tr("请输入有效的高度")}";
+    return;
+  }}
+  if (minimum > maximum) {{
+    status.textContent = "{tr("最低高度必须小于或等于最高高度")}";
+    return;
+  }}
+  let visible = 0;
+  for (let index = 0; index < POINTS.length; index++) {{
+    const height = POINTS[index][2];
+    if (height >= minimum && height <= maximum) indexArray[visible++] = index;
+  }}
+  geometry.setDrawRange(0, visible);
+  geometry.index.needsUpdate = true;
+  document.getElementById("count").textContent = visible === POINTS.length
+    ? POINTS.length.toLocaleString() + " {count_label}"
+    : visible.toLocaleString() + " / " + POINTS.length.toLocaleString() + " {count_label}";
+  status.textContent = "";
+  requestRender();
+}}
+if (minHeightInput && maxHeightInput) {{
+  minHeightInput.addEventListener("change", applyHeightFilter);
+  maxHeightInput.addEventListener("change", applyHeightFilter);
+  resetHeightButton.addEventListener("click", () => {{
+    minHeightInput.value = String(minZ);
+    maxHeightInput.value = String(maxZ);
+    applyHeightFilter();
+  }});
 }}
 let dragging = false, lastX = 0, lastY = 0;
 canvas.addEventListener("pointerdown", event => {{ dragging = true; lastX = event.clientX; lastY = event.clientY; canvas.classList.add("dragging"); canvas.setPointerCapture(event.pointerId); }});

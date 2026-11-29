@@ -703,13 +703,16 @@ class MappingDialog(QDialog):
         summary = []
         for robot_id in sorted(robot_ids):
             cloud = maps.get(robot_id)
+            sampling = cloud.stats() if cloud is not None else None
             details = dict(
                 id=robot_id,
                 name=self._robot_name(robot_id),
-                points=cloud.point_count if cloud is not None else 0,
+                points=sampling.pop("point_count") if sampling is not None else 0,
                 frame=getattr(cloud, "coordinate_frame", None),
                 markers=len(self._landmarks.get(robot_id, ())),
             )
+            if sampling is not None:
+                details["sampling"] = sampling
             if capture_metadata := getattr(cloud, "capture_metadata", None):
                 details["capture_metadata"] = capture_metadata
             summary.append(details)
@@ -1304,7 +1307,8 @@ class MappingDialog(QDialog):
                     self._scan_archive.submit(
                         f"combined-{self._scan_id}-{attempt}", {"combined": self._merged_map},
                         dict(reference=context, capture=self._scan_id,
-                             poses=self._scan_alignment.poses, frames=self._scan_alignment.frames))
+                             poses=self._scan_alignment.poses, frames=self._scan_alignment.frames,
+                             sampling=self._merged_map.stats()))
         except Exception as exc:
             logger.exception("pointcloud_alignment_failed attempt=%s kind=%s context=%r elapsed_s=%.2f",
                              attempt, kind, context, monotonic() - started)
@@ -1633,11 +1637,13 @@ class MappingDialog(QDialog):
         if robot_id not in self._active_robot_ids or point_map is not self._scan_maps.get(robot_id):
             return
         active = len(self._active_robot_ids)
-        self._stats.setText(tr("{n} 台设备采集中，当前帧 {frame} 点，累计地图 {total} 点",
-                               n=active, frame=frame_points, total=accumulated_points))
-        if point_map.stats()["cap_reached"]:
-            self._status.setText(tr("采集已达到点数上限 {limit}，后续点未写入",
-                                    limit=point_map.max_points))
+        stats = tr("{n} 台设备采集中，当前帧 {frame} 点，累计地图 {total} 点",
+                   n=active, frame=frame_points, total=accumulated_points)
+        sampled = [self._robot_name(rid) for rid in sorted(self._active_robot_ids)
+                   if self._scan_maps[rid].cap_reached]
+        if sampled:
+            stats += "\n" + tr("达到点数上限，已按空间采样：{names}", names="、".join(sampled))
+        self._stats.setText(stats)
         self._update_mark_views()
 
     def _target_changed(self):

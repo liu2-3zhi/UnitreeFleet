@@ -114,8 +114,9 @@ class MappingDialogTests(unittest.TestCase):
                 self.manager.lidar_capture_status.emit(rid, dialog._scan_maps[rid], False, "stop")
         self.assertTrue(dialog._merge_btn.isEnabled())
         self.assertIsNone(dialog._current_points())
-        _, captured, _ = self.archive.submit.call_args.args
+        _, captured, capture_metadata = self.archive.submit.call_args.args
         self.assertEqual(captured, dialog._scan_maps)
+        self.assertEqual(capture_metadata["devices"][0]["sampling"]["voxel_size"], 0.05)
         dialog._merge_btn.click()
         dialog._alignment_future.result(timeout=3)
         dialog._poll_alignment()
@@ -124,6 +125,7 @@ class MappingDialogTests(unittest.TestCase):
         self.assertTrue(stage.startswith("combined-"))
         self.assertIs(clouds["combined"], dialog._merged_map)
         self.assertIn("go2-b", metadata["poses"])
+        self.assertEqual(metadata["sampling"]["point_count"], 2)
 
     def test_joint_scan_cannot_merge_if_data_is_missing_or_frame_changes(self):
         for rid in ("a", "b"):
@@ -598,6 +600,21 @@ class MappingDialogTests(unittest.TestCase):
         self.assertNotIn("上一轮", self.dialog._status.text())
         self.assertNotIn("52", self.dialog._stats.text())
         self.manager.lidar_capture_status.emit("go2", self.dialog._map, False, "已停止")
+
+    def test_capture_keeps_sampling_notice_when_another_device_reports_a_frame(self):
+        self._add_mock_robot("a", "设备甲")
+        self._add_mock_robot("b", "设备乙")
+        sampled = PointCloudMap(voxel_size=0.05, points=[(0, 0, 0), (1, 1, 1)], max_points=1)
+        unsampled = PointCloudMap(points=[(0, 0, 0)])
+        self.dialog._active_robot_ids = {"a", "b"}
+        self.dialog._scan_maps = {"a": sampled, "b": unsampled}
+        self.addCleanup(self.dialog._active_robot_ids.clear)
+
+        self.manager.lidar_capture_frame.emit("b", unsampled, 1, 1)
+
+        self.assertIn("已按空间采样", self.dialog._stats.text())
+        self.assertIn("设备甲", self.dialog._stats.text())
+        self.assertNotIn("设备乙", self.dialog._stats.text())
 
     def test_pcd_export_keeps_points_above_preview_sample_limit(self):
         points = [[float(index), 0.0, 0.0] for index in range(100_001)]

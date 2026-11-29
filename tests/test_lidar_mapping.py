@@ -269,6 +269,33 @@ class LidarMappingTests(unittest.TestCase):
         np.testing.assert_allclose(estimate[:3], pose[:3], atol=0.12)
         self.assertAlmostEqual(estimate[3], pose[3], delta=math.radians(2))
 
+    def test_projected_distance_likelihood_prefers_complete_structure_over_decoy_wall(self):
+        import cv2
+
+        from lidar_mapping import _registration_distance_likelihood
+
+        # The decoy exactly matches the dominant wall, but omits the shorter
+        # cross-wall. The bidirectional field checks the complete structure.
+        rng = np.random.default_rng(93)
+        dominant = np.column_stack((
+            rng.normal(2.0, 0.018, 260),
+            rng.uniform(-2.0, 2.0, 260),
+        ))
+        cross_wall = np.column_stack((
+            rng.uniform(-0.8, 0.8, 120),
+            rng.normal(-1.2, 0.018, 120),
+        ))
+        source = np.concatenate((dominant, cross_wall))
+        target = source + rng.normal(0.0, 0.025, source.shape)
+        decoy = dominant.copy()
+
+        complete_score = _registration_distance_likelihood(cv2, source, target)
+        decoy_score = _registration_distance_likelihood(cv2, decoy, target)
+        oversized = np.column_stack((np.linspace(0, 50, 30), np.zeros(30)))
+
+        self.assertGreater(complete_score, decoy_score + 0.08)
+        self.assertIsNone(_registration_distance_likelihood(cv2, oversized, oversized))
+
     def test_automatic_planar_estimate_rejects_weak_3d_overlap(self):
         rng = np.random.default_rng(18)
         volume = rng.uniform((-2.0, -2.0, 0.0), (2.0, 2.0, 4.0), size=(620, 3))
