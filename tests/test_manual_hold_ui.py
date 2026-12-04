@@ -40,6 +40,7 @@ class ManualHoldUiTests(unittest.TestCase):
         movement_panel = self.panel.get_active_panel()
         movement_panel.key_press("forward")
         self.assertGreater(self.panel._ly, 0)
+        context = self.panel._input_context
         startup = Future()
 
         def start_hold(ids):
@@ -47,7 +48,7 @@ class ManualHoldUiTests(unittest.TestCase):
             self.assertEqual((self.panel._lx, self.panel._ly, self.panel._rx, self.panel._ry),
                              (0.0, 0.0, 0.0, 0.0))
             self.assertFalse(movement_panel._held)
-            send.assert_called_once_with(self.ids, 0.0, 0.0, 0.0, 0.0)
+            send.assert_called_once_with(self.ids, 0.0, 0.0, 0.0, 0.0, context=context)
             return startup
 
         with patch.object(self.manager, "send_joystick") as send, \
@@ -61,15 +62,30 @@ class ManualHoldUiTests(unittest.TestCase):
             self.panel._manual_hold_check.setChecked(False)
             self.panel._on_joystick_changed(0.0, 0.5, 0.0, 0.0)
             self.panel._tick_joystick()
-            send.assert_called_with(self.ids, 0.0, 0.5, 0.0, 0.0)
+            send.assert_called_with(self.ids, 0.0, 0.5, 0.0, 0.0, context=self.panel._input_context)
 
     def test_deselect_sends_zero_to_previously_controlled_devices(self):
         self.panel.get_active_panel().key_press("forward")
         self.assertGreater(self.panel._ly, 0)
+        context = self.panel._input_context
         with patch.object(self.manager, "send_joystick") as send:
             self.panel.on_selection_changed([])
-        send.assert_called_once_with(self.ids, 0.0, 0.0, 0.0, 0.0)
+        send.assert_called_once_with(self.ids, 0.0, 0.0, 0.0, 0.0, context=context)
         self.assertEqual(self.panel._ly, 0.0)
+
+    def test_held_key_timer_cannot_reauthorize_after_reconnect(self):
+        movement = self.panel.get_active_panel()
+        movement.key_press("forward")
+        self.manager.robots["reference"].conn = _FakeRobot("reference")
+        with patch.object(self.manager, "send_joystick") as send:
+            movement._emit_values()  # repeat from the button's own timer, not a new press
+            self.panel._tick_joystick()
+            self.assertFalse(any(any(call.args[1:]) for call in send.call_args_list))
+            self.assertFalse(movement._held)
+            movement.key_press("forward")
+            self.panel._tick_joystick()
+            self.assertGreater(send.call_args.args[2], 0)
+            self.assertTrue(self.manager.motion_context_current(send.call_args.kwargs["context"]))
 
     def test_failed_hold_clears_input_before_ordinary_control_resumes(self):
         self.manager.set_ground_alignment("reference", self.transforms, self.frames)
@@ -86,4 +102,4 @@ class ManualHoldUiTests(unittest.TestCase):
         self.assertFalse(self.panel._manual_hold_check.isChecked())
         self.assertEqual(self.panel._ly, 0.0)
         self.assertIn("feedback unavailable", self.panel._manual_hold_status.text())
-        send.assert_called_with(self.ids, 0.0, 0.0, 0.0, 0.0)
+        send.assert_called_with(self.ids, 0.0, 0.0, 0.0, 0.0, context=self.panel._input_context)

@@ -2247,6 +2247,7 @@ class ChoreoPlayerDialog(QDialog):
             self._role_robot_ids = [None] * len(script.tracks)
 
         # 播放状态
+        self._playback_lease = None
         self._playing          = False
         self._start_t          = 0.0
         self._track_playback: List[_TrackPlayback] = []
@@ -2281,6 +2282,7 @@ class ChoreoPlayerDialog(QDialog):
         self.setMinimumSize(600, 420)
         self.setStyleSheet(_DIALOG_STYLE)
         self._build_ui()
+        self._mgr.choreography_interrupted.connect(self._on_control_lost)
         self._mgr.audio_list_result.connect(self._on_audio_list_result)
         self._mgr.relative_position_status.connect(self._on_relative_position_status)
         self._mgr.relative_position_failed.connect(self._on_relative_position_failed)
@@ -2422,8 +2424,45 @@ class ChoreoPlayerDialog(QDialog):
 
     # ── 播放逻辑 ─────────────────────────────────────────────
 
+    def _release_lease(self):
+        lease, self._playback_lease = self._playback_lease, None
+        self._mgr.end_choreography_control(lease)
+
+    def _on_control_lost(self, lease, reason):
+        if lease is None or self._playback_lease is not lease:
+            return
+        # The manager already stopped the still-owned group. Never send a late
+        # zero, mode reset, cancel or G1 Damp to its replacement controller.
+        self._playback_lease = None
+        self._playing = False
+        self._timer.stop()
+        self._relative_position_timer.stop()
+        self._audio_requests.clear()
+        self._relative_hold_future = self._relative_hold_id = None
+        self._active_moves.clear()
+        for state in self._track_playback:
+            state.precision_wait = None
+        for rid in list(self._audio_started):
+            robot = self._mgr.get_robot(rid)
+            if rid not in lease or not robot or robot.conn is not lease[rid].connection:
+                self._audio_started.pop(rid, None)
+        self._pause_choreo_audio()
+        self._play_btn.setEnabled(self._compat_ok)
+        self._stop_btn.setEnabled(False)
+        set_playback_verbose_logging(False)
+        self._log(tr("编排已停止：{reason}", reason=reason), "#f9e2af")
+
+    def _lease_ok(self):
+        lease = self._playback_lease
+        if lease is None or self._mgr.motion_context_current(lease):
+            return True
+        reason = tr("控制权或连接已变化")
+        self._mgr.revoke_choreography_control(lease, reason)
+        self._on_control_lost(lease, reason)
+        return False
+
     def _on_play(self):
-        if self._playing or self._audio_requests:
+        if self._playing or self._audio_requests or self._playback_lease is not None:
             return
         if not self._compat_ok:
             QMessageBox.warning(self, tr("无法播放"), self._compat_msg)
@@ -2432,6 +2471,14 @@ class ChoreoPlayerDialog(QDialog):
             QMessageBox.warning(self, tr("提示"), tr("编排中所有轨道都没有步骤。"))
             return
 
+        motion_ids = self._motion_robot_ids()
+        if motion_ids:
+            try:
+                self._playback_lease = self._mgr.begin_choreography_control(motion_ids)
+            except RuntimeError as exc:
+                self._log(str(exc), "#f9e2af")
+                return
+            self._timer.start()  # monitor the lease even during audio preflight
         self._play_btn.setEnabled(False)
         self._stop_btn.setEnabled(True)
         self._audio_catalogs.clear()
@@ -2447,7 +2494,7 @@ class ChoreoPlayerDialog(QDialog):
             self._start_playback()
 
     def _on_audio_list_result(self, robot_id: str, items: list, error: str, request_id: int):
-        if self._audio_requests.get(robot_id) != request_id:
+        if not self._lease_ok() or self._audio_requests.get(robot_id) != request_id:
             return
         del self._audio_requests[robot_id]
         if error:
@@ -2460,21 +2507,28 @@ class ChoreoPlayerDialog(QDialog):
             self._start_playback()
 
     def _start_playback(self):
+        if not self._lease_ok():
+            return
         if self._script.relative_position.get("enabled", False):
             config = self._relative_position_config()
             if config is None:
+                self._timer.stop()
+                self._release_lease()
                 self._log(tr("保持相对位置配置无效，请检查轨道和地面标记。"), "#f38ba8")
                 self._play_btn.setEnabled(self._compat_ok)
                 self._stop_btn.setEnabled(False)
                 return
             robot_ids, markers, reference_id = config
             try:
-                self._relative_hold_id = "choreography"
+                from uuid import uuid4
+                self._relative_hold_id = "choreography:" + uuid4().hex
                 self._relative_hold_future = self._mgr.start_relative_position_hold(
-                    robot_ids, markers, reference_id)
+                    robot_ids, markers, reference_id, hold_id=self._relative_hold_id, context=self._playback_lease)
             except Exception as exc:
                 self._relative_hold_future = None
                 self._relative_hold_id = None
+                self._timer.stop()
+                self._release_lease()
                 self._log(tr("保持相对位置启动失败：{err}", err=str(exc)), "#f9e2af")
                 self._play_btn.setEnabled(self._compat_ok)
                 self._stop_btn.setEnabled(False)
@@ -2509,11 +2563,14 @@ class ChoreoPlayerDialog(QDialog):
         self._timer.start()
 
     def _on_stop(self):
+        if not self._lease_ok():
+            return
         if (not self._playing and not self._audio_requests
                 and not self._local_audio_players and not self._audio_started
                 and not self._relative_hold_future and not self._relative_hold_id):
             return
         self._audio_requests.clear()
+        self._timer.stop()
         self._relative_position_timer.stop()
         self._stop_relative_position_hold()
         if self._playing:
@@ -2524,6 +2581,7 @@ class ChoreoPlayerDialog(QDialog):
             self._pause_choreo_audio()
         else:
             self._pause_choreo_audio()
+        self._release_lease()
 
         self._play_btn.setEnabled(self._compat_ok)
         self._stop_btn.setEnabled(False)
@@ -2599,15 +2657,18 @@ class ChoreoPlayerDialog(QDialog):
             set_playback_verbose_logging(False)
         except Exception:
             pass
+        self._release_lease()
         self._log(tr("🚨 全体紧急停止！"), "#f38ba8")
         self._mgr.log_user_action("编排紧急停止")
 
     def _tick(self):
         """20ms 定时器：按绝对时间触发各步骤。"""
-        if not self._playing:
+        if not self._lease_ok() or not self._playing:
             return
 
         self._poll_relative_position_hold()
+        if not self._playing:
+            return
 
         elapsed_ms = self._elapsed_ms()
         self._resume_audio_tracks(elapsed_ms)
@@ -2625,7 +2686,7 @@ class ChoreoPlayerDialog(QDialog):
                 continue
             last = self._last_joy_sent.get(ti, 0.0)
             if now_s - last >= 0.08:       # 80ms 最小间隔
-                self._mgr.send_joystick([robot_id], lx, ly, rx)
+                self._mgr.send_joystick([robot_id], lx, ly, rx, context=self._playback_lease)
                 self._last_joy_sent[ti] = now_s
 
         if not self._delayed_audio and all(
@@ -2667,6 +2728,8 @@ class ChoreoPlayerDialog(QDialog):
                 robot_ids[reference_track])
 
     def _poll_relative_position_hold(self):
+        if not self._lease_ok():
+            return
         future = self._relative_hold_future
         if future is None or not future.done():
             return
@@ -2676,6 +2739,8 @@ class ChoreoPlayerDialog(QDialog):
         except Exception as exc:
             self._relative_position_timer.stop()
             self._relative_hold_id = None
+            self._timer.stop()
+            self._release_lease()
             self._log(tr("保持相对位置已停止：{err}", err=str(exc)), "#f9e2af")
             self._play_btn.setEnabled(self._compat_ok)
             self._stop_btn.setEnabled(False)
@@ -2801,9 +2866,9 @@ class ChoreoPlayerDialog(QDialog):
         if step.action_type == "move" and robot.is_go2:
             if robot.needs_recovery:
                 self._mgr.send_sport_cmd_fire_and_forget(
-                    [robot_id], SPORT_CMD["RecoveryStand"])
+                    [robot_id], SPORT_CMD["RecoveryStand"], context=self._playback_lease)
             self._mgr.send_sport_cmd_fire_and_forget(
-                [robot_id], SPORT_CMD["ContinuousGait"])
+                [robot_id], SPORT_CMD["ContinuousGait"], context=self._playback_lease)
 
         track = self._script.tracks[track_idx]
         prev_type = self._prev_step_type.get(track_idx, "")
@@ -2830,16 +2895,16 @@ class ChoreoPlayerDialog(QDialog):
             self._schedule_sport_cmd(robot_id, step, delay)
 
         elif step.action_type == "arm":
-            self._mgr.send_g1_arm_action([robot_id], step.api_id)
+            self._mgr.send_g1_arm_action([robot_id], step.api_id, context=self._playback_lease)
         elif step.action_type == "g1_mode":
-            self._mgr.send_g1_switch_mode([robot_id], step.api_id)
+            self._mgr.send_g1_switch_mode([robot_id], step.api_id, context=self._playback_lease)
         elif step.action_type == "audio":
             self._play_audio_step(track_idx, robot, step)
         elif step.action_type == "precision":
             params = step.parameters if isinstance(step.parameters, dict) else {}
             future = self._mgr.start_precision_move(robot_id, params.get("distance_m", 0),
                                                     params.get("angle_deg", 0), params.get("lateral_m", 0),
-                                                    speed_mps=params.get("speed_mps"))
+                                                    speed_mps=params.get("speed_mps"), context=self._playback_lease)
             self._track_playback[track_idx].precision_wait = (step, future)
         elif step.action_type == "move":
             p   = step.parameters or {}
@@ -2858,7 +2923,7 @@ class ChoreoPlayerDialog(QDialog):
             self._active_moves[track_idx] = (robot_id, lx, ly, rx, end_ms)
             # 立即发送一次，并记录时间，避免下一 tick 立刻重发造成抖动
             # 注：ContinuousGait 模式已在 _fire_step 开头设置，这里直接发摇杆
-            self._mgr.send_joystick([robot_id], lx, ly, rx)
+            self._mgr.send_joystick([robot_id], lx, ly, rx, context=self._playback_lease)
             self._last_joy_sent[track_idx] = _time.monotonic()
         return True
 
@@ -3016,12 +3081,12 @@ class ChoreoPlayerDialog(QDialog):
         playback = self._track_playback
 
         def _do_send():
-            if not self._playing or self._track_playback is not playback:
+            if not self._playing or self._track_playback is not playback or not self._lease_ok():
                 return
             try:
                 self._mgr.send_sport_cmd_fire_and_forget(
                     [robot_id], step.api_id,
-                    step.parameters if step.parameters else None)
+                    step.parameters if step.parameters else None, context=self._playback_lease)
             except RuntimeError:
                 pass
 
@@ -3035,7 +3100,7 @@ class ChoreoPlayerDialog(QDialog):
         entry = self._active_moves.pop(track_idx, None)
         if entry:
             robot_id = entry[0]
-            self._mgr.send_joystick([robot_id], 0.0, 0.0, 0.0)
+            self._mgr.send_joystick([robot_id], 0.0, 0.0, 0.0, context=self._playback_lease)
         self._set_relative_pause(track_idx, False)
 
     def _setup_continuous_gait(self):
@@ -3051,10 +3116,10 @@ class ChoreoPlayerDialog(QDialog):
                 recovery_ids.append(rid)
         if recovery_ids:
             self._mgr.send_sport_cmd_fire_and_forget(
-                recovery_ids, SPORT_CMD["RecoveryStand"])
+                recovery_ids, SPORT_CMD["RecoveryStand"], context=self._playback_lease)
         # 给所有连接的 Go2 发送 ContinuousGait 命令（立即生效，不等待）
         self._mgr.send_sport_cmd_fire_and_forget(
-            valid_ids, SPORT_CMD["ContinuousGait"])
+            valid_ids, SPORT_CMD["ContinuousGait"], context=self._playback_lease)
 
     def _stop_all_moves(self):
         """停止所有轨道的持续移动。"""
@@ -3082,6 +3147,7 @@ class ChoreoPlayerDialog(QDialog):
         #    "跳个不停"问题），只有切 MOTION_SWITCHER 才能强制中断；
         # 2) 收尾后 RecoveryStand 让狗回到可控状态，避免下次摇杆无响应。
         motion_stopped = self._stop_sport_commands()
+        self._release_lease()
         self._progress.setValue(1000)
         elapsed = self._elapsed_ms()
         self._progress.setFormat(f"{elapsed / 1000:.1f}s")

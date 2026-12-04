@@ -113,6 +113,28 @@ Without a robot, click `Load offline demo` to check the Three.js view, orbit/zoo
 
 ---
 
+## Offline route preview (virtual robots only)
+
+Open **3D Mapping → Offline route preview** or run `python -m offline_nav_dialog` without connecting any robot. The built-in package is `examples/offline_navigation_demo.json`; pass a saved JSON file as the module argument to reopen it. Pick a goal near **(8.25, 0.25) m** for Go2-A. Mark the follower's destination near **(8.25, 1.75) m** as a no-go cell: the formation route disappears and names Go2-B, while Go2-A alone can still reach its goal.
+
+The simulator localizes each virtual robot from named landmark pairs in its own odometry frame. Routes check swept body clearance with fixed map-frame offsets; they are **not** live commands, rotating formations, or a substitute for on-board obstacle or drop protection.
+
+After choosing a goal, open **Simulate turns and execution…** to test a separate turning formation and start it with explicit confirmation. Inject a virtual member's disconnect, obstacle, missing ground, drop, or localization loss to verify stopping without an automatic restart. No motion command reaches the SDK.
+
+To create a single-level draft from an ASCII PCD, run `python -m offline_nav_import INPUT.pcd draft.json --map-id=ROOM --floor-z=HEIGHT_IN_METRES`. This requires an explicit horizontal-floor height in the input frame and a **new** output path. The draft records the source basename, digest and assumed height, leaves unknown cells blocked, and contains no robot localizations. Retain the original PCD separately.
+
+To bundle the original scan with a versioned grid and replay two separate odometry sessions:
+
+```bash
+python -m examples.make_localization_replay ./go2-replay-demo
+python -m go2_map_localization pack ./go2-replay-demo/map.json ./go2-replay-demo/map.pcd ./replay.go2map
+python -m go2_map_localization localize ./replay.go2map ./go2-replay-demo/observations.json --reference A
+```
+
+The main control panel distinguishes the requested Go2 obstacle-avoidance setting from the device's read-back. **Read device status** only queries the current connection. It is not evidence of obstacle-avoidance coverage on a motion channel or of a confirmed physical stop.
+
+---
+
 ## 🛠 Config file
 
 On first launch the app creates `unitree_robots_config.json` in the program directory:

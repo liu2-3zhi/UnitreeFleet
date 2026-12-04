@@ -177,13 +177,24 @@ class MainRelativeHoldTests(unittest.TestCase):
             self._publish_pose(rid)
         startup.result(timeout=2)
         deadline = time.monotonic() + 1.5
+        pub = self.robots["reference"].conn.datachannel.pub_sub
+        topic = RTC_TOPIC["LIDAR_LOCALIZATION_ODOM"]
         while time.monotonic() < deadline:
-            self._publish_pose("reference")
+            # An unsubscribed mock transport must stop delivering samples, just
+            # as the real transport does when the feedback-loss path completes.
+            callback = pub.subscriptions.get(topic)
+            if callback is not None:
+                callback({"header": {"frame_id": "odom"}, "pose": {"pose": {
+                    "position": {"x": 0., "y": 0., "z": 0.},
+                    "orientation": {"x": 0., "y": 0., "z": 0., "w": 1.},
+                }}})
             self.manager.update_manual_relative_position_input(ids, 0.0, 0.5, 0.0).result(timeout=1)
-            if self._sport_payloads("reference", SPORT_CMD["StopMove"]):
+            if topic not in pub.subscriptions:
                 break
             time.sleep(0.025)
+        self.assertNotIn("manual", self.manager._relative_position_hold_tasks)
         for rid in ids:
+            self.assertNotIn(topic, self.robots[rid].conn.datachannel.pub_sub.subscriptions)
             self.assertTrue(self._sport_payloads(rid, SPORT_CMD["Move"]))
             self.assertTrue(self._sport_payloads(rid, SPORT_CMD["StopMove"]))
         self.assertFalse(self._sport_payloads("reference", SPORT_CMD["Damp"]))

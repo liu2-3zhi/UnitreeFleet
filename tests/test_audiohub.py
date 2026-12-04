@@ -382,7 +382,7 @@ class AudioHubTests(unittest.TestCase):
                 ), patch.object(self.manager, "send_sport_cmd_fire_and_forget"), patch.object(
                     self.manager, "stop_choreography"
                 ), patch.object(self.manager, "pause_audio"), patch.object(
-                    self.manager, "send_joystick", side_effect=lambda *_: calls.append("turn")
+                    self.manager, "send_joystick", side_effect=lambda *_, context: calls.append("turn")
                 ), patch.object(self.manager, "play_audio", side_effect=lambda *_: calls.append("audio")):
                     player._play_btn.click()
                     player._tick()

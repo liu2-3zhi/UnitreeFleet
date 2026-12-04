@@ -37,7 +37,7 @@ from PyQt6.QtWidgets import (
 
 from i18n import tr
 from lidar_mapping import (
-    PointCloudMap, estimate_planar_candidates, go2_centers_separated, localize_planar_candidates,
+    PointCloudMap, estimate_planar_preview, go2_centers_separated, localize_planar_candidates,
     refine_planar_alignment, refine_planar_candidate,
     registration_attempt, synthetic_demo, transform_points,
 )
@@ -273,6 +273,7 @@ class MappingDialog(QDialog):
                  parent=None, selected_robot_ids=None):
         super().__init__(parent)
         self._mgr = manager
+        self._offline_nav_window = None
         initial_ids = list(selected_robot_ids or [])
         if selected_robot_id and selected_robot_id not in initial_ids:
             initial_ids.insert(0, selected_robot_id)
@@ -306,6 +307,8 @@ class MappingDialog(QDialog):
         self._pair_edges = {}
         self._pair_candidate = None
         self._pair_options = ()
+        self._pair_provisional = False
+        self._pair_preview_reason = ""
         self._pair_attempt = None
         self._pair_refined = False
         self._pair_from_motion = False
@@ -494,6 +497,10 @@ class MappingDialog(QDialog):
         self._import_btn.clicked.connect(self._import_pcd)
         offline.addWidget(self._demo_btn)
         offline.addWidget(self._import_btn)
+        self._offline_nav_btn = QPushButton(tr("离线点图预演"))
+        self._offline_nav_btn.setToolTip(tr("打开独立的虚拟导航地图，不读取或控制已连接设备"))
+        self._offline_nav_btn.clicked.connect(self._open_offline_nav)
+        offline.addWidget(self._offline_nav_btn)
         offline.addStretch()
         root.addLayout(offline)
 
@@ -738,7 +745,7 @@ class MappingDialog(QDialog):
             and self._pair_candidate is not None and self._pair_candidate[:2] == pair)
         self._guess_btn.setEnabled(ready and self._selected_pair(live=bool(self._preview_ids)) is not None)
         self._confirm_pair_btn.setEnabled(
-            ready and not self._preview_ids and pair is not None and self._pair_refined
+            ready and not self._preview_ids and pair is not None and self._pair_refined and not self._pair_provisional
             and self._pair_candidate is not None
             and self._pair_candidate[:2] == pair)
         self._discard_pair_btn.setEnabled(
@@ -755,8 +762,9 @@ class MappingDialog(QDialog):
         self._mark_canvas.set_marking(marking)
         self._preview_btn.setEnabled(ready and bool(self._selected_robot_ids or self._preview_ids))
         self._compare_btn.setEnabled(ready and not self._preview_ids and pair is not None)
-        self._allow_motion.setEnabled(ready and not self._preview_ids)
-        motion_enabled = ready and self._allow_motion.isChecked() and not self._preview_ids
+        self._allow_motion.setEnabled(ready and not self._preview_ids and not self._pair_provisional)
+        motion_enabled = (ready and self._allow_motion.isChecked() and not self._preview_ids
+                          and not self._pair_provisional)
         self._motion_direction.setEnabled(motion_enabled)
         self._motion_distance.setEnabled(motion_enabled)
         self._save_motion_default.setEnabled(motion_enabled)
@@ -952,7 +960,7 @@ class MappingDialog(QDialog):
         return False
 
     def _start_motion_localization(self):
-        if not self._localize_btn.isEnabled():
+        if self._pair_provisional or not self._localize_btn.isEnabled():
             return
         pair = self._selected_pair()
         frames = {rid: getattr(self._capture_maps[rid], "coordinate_frame", None) for rid in pair}
@@ -1167,6 +1175,9 @@ class MappingDialog(QDialog):
                 self._status.setText(str(exc) if source_marks and target_marks else tr(
                     "请先估算设备位置，或为两台设备标记至少两对共同特征"))
                 return
+            if self._pair_provisional:
+                self._status.setText(self._provisional_help())
+                return
             self._start_pair_alignment(pair, candidate[2], seed_kind="candidate")
         else:
             self._start_pair_alignment(pair, initial, seed_kind="markers")
@@ -1189,12 +1200,15 @@ class MappingDialog(QDialog):
             return
         if self._alignment_future is not None or self._active_robot_ids or self._motion is not None:
             return
+        if initial is not None and self._pair_provisional and seed_kind != "markers":
+            self._status.setText(self._provisional_help())
+            return
         target, source = (self._capture_maps[rid].snapshot() for rid in pair)
         if initial is None:
             self._set_pair_options()
         else:
             self._pair_refined = False
-        solver = refine_planar_alignment if initial is not None else estimate_planar_candidates
+        solver = refine_planar_alignment if initial is not None else estimate_planar_preview
         if initial is None and (centers := self._pair_robot_centers(pair)) is not None:
             solver = partial(solver, robot_centers=centers)
         elif seed_kind == "candidate":
@@ -1239,7 +1253,7 @@ class MappingDialog(QDialog):
 
     def _confirm_pair(self):
         candidate = self._pair_candidate
-        if (not self._pair_refined or candidate is None or candidate[:2] != self._selected_pair()
+        if (self._pair_provisional or not self._pair_refined or candidate is None or candidate[:2] != self._selected_pair()
                 or self._alignment_future is not None or self._active_robot_ids or self._motion is not None):
             return
         target, source, pose = candidate
@@ -1302,8 +1316,27 @@ class MappingDialog(QDialog):
         self._status.setText(tr("已放弃本组估算"))
         self._update_mark_views()
 
-    def _set_pair_options(self, pair=None, poses=(), attempt=None, *, refined=False, from_motion=False):
+    @staticmethod
+    def _provisional_help():
+        return tr("仅供核查：不能确认、应用或用于移动定位。请在两云上标记至少两对共同特征后精配准，或重新采集。")
+
+    def _provisional_position(self, pair, pose):
+        offset = self._pair_center_offset(pair, pose)
+        fields = dict(source=self._robot_name(pair[1]), target=self._robot_name(pair[0]),
+                      yaw=math.degrees(pose[3]))
+        if offset is not None:
+            return tr("仅供核查 · {source} 相对 {target} 的机身中心 ΔX {x:.2f} m、ΔY {y:.2f} m、ΔZ {z:.2f} m；点云偏航 {yaw:.1f}°",
+                      **fields, x=offset[0], y=offset[1], z=offset[2])
+        frames = [getattr(self._capture_maps.get(rid), "coordinate_frame", None) or tr("局部坐标系")
+                  for rid in pair[::-1]]
+        return tr("仅供核查 · 点云坐标变换 {source} ({src}) → {target} ({dst})：X {x:.2f} m、Y {y:.2f} m、Z {z:.2f} m、偏航 {yaw:.1f}°；无机身中心，不是两机相对位置",
+                  **fields, src=frames[0], dst=frames[1], x=pose[0], y=pose[1], z=pose[2])
+
+    def _set_pair_options(self, pair=None, poses=(), attempt=None, *, refined=False, from_motion=False,
+                          provisional=False, reason=""):
         self._pair_options = poses
+        self._pair_provisional = bool(poses and provisional)
+        self._pair_preview_reason = reason if self._pair_provisional else ""
         self._pair_candidate = (*pair, poses[0]) if poses else None
         self._pair_attempt = attempt if poses else None
         self._pair_refined = refined
@@ -1314,6 +1347,9 @@ class MappingDialog(QDialog):
             for index, pose in enumerate(poses, 1):
                 offset = self._pair_center_offset(pair, pose)
                 x, y = pose[:2] if offset is None else offset[:2]
+                if self._pair_provisional:
+                    self._candidate_combo.addItem(tr("核查初值 {n}", n=index))
+                    continue
                 self._candidate_combo.addItem(tr(
                     "候选 {n} · X {x:.2f} m · Y {y:.2f} m · {yaw:.0f}°",
                     n=index, x=x, y=y, yaw=math.degrees(pose[3])))
@@ -1341,7 +1377,9 @@ class MappingDialog(QDialog):
                 if seed_kind == "candidate" and result is not None:
                     constrained = result.constrained
                     result = result.pose
-                poses = result if kind == "pair" else ((result,) if result is not None else ())
+                provisional = kind == "pair" and result.provisional
+                reason = result.reason if kind == "pair" else ""
+                poses = result.poses if kind == "pair" else ((result,) if result is not None else ())
                 centers = self._pair_robot_centers(context)
                 if centers is not None:
                     separated = tuple(pose for pose in poses if go2_centers_separated(pose, *centers))
@@ -1349,7 +1387,7 @@ class MappingDialog(QDialog):
                         logger.info("pointcloud_alignment_rejected attempt=%s reason=overlapping_bodies", attempt)
                         poses = separated
                 self._archive_pair_attempt(kind, context, attempt, seed, seed_kind, poses,
-                                           constrained=constrained)
+                                           constrained=constrained, provisional=provisional, reason=reason)
                 if self._calibration_connection_changed(context):
                     self._set_pair_options()
                     self._status.setText(tr("设备连接已变化，请重新预览并配准"))
@@ -1358,14 +1396,20 @@ class MappingDialog(QDialog):
                     self._update_mark_views()
                     return True
                 if kind == "pair" or poses:
-                    self._set_pair_options(context, poses, attempt, refined=kind == "refine")
+                    self._set_pair_options(context, poses, attempt, refined=kind == "refine",
+                                           provisional=provisional, reason=reason)
                 logger.info("pointcloud_alignment_finished attempt=%s kind=%s candidates=%d elapsed_s=%.2f",
                             attempt, kind, len(poses), monotonic() - started)
                 if not poses:
                     if kind == "refine":
-                        self._status.setText(tr("精配准未通过，请检查候选或标记相同墙角、障碍物"))
+                        if self._pair_provisional:
+                            self._status.setText(tr("标点精配准未通过。") + self._provisional_help())
+                        else:
+                            self._status.setText(tr("精配准未通过，请检查候选或标记相同墙角、障碍物"))
                     else:
-                        self._status.setText(tr("无法可靠估算位置，请增加重叠区域或标记共同特征后精配准"))
+                        self._status.setText(tr("无法可靠估算位置，无可核查初值。请在两云上按相同编号标记至少两对共同特征后精配准，或扩大共视区域重新采集。"))
+                elif provisional:
+                    self._status.setText(self._provisional_help())
                 elif len(poses) > 1:
                     self._status.setText(tr("发现 {n} 个相近的配准候选，请选择后精配准", n=len(poses)))
                 else:
@@ -1429,7 +1473,8 @@ class MappingDialog(QDialog):
         self._update_mark_views()
         return True
 
-    def _archive_pair_attempt(self, kind, pair, attempt, seed, seed_kind, poses, *, constrained=False):
+    def _archive_pair_attempt(self, kind, pair, attempt, seed, seed_kind, poses, *, constrained=False,
+                              provisional=False, reason=""):
         target, source = pair
         clouds = {}
         transforms = {}
@@ -1441,6 +1486,8 @@ class MappingDialog(QDialog):
             f"{kind}-{attempt}", clouds,
             dict(reference=target, source=source, seed=seed, seed_kind=seed_kind,
                  candidates=poses, refinement_constrained=constrained,
+                 provisional=provisional, preview_reason=reason,
+                 preceding_preview_reason=self._pair_preview_reason if kind == "refine" else "",
                  devices=self._cloud_summary(pair),
                  landmarks={key[0]: tuple(self._landmarks.get(key, ()))
                             for key in (pair, pair[::-1])}),
@@ -1466,15 +1513,20 @@ class MappingDialog(QDialog):
             self._clear_comparison()
             return
         reference_name, current_name = map(self._robot_name, pair)
-        self._comparison_title.setText(
-            tr("设备原点：蓝色 {reference}，红色 {current}",
-               reference=reference_name, current=current_name))
+        title = tr("设备原点：蓝色 {reference}，红色 {current}",
+                   reference=reference_name, current=current_name)
+        if estimated and self._pair_provisional:
+            title += "\n" + self._provisional_position(pair, correction)
+        self._comparison_title.setText(title)
         self._comparison_canvas.set_owner_name(
             tr("参考 {reference} / 当前 {current}",
                reference=reference_name, current=current_name))
         reference_points = self._capture_maps[reference_id].snapshot()
         source = self._capture_maps[robot_id].snapshot()
-        estimate_name = tr("{name}（估算）", name=current_name) if estimated else current_name
+        if estimated and self._pair_provisional:
+            estimate_name = tr("{name}（仅供核查）", name=current_name)
+        else:
+            estimate_name = tr("{name}（估算）", name=current_name) if estimated else current_name
         origins = []
         reference_center = self._map_robot_center(self._capture_maps[reference_id])
         if reference_center is not None:
@@ -1792,6 +1844,25 @@ class MappingDialog(QDialog):
         self._stats.setText(tr("已加载离线示例，共 {n} 点", n=self._map.point_count))
         self._status.setText(tr("离线示例用于没有实机时检查三维视图和导出流程"))
 
+    def _open_offline_nav(self):
+        from offline_nav_dialog import OfflineNavDialog
+
+        if self._offline_nav_window is None:
+            try:
+                window = OfflineNavDialog(self)  # Qt parent only; never pass the robot manager.
+            except (OSError, ValueError) as exc:
+                self._status.setText(tr("离线地图加载失败：{error}", error=str(exc)))
+                return
+            window.finished.connect(self._offline_nav_closed)
+            self._offline_nav_window = window
+        self._offline_nav_window.show()
+        self._offline_nav_window.raise_()
+        self._offline_nav_window.activateWindow()
+
+    def _offline_nav_closed(self, _result):
+        if self.sender() is self._offline_nav_window:
+            self._offline_nav_window = None
+
     def _import_pcd(self):
         path, _ = QFileDialog.getOpenFileName(self, tr("导入 PCD"), "", "PCD (*.pcd);;All files (*)")
         if not path:
@@ -1888,6 +1959,8 @@ class MappingDialog(QDialog):
         )
 
     def done(self, result: int):
+        if self._offline_nav_window is not None:
+            self._offline_nav_window.close()
         self._request_motion_stop()
         self._stop_preview()
         self._cancel_alignment("dialog_closed")

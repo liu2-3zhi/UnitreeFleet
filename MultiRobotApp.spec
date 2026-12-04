@@ -33,6 +33,10 @@ hidden_imports = [
     'lidar_mapping',
     'mapping_dialog',
     'mapping_viewer',
+    'offline_nav_dialog',
+    'go2_fleet_replay_dialog',
+    'go2_site_replay',
+    'go2_fleet_shadow',
     'joystick',
     'dialogs',
     # unitree 库
@@ -63,6 +67,8 @@ hidden_imports = [
 
 # ── 需要打包的数据文件 ──
 datas = [
+    # Versioned virtual navigation fixture; never load a live robot configuration here.
+    (os.path.join(ROOT, 'examples', 'offline_navigation_demo.json'), 'examples'),
     # Three.js 离线点云查看器（HTML 内嵌，运行时不访问 CDN）
     (os.path.join(ROOT, 'three.min.js'), '.'),
     (os.path.join(ROOT, 'THREEJS-LICENSE.txt'), '.'),

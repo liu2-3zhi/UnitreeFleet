@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import QApplication
 
 from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotManager
 from lidar_frames import LidarFrameMetadata
-from lidar_mapping import PointCloudMap, transform_points
+from lidar_mapping import PlanarPosePreview, PointCloudMap, transform_points
 from mapping_dialog import GroundCloudCanvas, MappingDialog
 
 
@@ -496,8 +496,8 @@ class MappingDialogTests(unittest.TestCase):
             cloud.coordinate_frame = "odom"
         dialog._update_mark_views()
         results = [(1.0, 2.0, 0.2, math.pi / 2), (2.0, 0.0, 0.1, -math.pi / 2)]
-        with patch("mapping_dialog.estimate_planar_candidates",
-                   side_effect=[(pose,) for pose in results]) as solver:
+        with patch("mapping_dialog.estimate_planar_preview",
+                   side_effect=[PlanarPosePreview((pose,)) for pose in results]) as solver:
             for target, source, pose in zip(("a", "b"), ("b", "c"), results):
                 dialog._reference_combo.setCurrentIndex(dialog._reference_combo.findData(target))
                 dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData(source))
@@ -683,7 +683,7 @@ class MappingDialogTests(unittest.TestCase):
             cloud.capture_metadata = {"last": {"robot_center": (0.0, 0.0, 0.0, 0.0)}}
         dialog._update_mark_views()
         poses = ((1.0, 2.0, 0.0, 0.0), (2.0, 4.0, 0.0, 0.1))
-        with patch("mapping_dialog.estimate_planar_candidates", return_value=poses):
+        with patch("mapping_dialog.estimate_planar_preview", return_value=PlanarPosePreview(poses)):
             dialog._guess_btn.click()
             dialog._alignment_future.result(timeout=3)
             dialog._poll_alignment()
@@ -713,6 +713,77 @@ class MappingDialogTests(unittest.TestCase):
         self.assertTrue(archive_metadata["refinement_constrained"])
         dialog._confirm_pair_btn.click()
         self.assertEqual(dialog._pair_edges[("a", "b")], poses[1])
+
+    def test_provisional_preview_persists_without_confirming_or_authorizing_motion(self):
+        self._prepare_motion_candidates()
+        dialog = self.dialog
+        for rid, x in (("a", .1), ("b", .6)):
+            dialog._capture_maps[rid].capture_metadata = {"last": {"robot_center": (x, 0, .3)}}
+        poses = ((1.1, 0., 0., 0.), (-1., .2, .02, 0.))
+        dialog._allow_motion.setChecked(True)
+        with patch("mapping_dialog.estimate_planar_preview",
+                   return_value=PlanarPosePreview(poses, True, "weak_evidence")):
+            dialog._guess_btn.click()
+            dialog._alignment_future.result(timeout=3)
+            dialog._poll_alignment()
+        self.assertIn("机身中心 ΔX 1.60", dialog._comparison_title.text())
+        self.assertIn("仅供核查", dialog._status.text())
+        self.assertTrue(self.archive.submit.call_args.args[2]["provisional"])
+        self.assertEqual(self.archive.submit.call_args.args[2]["preview_reason"], "weak_evidence")
+        self.assertFalse(dialog._allow_motion.isEnabled())
+        self.assertFalse(dialog._localize_btn.isEnabled())
+        self.assertFalse(dialog._confirm_pair_btn.isEnabled())
+        self.assertFalse(dialog._apply_alignment_btn.isEnabled())
+        dialog._candidate_combo.setCurrentIndex(1)
+        self.assertIn("仅供核查", dialog._comparison_title.text())
+        self.assertIn("机身中心 ΔX -0.50", dialog._comparison_title.text())
+        self.assertIn("仅供核查", dialog._comparison_canvas._origins[1][0])
+        with patch("mapping_dialog.refine_planar_candidate") as auto:
+            dialog._compare_btn.click()
+            dialog._start_pair_alignment(("a", "b"), poses[1], seed_kind="candidate")
+            auto.assert_not_called()
+        dialog._start_motion_localization()
+        dialog._confirm_pair()
+        dialog._apply_alignment()
+        self.assertIsNone(dialog._motion)
+        self.assertIsNone(dialog._alignment_future)
+        self.assertFalse(dialog._pair_edges)
+        self.assertIsNone(self.manager.ground_alignment)
+        self.assertIn("至少两对", dialog._status.text())
+
+    def test_provisional_without_centers_requires_successful_independent_marker_refinement(self):
+        self._prepare_motion_candidates()
+        dialog = self.dialog
+        pose = (1.25, -.2, 0., 0.)
+        with patch("mapping_dialog.estimate_planar_preview",
+                   return_value=PlanarPosePreview((pose,), True, "weak_evidence")):
+            dialog._guess_btn.click()
+            dialog._alignment_future.result(timeout=3)
+            dialog._poll_alignment()
+        self.assertIn("点云坐标变换", dialog._comparison_title.text())
+        self.assertIn("odom", dialog._comparison_title.text())
+        self.assertIn("X 1.25", dialog._comparison_title.text())
+        self.assertIn("不是两机相对位置", dialog._comparison_title.text())
+        source_marks = [(0., 0., .2), (1., 0., .3), (0., 1., .4)]
+        target_marks = [(x+.75, y, z) for x, y, z in source_marks]
+        dialog.set_manual_landmarks("a", target_marks)
+        dialog.set_manual_landmarks("b", source_marks)
+        verified = (.75, 0., 0., 0.)
+        with patch("mapping_dialog.refine_planar_alignment", side_effect=[None, verified]) as solver:
+            for success in (False, True):
+                dialog._compare_btn.click()
+                dialog._alignment_future.result(timeout=3)
+                dialog._poll_alignment()
+                self.assertEqual(dialog._confirm_pair_btn.isEnabled(), success)
+                self.assertEqual(dialog._pair_provisional, not success)
+            self.assertEqual(solver.call_args.kwargs["landmark_pairs"],
+                             (tuple(source_marks), tuple(target_marks)))
+            np.testing.assert_allclose(solver.call_args.args[2], verified, atol=1e-10)
+        self.assertFalse(self.archive.submit.call_args.args[2]["provisional"])
+        self.assertEqual(self.archive.submit.call_args.args[2]["seed_kind"], "markers")
+        self.assertEqual(self.archive.submit.call_args.args[2]["preceding_preview_reason"], "weak_evidence")
+        dialog._confirm_pair_btn.click()
+        self.assertEqual(dialog._pair_edges[("a", "b")], verified)
 
     def test_mouse_landmark_pairs_provide_planar_seed(self):
         source = [(0.0, 0.0, 0.1), (1.0, 0.0, 0.2), (0.0, 1.0, 0.3)]

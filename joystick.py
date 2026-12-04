@@ -109,6 +109,7 @@ class MovementButtonPanel(QWidget):
     """
 
     joystickChanged = pyqtSignal(float, float, float, float)  # lx, ly, rx, ry
+    gestureStarted = pyqtSignal()  # once per physical gesture, never from the repeat timer
     emergencyStop   = pyqtSignal()                            # 立即停止信号
 
     # 键名到 (lx, ly, rx) 增量的映射
@@ -231,6 +232,8 @@ class MovementButtonPanel(QWidget):
     def key_press(self, key: str):
         if key in self._held:
             return
+        if not self._held:
+            self.gestureStarted.emit()
         self._held.add(key)
         self._update_btn_style(key, True)
         if not self._timer.isActive():

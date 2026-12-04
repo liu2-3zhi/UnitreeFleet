@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import logging
 import math
 import os
@@ -20,12 +21,18 @@ logger = logging.getLogger("unitree.mapping.solver")
 registration_attempt = ContextVar("registration_attempt", default="-")
 # A conservative lower bound for distinct Go2 body centers on one floor.
 _MIN_GO2_CENTER_SEPARATION_M = 0.25
+# Unitree Go2 standing dimensions (L x W x H): https://www.unitree.com/cn/go2/
+# Odom centers have no body heading here; use the circumscribed footprint.
+_GO2_BODY_RADIUS_M = 0.5 * math.hypot(0.70, 0.31)
+_GO2_STANDING_HEIGHT_M = 0.40
 
 
 __all__ = [
     "PointCloudMap",
     "estimate_planar_frame",
     "estimate_planar_candidates",
+    "estimate_planar_preview",
+    "PlanarPosePreview",
     "go2_centers_separated",
     "localize_planar_candidates",
     "parse_native_lidar_message",
@@ -647,18 +654,32 @@ def refine_planar_candidate(source_points, target_points, initial_pose) -> Plana
     return _refine_planar_alignment(source_points, target_points, initial_pose, allow_weak_axis=True)
 
 
+def _planar_surface_models(source, target):
+    """Build indexed normals for a validated, full-resolution cloud pair."""
+    def surface(points):
+        index = _neighbor_index(points)
+        return points, index, _registration_normals(points, index)
+
+    return surface(source), surface(target)
+
+
 def _refine_planar_alignment(
-    source_points, target_points, initial_pose, *, landmark_pairs=None, allow_weak_axis=False,
+    source_points, target_points, initial_pose, *, landmark_pairs=None, allow_weak_axis=False, models=None, on_reject=None,
 ):
     started = time.perf_counter()
     attempt = registration_attempt.get()
     seed = np.asarray(initial_pose, dtype=np.float64).reshape(-1)
     if seed.size != 4 or not np.isfinite(seed).all():
         raise ValueError("initial_pose must be (x, y, z, yaw) with finite values")
-    source = _as_points(source_points)
-    target = _as_points(target_points)
+    if models is None:
+        source, target = _as_points(source_points), _as_points(target_points)
+    else:
+        # The prepared pair owns the validated point snapshots used by its indices.
+        source, target = models[0][0], models[1][0]
 
     def reject(reason, **details):
+        if on_reject is not None:
+            on_reject(reason)
         logger.info("点云结构精配准 attempt=%s outcome=rejected reason=%s source_points=%d "
                     "target_points=%d elapsed_ms=%.1f details=%s",
                     attempt, reason, len(source), len(target),
@@ -693,10 +714,8 @@ def _refine_planar_alignment(
                 weighted_residuals, weight * (moved - target_marks[:, :2]).ravel()))
         return origin, radius, system, residuals, weighted_residuals
 
-    models = []
-    for points in (source, target):
-        index = _neighbor_index(points)
-        models.append((points, index, _registration_normals(points, index)))
+    if models is None:
+        models = _planar_surface_models(source, target)
     pose = seed.copy()
     constrained = False
     minimum_strength = 0.045
@@ -715,9 +734,16 @@ def _refine_planar_alignment(
                 return None
             constrained = constrained or bool(singular[-1] < minimum_strength * singular[0])
             if constrained:
-                # Keep the weak modes out of every subsequent update so new
-                # correspondences cannot gradually pull the selected pose away.
-                delta, _, _, _ = np.linalg.lstsq(system, -weighted_residuals, rcond=0.08)
+                # Anchor weak modes to the selected seed, not to the previous
+                # iterate: a direction can lose support as correspondences change.
+                # The Jacobian rotates about origin, with yaw scaled by radius.
+                dyaw = math.remainder(seed[3] - pose[3], math.tau)
+                c, s = math.cos(dyaw), math.sin(dyaw)
+                rot = np.array([[c, -s], [s, c]])
+                prior = np.r_[seed[:2] + rot @ (origin[:2] - pose[:2]) - origin[:2],
+                              seed[2] - pose[2], dyaw * radius]
+                innovation = -weighted_residuals - system @ prior
+                delta = prior + np.linalg.lstsq(system, innovation, rcond=0.08)[0]
             angle = delta[3] / radius
             if max(np.linalg.norm(delta[:3]), abs(angle)) < 1e-4:
                 break
@@ -830,15 +856,14 @@ def _registration_overlap(source: np.ndarray, target: np.ndarray, distance_limit
     return math.sqrt(scores[0] * scores[1])
 
 
-def _raised_registration_structure(cloud, center):
-    points = voxel_downsample(cloud, 0.10)
+def _registration_floor_plane(points, center):
     # Fit the floor to the lower envelope so furniture and taller walls do not
     # determine which returns are considered elevated.
     ordered = points[np.argsort(points[:, 2])]
     _, lowest = np.unique(np.floor(ordered[:, :2] / 0.45), axis=0, return_index=True)
     floor_samples = ordered[lowest]
     if len(floor_samples) < 30:
-        return points[:0]
+        return None
     floor_xy = floor_samples[:, :2] - center[:2]
     design = np.column_stack((floor_xy, np.ones(len(floor_samples))))
     height = floor_samples[:, 2]
@@ -855,15 +880,26 @@ def _raised_registration_structure(cloud, center):
         if score > best_score:
             best_score, best_plane = score, plane
     if best_plane is None:
-        return points[:0]
+        return None
     inliers = np.abs(height - design @ best_plane) <= 0.065
     if np.count_nonzero(inliers) < max(24, len(floor_samples) * 0.20):
-        return points[:0]
-    plane = np.linalg.lstsq(design[inliers], height[inliers], rcond=None)[0]
+        return None
+    plane, _, rank, _ = np.linalg.lstsq(design[inliers], height[inliers], rcond=None)
+    # A dominant tabletop can win the vote when the floor is occluded.
+    # At the body center the floor cannot be above the robot, apart from fit noise.
+    if rank < 3 or np.linalg.norm(plane[:2]) > 0.25 or plane[2] > center[2] + 0.065:
+        return None
+    return plane
+
+
+def _above_ground_returns(points, center, plane):
     xy = points[:, :2] - center[:2]
     height_above_ground = points[:, 2] - (xy @ plane[:2] + plane[2])
-    elevated = points[(height_above_ground >= 0.40) & (height_above_ground <= 1.35)
-                      & (np.linalg.norm(xy, axis=1) >= 0.25)]
+    return points[(height_above_ground >= _GO2_STANDING_HEIGHT_M) & (height_above_ground <= 1.35)
+                  & (np.linalg.norm(xy, axis=1) >= 0.25)]
+
+
+def _distinctive_raised_returns(elevated):
     if len(elevated) < 30:
         return elevated[:0]
     elevated_xy = np.ascontiguousarray(elevated[:, :2], dtype=np.float32)
@@ -881,20 +917,68 @@ def _raised_registration_structure(cloud, center):
     return elevated[distinctive]
 
 
+def _nearby_raised_xy(cloud, center, plane):
+    # In odom coordinates the orientation of either body is unknown. Exclude
+    # its enclosing radius, without assuming a heading or a left/right setup.
+    xy = cloud[:, :2] - center[:2]
+    distance = np.linalg.norm(xy, axis=1)
+    nearby = cloud[(distance > _GO2_BODY_RADIUS_M) & (distance <= 2.0)]
+    return _above_ground_returns(nearby, center, plane)[:, :2]
+
+
+def _nearby_landmark_support(source_xy, target_xy, centers, pose):
+    """Compare occupied patches in a common frame defined by the two centers."""
+    cosine, sine = math.cos(pose[3]), math.sin(pose[3])
+    rotation = np.array([[cosine, -sine], [sine, cosine]])
+    moved = source_xy @ rotation.T + pose[:2]
+    moved_center = centers[0][:2] @ rotation.T + pose[:2]
+    baseline = centers[1][:2] - moved_center
+    length = np.linalg.norm(baseline)
+    if length < _MIN_GO2_CENTER_SEPARATION_M:
+        return None
+    direction = baseline / length
+    axes = np.stack((direction, (-direction[1], direction[0])))
+    midpoint = moved_center + baseline * 0.5
+
+    def shared_cells(points, peer):
+        distance = np.linalg.norm(points - peer, axis=1)
+        xy = (points[(distance > _GO2_BODY_RADIUS_M) & (distance <= 2.0)] - midpoint) @ axes.T
+        if not len(xy):
+            return xy
+        _, ids, counts = np.unique(np.rint(xy / 0.15), axis=0, return_inverse=True, return_counts=True)
+        return np.column_stack([np.bincount(ids, coord) / counts for coord in xy.T])
+
+    a, b = shared_cells(moved, centers[1][:2]), shared_cells(target_xy, moved_center)
+    if min(len(a), len(b)) < 12:
+        return None
+    scores, counts = [], []
+    for queries, reference in ((a, b), (b, a)):
+        _, squared = _nearest_neighbors(queries, _neighbor_index(reference))
+        distances = np.sqrt(np.maximum(squared, 0.0))
+        scores.append(float(np.maximum(0.0, 1.0 - distances / 0.40).mean()))
+        counts.append(int(np.count_nonzero(distances <= 0.20)))
+    return min(scores), min(counts)
+
+
 def _prefer_supported_raised_alignment(source, target, centers, candidates, attempt):
     source_center, target_center = map(np.asarray, centers)
-    source = _raised_registration_structure(source, source_center)
-    target = _raised_registration_structure(target, target_center)
-    if min(len(source), len(target)) < 30:
+    source_voxels, target_voxels = (voxel_downsample(cloud, 0.10) for cloud in (source, target))
+    source_plane = _registration_floor_plane(source_voxels, source_center)
+    target_plane = _registration_floor_plane(target_voxels, target_center)
+    if source_plane is None or target_plane is None:
+        return candidates
+    source_structure = _distinctive_raised_returns(_above_ground_returns(source_voxels, source_center, source_plane))
+    target_structure = _distinctive_raised_returns(_above_ground_returns(target_voxels, target_center, target_plane))
+    if min(len(source_structure), len(target_structure)) < 30:
         return candidates
 
     scores = []
     supported_cells = []
     for pose in candidates:
-        moved = _transform_points(source, pose)
+        moved = _transform_points(source_structure, pose)
         moved_center = _transform_points(source_center[None, :], pose)[0]
         source_returns = moved[np.linalg.norm(moved[:, :2] - target_center[:2], axis=1) >= 0.25]
-        target_returns = target[np.linalg.norm(target[:, :2] - moved_center[:2], axis=1) >= 0.25]
+        target_returns = target_structure[np.linalg.norm(target_structure[:, :2] - moved_center[:2], axis=1) >= 0.25]
         if min(len(source_returns), len(target_returns)) < 30:
             return candidates
         direction_scores, direction_cells = [], []
@@ -914,12 +998,26 @@ def _prefer_supported_raised_alignment(source, target, centers, candidates, atte
     if min(best) < 0.15 or min(supported_cells[0]) < 12:
         return candidates
     weaker = np.all(best - scores[1:] >= np.maximum(0.03, best * 0.15), axis=1)
-    if not weaker.any():
-        return candidates
-    kept = [candidates[0], *(pose for pose, discard in zip(candidates[1:], weaker) if not discard)]
-    logger.info("点云离地结构复核 attempt=%s kept=%d total=%d directional_scores=%s supported_cells=%s",
-                attempt, len(kept), len(candidates), scores.round(3).tolist(), supported_cells)
-    return kept
+    kept = [0, *(i for i, discard in enumerate(weaker, start=1) if not discard)]
+    if len(kept) > 1:
+        # Global 3-D structure remains a guard against matching different
+        # objects with a similar footprint in the common near field.
+        a = _nearby_raised_xy(source, source_center, source_plane)
+        b = _nearby_raised_xy(target, target_center, target_plane)
+        local = [_nearby_landmark_support(a, b, (source_center, target_center), candidates[i])
+                 for i in kept]
+        if all(support is not None for support in local):
+            order = sorted(range(len(kept)), key=lambda j: local[j][0], reverse=True)
+            j, runner_up = order[:2]
+            score, cells = local[j]
+            if (j != 0 and cells >= 12 and score >= 0.50 and score - local[runner_up][0] >= 0.08
+                    and np.prod(scores[kept[j]]) >= np.prod(best)
+                    and np.all(np.asarray(supported_cells[kept[j]]) >= supported_cells[0])):
+                kept.insert(0, kept.pop(j))
+        logger.debug("点云近场复核 attempt=%s support=%s", attempt, local)
+    logger.info("点云离地结构复核 attempt=%s order=%s total=%d directional_scores=%s supported_cells=%s",
+                attempt, kept, len(candidates), scores.round(3).tolist(), supported_cells)
+    return [candidates[i] for i in kept]
 
 
 def _registration_distance_likelihood(cv2, source_xy, target_xy):
@@ -1001,6 +1099,177 @@ def _registration_seeds(cv2, source_xy, target_xy, limit):
     return poses, max(0.60, 3 * cell_size)
 
 
+@dataclass(frozen=True)
+class _LayeredSearch:
+    # Lattice peaks: (score, heading index, dx, dy); public-to-the-solver
+    # peaks: (score, x in metres, y in metres, yaw in radians).
+    peaks: tuple
+    complete: bool
+    nodes: int
+
+
+def _translation_max_pyramid(field: np.ndarray, width: int) -> list[np.ndarray]:
+    """Entry [y,x] bounds the square anchored at (x,y) with side 2**level."""
+    levels = [field]
+    stride = 1
+    while stride < width:
+        prev = levels[-1]
+        nxt = prev.copy()
+        np.maximum(nxt[:-stride, :], prev[stride:, :], out=nxt[:-stride, :])
+        np.maximum(nxt[:, :-stride], prev[:, stride:], out=nxt[:, :-stride])
+        np.maximum(nxt[:-stride, :-stride], prev[stride:, stride:], out=nxt[:-stride, :-stride])
+        levels.append(nxt)
+        stride *= 2
+    return levels
+
+
+def _layered_lattice_modes(fields, queries, angles, cell, width, budget, *, limit=4):
+    """Best-first translation search on a finite grid, NOT a continuous SE(2) bound.
+
+    queries[h][l] are unique occupied source cells for heading h and height
+    layer l, in target image coordinates, shifted by an integer (dx,dy).
+    The caller leaves a margin for the complete translation window in fields.
+    Each leaf scores the minimum of the two layer means. A block's score uses
+    each queried cell's maximum over all shifts in that block; both mean and
+    minimum are monotone, so no descendant can exceed that upper bound.
+    """
+    if width < 2 or width & (width - 1) or budget < len(angles):
+        return _LayeredSearch((), False, 0)
+    levels = [_translation_max_pyramid(f, width) for f in fields]
+    top = len(levels[0]) - 1
+    heap = []
+    peaks = []
+    nodes = 0
+    floor = 0.45  # seed proposal gate only: not a registration acceptance threshold
+
+    def push(h, x, y, level):
+        nonlocal nodes
+        nodes += 1
+        means = (pyramid[level][qy + y, qx + x].mean() / 255.0
+                 for pyramid, (qx, qy) in zip(levels, queries[h]))
+        bound = min(means)
+        if bound >= floor:
+            heapq.heappush(heap, (-bound, level, h, x, y))
+
+    for h in range(len(angles)):
+        push(h, -width // 2, -width // 2, top)
+    while heap:
+        neg_score, level, h, x, y = heapq.heappop(heap)
+        if -neg_score < floor:
+            break
+        # A whole branch in a stored mode's suppression neighbourhood is
+        # already represented. The farthest point of a box is a corner.
+        far_x, far_y = x + (1 << level) - 1, y + (1 << level) - 1
+        if any(abs(math.remainder(angles[h] - angles[oh], math.tau)) <= math.radians(10) + 1e-12
+               and cell * math.hypot(max(abs(x-ox), abs(far_x-ox)),
+                                     max(abs(y-oy), abs(far_y-oy))) <= 0.40
+               for _, oh, ox, oy in peaks):
+            continue
+        if level == 0:
+            if not peaks:
+                floor = max(floor, -neg_score - 0.055)
+            peaks.append((-neg_score, h, x, y))
+            if len(peaks) > limit:
+                # Too many competitive modes: do not return a truncated "winner".
+                return _LayeredSearch((), False, nodes)
+            continue
+        if nodes + 4 > budget:
+            return _LayeredSearch((), False, nodes)
+        half = 1 << (level - 1)
+        for dx, dy in ((0, 0), (half, 0), (0, half), (half, half)):
+            push(h, x + dx, y + dy, level - 1)
+    return _LayeredSearch(tuple(peaks), True, nodes)
+
+
+def _layered_registration_search(cv2, bands, *, width=32, budget=12000):
+    """Propose modes for jointly aligned low/high off-floor returns.
+
+    Search is limited to 72 headings and width integer translations/axis
+    around the height-layer medians. Target image margins include every legal
+    source query. The search objective is for the sampled, rasterized returns,
+    not for every point in the scene or for continuous pose.
+    """
+    if not 2 <= width <= 64 or width & (width - 1):
+        raise ValueError("translation width must be a power of two in [2,64]")
+    if len(bands) != 2 or any(min(len(a), len(b)) < 30 for _, a, b in bands):
+        return _LayeredSearch((), False, 0)
+    cell = 0.12
+    max_radius = 8.0
+    # Equal influence for each height layer irrespective of return density.
+    source_center, target_center = (
+        np.mean([np.median(layer[i][:, :2], axis=0) for layer in bands], axis=0)
+        for i in (1, 2)
+    )
+    half = math.ceil(max_radius / cell) + width // 2 + 2
+    side = 2 * half + 1
+    fields, sources = [], []
+    for _, source, target in bands:
+        sxy = source[:, :2] - source_center
+        txy = target[:, :2] - target_center
+        sxy = sxy[np.linalg.norm(sxy, axis=1) <= max_radius]
+        txy = txy[np.max(np.abs(txy), axis=1) <= (half - 1) * cell]
+        targets = np.unique(np.rint(txy / cell).astype(np.int32), axis=0) + half
+        # One vote per occupied patch, not per height return or duplicated beam.
+        if not len(sxy):
+            return _LayeredSearch((), False, 0)
+        _, ids = np.unique(np.rint(sxy / cell), axis=0, return_index=True)
+        if min(len(ids), len(targets)) < 30:
+            return _LayeredSearch((), False, 0)
+        sources.append(_registration_sample(sxy[ids], 320))
+        raster = np.ones((side, side), dtype=np.uint8)
+        raster[targets[:, 1], targets[:, 0]] = 0
+        distances = cv2.distanceTransform(raster, cv2.DIST_L2, 5)
+        fields.append(np.rint(255 * np.exp(-0.5 * (distances * cell / 0.15) ** 2)).astype(np.uint8))
+    angles = np.linspace(-math.pi, math.pi, 72, endpoint=False)
+    rotations = [np.array(((math.cos(a), -math.sin(a)), (math.sin(a), math.cos(a)))) for a in angles]
+    queries = []
+    for rotation in rotations:
+        cells = [np.unique(np.rint(points @ rotation.T / cell).astype(np.int32), axis=0) + half
+                 for points in sources]
+        queries.append([(q[:, 0], q[:, 1]) for q in cells])
+    result = _layered_lattice_modes(fields, queries, angles, cell, width, budget)
+    poses = []
+    for score, h, x, y in result.peaks:
+        offset = np.array([x, y]) * cell
+        tx, ty = target_center + offset - rotations[h] @ source_center
+        poses.append((float(score), float(tx), float(ty), float(angles[h])))
+    return _LayeredSearch(tuple(poses), result.complete, result.nodes)
+
+
+def _reciprocal_layered_seeds(cv2, layers, source, target):
+    """Suggest extra high-band ICP starts only when independently found both ways."""
+    def strong(search):
+        # Soft raster support across each layer; not a probability of a correct pose.
+        return search.complete and search.peaks and search.peaks[0][0] >= 0.70
+
+    forward = _layered_registration_search(cv2, layers)
+    if not strong(forward):
+        return []
+    reverse = _layered_registration_search(cv2, [(name, b, a) for name, a, b in layers])
+    if not strong(reverse):
+        return []
+
+    anchors = [np.array([[*np.median(cloud[:, :2], axis=0), 0.]]) for cloud in (source, target)]
+
+    def cycle_error(anchor, a, b):
+        return np.linalg.norm(_transform_points(_transform_points(anchor, a), b) - anchor)
+
+    seeds = []
+    for _, x, y, yaw in forward.peaks:
+        pose = (x, y, 0., yaw)
+        for _, rx, ry, ryaw in reverse.peaks:
+            if abs(math.remainder(yaw + ryaw, math.tau)) > math.radians(10):
+                continue
+            inverse_match = (rx, ry, 0., ryaw)
+            if max(cycle_error(anchors[0], pose, inverse_match),
+                   cycle_error(anchors[1], inverse_match, pose)) <= 0.40:
+                seeds.append((x, y, yaw))
+                break
+    logger.debug("点云双高度层搜索 attempt=%s forward_nodes=%d reverse_nodes=%d seeds=%d",
+                 registration_attempt.get(), forward.nodes, reverse.nodes, len(seeds))
+    return seeds
+
+
 def _registration_sample(points, limit):
     if len(points) <= limit:
         return points
@@ -1016,15 +1285,30 @@ def _project_registration_structure(points, heights):
     return _registration_sample(voxel_downsample(structure, 0.10), 2400)
 
 
-def _new_localization_structure(before, after):
-    ground = float(np.quantile(before[:, 2], 0.10))
-    elevated = after[after[:, 2] > ground + 0.10]
+def _new_localization_structure(before_voxels, after_voxels, raw_before):
+    """Test absence against the whole prior observation, never the ICP work sample."""
+    ground = float(np.quantile(before_voxels[:, 2], 0.10))
+    elevated = after_voxels[after_voxels[:, 2] > ground + 0.10]
     if not len(elevated):
         return elevated
-    _, distance_squared = _nearest_neighbors(elevated, _neighbor_index(before))
-    # Keep only surfaces separated from the previous scan, including its sampling noise.
-    new_points = elevated[distance_squared >= 0.16 ** 2]
-    return voxel_downsample(new_points, 0.075)
+
+    import cv2
+    previous = _as_points(raw_before)
+    # Missing even one close old neighbour creates *positive* evidence here.
+    # Use a single exact-search KD tree rather than approximate 64-check ICP
+    # queries. Center before the float32 lookup; measure the returned pair
+    # separation in the original float64 coordinates.
+    origin = np.median(before_voxels, axis=0)
+    index = cv2.flann_Index(np.ascontiguousarray(previous - origin, dtype=np.float32),
+                            dict(algorithm=4, leaf_max_size=16))  # FLANN KDTreeSingle
+    new = np.zeros(len(elevated), dtype=bool)
+    for start in range(0, len(elevated), 32768):
+        batch = elevated[start:start + 32768]
+        ids, _ = index.knnSearch(np.ascontiguousarray(batch - origin, dtype=np.float32),
+                                 1, params=dict(checks=-1))
+        delta = batch - previous[ids[:, 0]]
+        new[start:start + len(batch)] = np.einsum("ij,ij->i", delta, delta) >= 0.16**2
+    return voxel_downsample(elevated[new], 0.075)
 
 
 def localize_planar_candidates(
@@ -1054,19 +1338,23 @@ def localize_planar_candidates(
     if len(candidates) < 2:
         return finish("insufficient_candidates")
     before_source, before_target, after_source, after_target = (
-        _registration_sample(voxel_downsample(points, 0.05), 12_000)
+        voxel_downsample(points, 0.05)
         for points in (source_before, target_before, source_after, target_after)
     )
     if min(map(len, (before_source, before_target, after_source, after_target))) < 30:
         return finish("insufficient_input_points")
 
-    new_source = _new_localization_structure(before_source, after_source)
-    new_target = _new_localization_structure(before_target, after_target)
+    new_source = _new_localization_structure(before_source, after_source, source_before)
+    new_target = _new_localization_structure(before_target, after_target, target_before)
+    # Subsampling is a work bound for fitting/scoring, not evidence that an
+    # unselected return was absent before the move.
+    after_source = _registration_sample(after_source, 12_000)
+    after_target = _registration_sample(after_target, 12_000)
     evidence = []
     for points, reference, reverse in ((new_source, after_target, False),
                                        (new_target, after_source, True)):
         if len(points) >= 30:
-            evidence.append((points, _neighbor_index(reference), reverse))
+            evidence.append((_registration_sample(points, 12_000), _neighbor_index(reference), reverse))
     if not evidence:
         return finish("no_new_structure", source_points=len(new_source), target_points=len(new_target))
 
@@ -1122,6 +1410,96 @@ def estimate_planar_frame(
     return candidates[0] if len(candidates) == 1 else None
 
 
+def _singleton_elevated_patches(points):
+    """Deterministically thin elevated returns by Euclidean distance, not shared grid cells."""
+    height = points[:, 2] - np.quantile(points[:, 2], .10)
+    raised = points[(height >= .30 - 1e-9) & (height <= 1.60 + 1e-9)]
+    if len(raised) < 30:
+        return None
+    # Centroid-relative sorting and physical balls avoid voting by an odom grid's phase.
+    centered = raised - np.mean(raised, axis=0)
+    order = np.argsort(np.round(np.einsum('ij,ij->i', centered, centered), 10), kind='stable')
+    keys = np.floor(centered / .10).astype(np.int64).tolist()
+    coords = centered.tolist()
+    bins, chosen = {}, []
+    for i in order:
+        x, y, z = coords[i]
+        ix, iy, iz = keys[i]
+        if any((x-u)**2 + (y-v)**2 + (z-w)**2 < .10**2 - 1e-12
+               for dx, dy, dz in _NEARBY_BINS
+               for u, v, w in bins.get((ix+dx, iy+dy, iz+dz), ())):
+            continue
+        bins.setdefault((ix, iy, iz), []).append((x, y, z))
+        chosen.append(i)
+        if len(chosen) > 4096:  # Cap the downstream exact neighbour search; never veto on overflow.
+            return None
+    return raised[chosen] if len(chosen) >= 30 else None
+
+
+_NEARBY_BINS = tuple((i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1))
+
+
+def _without_sparse_tail(points):
+    """Remove one high-leverage tail; do not challenge ill-defined axes or tied boundaries."""
+    xy = points[:, :2] - np.mean(points[:, :2], axis=0)
+    variance, axes = np.linalg.eigh(xy.T @ xy / len(xy))
+    if variance[1] < 1e-6 or variance[1] - variance[0] < .10 * variance[1]:
+        return None
+    along = xy @ axes[:, 1] / math.sqrt(variance[1])
+    skew = float(np.mean(along ** 3))
+    if abs(skew) < .05:
+        return None
+    along *= math.copysign(1., skew)
+    kept = along <= np.quantile(along, .90)
+    return points[kept] if .85 <= np.mean(kept) <= .95 else None
+
+
+def _unstable_visibility_singleton(source, target, pose, centers, solve, *, conflicting=None):
+    """Veto only a weak singleton contradicted by one independent cropped-view solve."""
+    if min(len(source), len(target)) < 30 or max(len(source), len(target)) > 100_000:
+        return False
+    a, b = map(_singleton_elevated_patches, (source, target))
+    if a is None or b is None:
+        return False
+    import cv2
+    origin = b.mean(axis=0)
+    a = np.ascontiguousarray(_transform_points(a, pose) - origin, dtype=np.float32)
+    b = np.ascontiguousarray(b - origin, dtype=np.float32)
+    da, ib = cv2.batchDistance(a, b, cv2.CV_32F, normType=cv2.NORM_L2, K=1)
+    db, ia = cv2.batchDistance(b, a, cv2.CV_32F, normType=cv2.NORM_L2, K=1)
+    mutual = (ia.ravel()[ib.ravel()] == np.arange(len(a))) & (da.ravel() <= .15)
+    votes = np.count_nonzero(mutual) / math.sqrt(len(a) * len(b))
+    ca, cb = np.mean(da <= .12), np.mean(db <= .12)
+    harmonic = 2 * ca * cb / (ca + cb) if ca + cb else 0.
+    if votes >= .15 or harmonic >= .25:
+        return False
+    cropped_a, cropped_b = map(_without_sparse_tail, (source, target))
+    if cropped_a is None or cropped_b is None:
+        return False
+    # The callback is the raw estimator, never this wrapper. A missing or ambiguous
+    # result isn't counterevidence; the challenge pose is never returned as a replacement.
+    token = registration_attempt.set(f"{registration_attempt.get()}:visibility")
+    try:
+        other = solve(cropped_a, cropped_b, robot_centers=centers)
+    finally:
+        registration_attempt.reset(token)
+    if len(other) != 1:
+        return False
+    anchor = np.asarray([centers[0]], dtype=np.float64)
+    p = _transform_points(anchor, pose)[0, :2]
+    q = _transform_points(anchor, other[0])[0, :2]
+    displacement = np.linalg.norm(p-q)
+    angle = abs(math.remainder(pose[3] - other[0][3], math.tau))
+    if displacement > .25 and angle > math.radians(8):
+        logger.info("点云位置估算 attempt=%s outcome=rejected_unstable_singleton "
+                    "mutual=%.3f coverage=%.3f center_m=%.3f yaw_deg=%.2f",
+                    registration_attempt.get(), votes, harmonic, displacement, math.degrees(angle))
+        if conflicting is not None:
+            conflicting.extend((pose, other[0]))
+        return True
+    return False
+
+
 def estimate_planar_candidates(
     source_points: Any, target_points: Any, *,
     robot_centers: tuple[Sequence[float], Sequence[float]] | None = None,
@@ -1136,8 +1514,99 @@ def estimate_planar_candidates(
     their respective cloud frames. For distinct robots, reject overlapping
     bodies. When coverage differs substantially, use the smaller cloud as
     the query. Matches with insufficient surface constraints can be shown as
-    coarse candidates.
+    coarse candidates. Do not auto-confirm a weak singleton that changes substantially
+    after removing one sparse tail from both robots' observations.
     """
+    return _estimate_pair(source_points, target_points, robot_centers, review=False).poses
+
+
+@dataclass(frozen=True)
+class PlanarPosePreview:
+    """Source-to-target transforms; provisional poses may only be inspected."""
+    poses: tuple[tuple[float, float, float, float], ...]
+    provisional: bool = False
+    reason: str = ""
+
+
+def estimate_planar_preview(source_points, target_points, *, robot_centers=None) -> PlanarPosePreview:
+    """Like the strict estimator, but expose weak measured fits separately for marking.
+
+    No position is invented when the scans lack shared non-floor structure.
+    An odometry-frame transform is not the displacement between two bodies.
+    """
+    return _estimate_pair(source_points, target_points, robot_centers, review=True)
+
+
+def _estimate_pair(source_points, target_points, centers, *, review):
+    source, target = _as_points(source_points), _as_points(target_points)
+    evidence = [] if review else None
+    kwargs = {"review_seeds": evidence} if review else {}
+    candidates = _estimate_planar_candidates_raw(source, target, robot_centers=centers, **kwargs)
+    if not candidates:
+        return (PlanarPosePreview(tuple(evidence), True, "underconstrained") if evidence
+                else PlanarPosePreview((), reason="insufficient_evidence"))
+    from lidar_relief import suggest
+
+    allowed = None if centers is None else lambda p: go2_centers_separated(p, *centers)
+    candidates = tuple(suggest(source, target, candidates, allowed=allowed))
+    if centers is not None and len(candidates) == 1:
+        # The two incompatible fits are useful overlays, but neither vindicates
+        # the other. Do not allow them back into the strict result.
+        conflict = [] if review else None
+        if _unstable_visibility_singleton(source, target, candidates[0], centers,
+                                         _estimate_planar_candidates_raw, conflicting=conflict):
+            return PlanarPosePreview(tuple(conflict or ()), bool(conflict), "unstable_singleton")
+    return PlanarPosePreview(candidates)
+
+
+def _reviewable_raised_fits(source, target, centers, poses):
+    """Rank rejected *underconstrained* ICP seeds by actual shared off-floor returns."""
+    if not poses:
+        return []
+    clouds = []
+    for i, points in enumerate((source, target)):
+        # A coordinate origin is not a body center when a device did not record one.
+        origin = (np.asarray(centers[i]) if centers is not None
+                  else np.r_[np.median(points[:, :2], axis=0), points[:, 2].max()])
+        plane = _registration_floor_plane(points, origin)
+        if plane is None:
+            return []
+        height = points[:, 2] - ((points[:, :2] - origin[:2]) @ plane[:2] + plane[2])
+        mask = (height >= .20) & (height <= 1.60)
+        if centers is not None:
+            mask &= np.linalg.norm(points[:, :2] - origin[:2], axis=1) > _GO2_BODY_RADIUS_M
+        raised = _registration_sample(points[mask], 2400)
+        if len(raised) < 30:
+            return []
+        clouds.append((raised, _neighbor_index(raised)))
+    ranked = []
+    for pose in poses:
+        votes = []
+        for i, transform in enumerate((pose, _inverse_planar_pose(pose))):
+            points = clouds[i][0]
+            moved = _transform_points(points, transform)
+            # Also exclude the *other* body before counting shared surroundings.
+            if centers is not None:
+                moved = moved[np.linalg.norm(moved[:, :2] - np.asarray(centers[1-i])[:2], axis=1)
+                              > _GO2_BODY_RADIUS_M]
+            if not len(moved):
+                break
+            _, d2 = _nearest_neighbors(moved, clouds[1-i][1])
+            distance = np.sqrt(np.maximum(0., d2))
+            xy = moved[distance <= .18, :2]
+            if len(xy) < 12:
+                break
+            cells = np.unique(np.floor((xy - xy.mean(axis=0)) / .25), axis=0)
+            if len(cells) < 6 or np.linalg.eigvalsh(np.cov(cells.T))[0] * .25**2 < .02:
+                break
+            votes.append(float(np.maximum(0., 1. - distance/.25).mean()))
+        if len(votes) == 2 and min(votes) >= .10:
+            ranked.append((min(votes), pose))
+    return [pose for _, pose in sorted(ranked, key=lambda item: -item[0])[:4]]
+
+
+def _estimate_planar_candidates_raw(full_source, full_target, *, robot_centers=None, review_seeds=None):
+    """Search already validated arrays without a recursive visibility check."""
     started = time.perf_counter()
     attempt = registration_attempt.get()
     try:
@@ -1145,8 +1614,6 @@ def estimate_planar_candidates(
     except ImportError as exc:
         raise RuntimeError("OpenCV is required for point-cloud registration") from exc
 
-    full_source = _as_points(source_points)
-    full_target = _as_points(target_points)
     source = voxel_downsample(full_source, 0.10)
     target = voxel_downsample(full_target, 0.10)
     # Directed nearest-neighbor fits favor the better covered search surface.
@@ -1195,10 +1662,12 @@ def estimate_planar_candidates(
     source_heights = source_bands[:, 2] - source_ground
     target_heights = target_bands[:, 2] - target_ground
     bands = []
+    occupied_layers = []
     for band, low, high in (("low", 0.055, 0.30), ("high", 0.30, math.inf)):
         source_band = source_bands[(source_heights >= low) & (source_heights < high)]
         target_band = target_bands[(target_heights >= low) & (target_heights < high)]
         if min(len(source_band), len(target_band)) >= 30:
+            occupied_layers.append((band, source_band, target_band))
             bands.append((band, _registration_sample(source_band, 2400),
                           _registration_sample(target_band, 3500)))
         else:
@@ -1208,12 +1677,18 @@ def estimate_planar_candidates(
                 attempt, band, len(source_band), len(target_band),
             )
 
+    joint_seeds = _reciprocal_layered_seeds(cv2, occupied_layers, source, target)
+    weakest_band = {}
+    joint_fit_supported = False
     searches = [*bands, ("all", source, target)]
     source_center = np.median(source[:, :2], axis=0)
 
+    def band_overlaps(pose):
+        return [_registration_overlap(_transform_points(a, pose), b, distance_limit=0.18)
+                for _, a, b in bands]
+
     def height_band_overlap(pose):
-        return max((_registration_overlap(_transform_points(a, pose), b, distance_limit=0.18)
-                    for _, a, b in bands), default=0.0)
+        return max(band_overlaps(pose), default=0.0)
 
     refined = []
     seed_count = refined_count = 0
@@ -1224,12 +1699,16 @@ def estimate_planar_candidates(
         passed_before = len(refined)
         seeds, translation_limit = _registration_seeds(
             cv2, search_source[:, :2], search_target[:, :2], limit=6)
+        original_seed_count = len(seeds)
+        if band == "high":
+            seeds.extend(joint_seeds)
         if band == "all":
             # Include near-zero transforms as hypotheses. Registered clouds
             # from different robots can use independent odometry origins.
             seeds.insert(0, (0.0, 0.0, 0.0))
         seed_count += len(seeds)
-        for x, y, yaw in seeds:
+        for index, (x, y, yaw) in enumerate(seeds):
+            joint_start = band == "high" and index >= original_seed_count
             pose = register_planar_frame(
                 search_source, search_target, (x, y, dz, yaw),
                 max_translation_correction=translation_limit,
@@ -1241,11 +1720,19 @@ def estimate_planar_candidates(
             if overlaps_bodies(pose):
                 continue
             overlap = _registration_overlap(_transform_points(source, pose), target)
-            feature_overlap = height_band_overlap(pose)
+            features = band_overlaps(pose)
+            feature_overlap = max(features, default=0.0)
+            if joint_seeds:
+                weakest_band[pose] = min(features)
+            # An extra raster hypothesis must explain both height layers in
+            # 3-D, not just a single fortuitously aligned projected surface.
+            if joint_start and weakest_band[pose] < 0.38:
+                continue
             best_overlap = max(best_overlap, overlap)
             best_feature_overlap = max(best_feature_overlap, feature_overlap)
             if overlap >= 0.23 or (overlap >= 0.12 and feature_overlap >= 0.38):
                 refined.append((overlap, feature_overlap, pose, None))
+                joint_fit_supported |= joint_start
         logger.debug(
             "点云高度段 attempt=%s band=%s source_points=%d target_points=%d seeds=%d "
             "refined=%d overlap_passed=%d elapsed_ms=%.1f",
@@ -1337,7 +1824,16 @@ def estimate_planar_candidates(
     # Supplement the ordering only when the same likelihood evidence is available
     # for every plausible pose. The overlap thresholds still decide plausibility.
     likelihood_weight = 0.5 if all(item[4] is not None for item in ranked) else 0.0
-    ranked.sort(key=lambda item: item[0] + likelihood_weight * (item[4] or 0.0), reverse=True)
+
+    def ordering_score(item):
+        # Only with reciprocal joint evidence, rank surviving 3-D fits by
+        # their weaker layer; one widely shared floor edge must not decide.
+        score, pose, _, features, likelihood = item
+        if joint_fit_supported and not structure_search:
+            score += feature_weight * (weakest_band[pose] - features)
+        return score + likelihood_weight * (likelihood or 0.0)
+
+    ranked.sort(key=ordering_score, reverse=True)
     source_anchor = np.array([[*source_center, 0.0]])
     centers_apart_at_origin = (
         robot_centers is not None
@@ -1345,6 +1841,7 @@ def estimate_planar_candidates(
     )
     distinct = []
     structural_coarse = []
+    full_models = None  # Lazy, owned by this solve, in the canonical search direction.
     for score, pose, overlap, features, likelihood in ranked:
         center = _transform_points(source_anchor, pose)[0, :2]
         yaw = math.remainder(pose[3], math.tau)
@@ -1382,8 +1879,16 @@ def estimate_planar_candidates(
     precise_distinct = []
     coarse_distinct = []
     elevated_candidates = []
+    underconstrained = []
     for _, pose, keep_coarse, elevated_score in distinct:
-        precise_pose = refine_planar_alignment(full_source, full_target, pose)
+        if full_models is None:
+            full_models = _planar_surface_models(full_source, full_target)
+        reasons = []
+        kwargs = {"on_reject": reasons.append} if review_seeds is not None else {}
+        fit = _refine_planar_alignment(full_source, full_target, pose, models=full_models, **kwargs)
+        if "underconstrained_pose" in reasons:
+            underconstrained.append(pose)
+        precise_pose = None if fit is None else fit.pose
         if precise_pose is not None and not overlaps_bodies(precise_pose):
             if min_elevated_overlap:
                 score = elevated_overlap(precise_pose)
@@ -1470,6 +1975,9 @@ def estimate_planar_candidates(
         overlapping_bodies,
         (time.perf_counter() - started) * 1000,
     )
+    if not candidates and review_seeds is not None:
+        previews = _reviewable_raised_fits(source, target, robot_centers, underconstrained)
+        review_seeds.extend(map(_inverse_planar_pose, previews) if swapped else previews)
     return tuple(map(_inverse_planar_pose, candidates)) if swapped else tuple(candidates)
 
 

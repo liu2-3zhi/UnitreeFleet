@@ -4,7 +4,8 @@ import math
 import os
 import unittest
 from concurrent.futures import Future
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -27,6 +28,12 @@ class ChoreoPrecisionTests(unittest.TestCase):
         self.robots = [RobotInfo(str(i), name, ROBOT_TYPE_GO2) for i, name in enumerate(("A", "B"))]
         for robot in self.robots:
             robot.status = STATUS_CONNECTED
+            robot.conn = SimpleNamespace(
+                datachannel=SimpleNamespace(pub_sub=SimpleNamespace(
+                    channel=SimpleNamespace(readyState="open"),
+                    publish_without_callback=Mock(), publish_request_new=AsyncMock())),
+                disconnect=AsyncMock(),
+            )
             self.manager._robots[robot.id] = robot
         self.script = ChoreoScript()
         self.script.tracks = [
@@ -215,13 +222,14 @@ class ChoreoPrecisionTests(unittest.TestCase):
             self.manager, "cancel_relative_position_hold") as cancel, patch.object(
                 self.manager, "stop_choreography") as stop:
             player._play_btn.click()
+            session_id = player._relative_hold_id
             start.assert_called_once_with(
                 ["0", "1"],
                 {
                     "0": self.script.relative_position["ground_markers"][0],
                     "1": self.script.relative_position["ground_markers"][1],
                 },
-                "0",
+                "0", hold_id=session_id, context=player._playback_lease,
             )
             self.assertFalse(player._playing)
             self.assertTrue(player._stop_btn.isEnabled())
@@ -230,8 +238,8 @@ class ChoreoPrecisionTests(unittest.TestCase):
             player._poll_relative_position_hold()
             self.assertTrue(player._playing)
 
-            self.manager.relative_position_failed.emit("choreography", "位姿反馈中断")
-            cancel.assert_called_once_with("choreography")
+            self.manager.relative_position_failed.emit(session_id, "位姿反馈中断")
+            cancel.assert_called_once_with(session_id)
             stop.assert_called_once_with(["0", "1"])
             self.assertFalse(player._playing)
 
@@ -241,7 +249,7 @@ class ChoreoPrecisionTests(unittest.TestCase):
         with patch.object(self.manager, "start_precision_move", return_value=Future()) as start:
             player._play_btn.click()
             player._tick()
-            start.assert_called_once_with("0", 1.5, 720, 0, speed_mps=0.27)
+            start.assert_called_once_with("0", 1.5, 720, 0, speed_mps=0.27, context=player._playback_lease)
             player._stop_btn.click()
 
     def test_only_own_track_waits_until_precision_move_finishes(self):
@@ -250,7 +258,7 @@ class ChoreoPrecisionTests(unittest.TestCase):
         with patch.object(self.manager, "start_precision_move", return_value=result) as start:
             player._play_btn.click()
             player._tick()
-            start.assert_called_once_with("0", 1.5, 720, 0, speed_mps=None)
+            start.assert_called_once_with("0", 1.5, 720, 0, speed_mps=None, context=player._playback_lease)
             self.assertIn("Step on B", player._log_edit.toPlainText())
             self.assertNotIn("Next on A", player._log_edit.toPlainText())
             result.set_result(None)

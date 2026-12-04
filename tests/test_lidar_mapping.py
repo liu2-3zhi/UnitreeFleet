@@ -8,6 +8,7 @@ import numpy as np
 
 from lidar_mapping import (
     PointCloudMap,
+    PlanarRegistration,
     estimate_planar_candidates,
     estimate_planar_frame,
     go2_centers_separated,
@@ -421,34 +422,93 @@ class LidarMappingTests(unittest.TestCase):
         seeds = ([(pose[0], pose[1], pose[3]) for pose in (quarter_turn, alongside)], 0.6)
         center = (-0.29, 0.0, 0.32)
 
-        def refine(_source, _target, pose):
-            return quarter_turn if pose[3] else None
+        def refine(_source, _target, pose, *, models):
+            return PlanarRegistration(quarter_turn, False) if pose[3] else None
 
         with (patch("lidar_mapping._registration_seeds", return_value=seeds),
               patch("lidar_mapping.register_planar_frame", side_effect=lambda _s, _t, pose, **kw: pose),
-              patch("lidar_mapping.refine_planar_alignment", side_effect=refine)):
+              patch("lidar_mapping._refine_planar_alignment", side_effect=refine)):
             candidates = estimate_planar_candidates(source, target, robot_centers=(center, center))
 
         self.assertEqual(candidates, (alongside,))
 
     def test_live_side_by_side_capture_prefers_the_observed_lateral_position(self):
-        root = Path(__file__).parent / "testdata" / "pointcloud" / "live-20261129-181108-side-by-side"
-        capture = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
-        metadata = capture["metadata"]
-        placement = metadata["observed_placement"]
-        left, right = placement["left_robot"], placement["right_robot"]
-        source, target = (PointCloudMap.from_pcd(root / capture["clouds"][name]["file"]).snapshot()
-                          for name in (left, right))
-        source_center, target_center = (np.array(metadata["devices"][name]["center"])
-                                        for name in (left, right))
+        from lidar_mapping import _registration_normals
 
-        candidates = estimate_planar_candidates(
-            source, target, robot_centers=(source_center, target_center))
+        root = Path(__file__).parent / "testdata" / "pointcloud"
+        for fixture in ("live-20261129-181108-side-by-side", "live-20261129-181805-side-by-side"):
+            folder = root / fixture
+            capture = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+            metadata = capture["metadata"]
+            placement = metadata["observed_placement"]
+            left, right = placement["left_robot"], placement["right_robot"]
+            clouds = {name: PointCloudMap.from_pcd(folder / capture["clouds"][name]["file"]).snapshot()
+                      for name in (left, right)}
+            centers = {name: np.asarray(metadata["devices"][name]["center"]) for name in (left, right)}
 
-        self.assertTrue(candidates)
-        dx, dy, _ = transform_points([source_center], candidates[0])[0] - target_center
-        self.assertGreater(dy, abs(dx))
-        self.assertLess(abs(math.degrees(candidates[0][3])), 15)
+            # The observed placement is a qualitative oracle, not a prior to the solver.
+            # 181108 exercises both reference choices. On 181805 a localized high-return
+            # alias must not outrank the globally supported lateral pose.
+            directions = [(left, right, 1)]
+            if fixture == "live-20261129-181108-side-by-side":
+                directions.append((right, left, -1))
+            for source, target, sign in directions:
+                with self.subTest(fixture=fixture, source=source):
+                    pair = (centers[source], centers[target])
+                    with patch("lidar_mapping._registration_normals", wraps=_registration_normals) as normals:
+                        candidates = estimate_planar_candidates(clouds[source], clouds[target],
+                                                                robot_centers=pair)
+                    self.assertCountEqual([len(c.args[0]) for c in normals.call_args_list],
+                                          [len(clouds[source]), len(clouds[target])])
+                    # The ranking should improve the preview, not silently turn these
+                    # ambiguous scans into an automatically accepted unique match.
+                    self.assertGreater(len(candidates), 1)
+                    dx, dy, _ = transform_points([pair[0]], candidates[0])[0] - pair[1]
+                    self.assertGreater(sign * dy, abs(dx))
+                    self.assertLess(abs(math.degrees(candidates[0][3])), 15)
+
+    def test_landmarks_use_local_floor_height_and_exclude_the_body(self):
+        from lidar_mapping import _nearby_raised_xy, _registration_floor_plane
+
+        center = np.array([10., -6., 2.31])
+        x, y = np.meshgrid(np.arange(-4, 4, 0.4), np.arange(-4, 4, 0.4))
+        floor = np.column_stack((10 + x.ravel(), -6 + y.ravel(), 2 + 0.12*x.ravel() - 0.06*y.ravel()))
+        # A dense tabletop must not be mistaken for the floor.
+        table = floor[::3] + (0, 0, 0.90)
+        plane = _registration_floor_plane(np.concatenate((table, floor)), center)
+        np.testing.assert_allclose(plane, (0.12, -0.06, 2.0), atol=1e-8)
+        points = np.array([[11.0, -6., 2.12 + 0.45],  # outside the footprint and above body height
+                           [11.0, -6., 2.12 + 0.35],  # high world Z but low relative to this ramp
+                           [10.2, -6., 2.75], [13., -6., 3.0]])
+        np.testing.assert_array_equal(_nearby_raised_xy(points, center, plane), points[:1, :2])
+        self.assertIsNone(_registration_floor_plane(floor[:8], center))
+        # When only a few ground returns get through, don't accept a surface
+        # above the body as the ground plane just because it has more support.
+        occluded = np.concatenate((floor[:8], floor + (0, 0, 0.80)))
+        self.assertIsNone(_registration_floor_plane(occluded, center))
+
+    def test_shared_landmark_votes_ignore_scan_density_and_reference_choice(self):
+        from lidar_mapping import _inverse_planar_pose, _nearby_landmark_support
+
+        centers = (np.array([0., 0., 0.3]), np.array([8., -5., 0.3]))
+        pose = (8., -6., 0.0, math.pi / 2)
+        offsets = np.array([(x, y) for x in np.arange(-2, 3)*0.16 for y in np.arange(-2, 3)*0.16
+                            if math.hypot(x, y) < 0.36])
+        source = np.array([1., 0.78]) + offsets
+        target = np.column_stack((-source[:, 1], source[:, 0])) + pose[:2]
+        score, count = _nearby_landmark_support(source, target, centers, pose)
+        self.assertGreater(score, .99)
+        self.assertGreaterEqual(count, 12)
+        duplicate = np.concatenate((source, np.repeat(source[:1], 500, axis=0)))
+        np.testing.assert_allclose(_nearby_landmark_support(duplicate, target, centers, pose),
+                                   (score, count), atol=1e-6)
+        np.testing.assert_allclose(_nearby_landmark_support(target, source, centers[::-1],
+                                                            _inverse_planar_pose(pose)),
+                                   (score, count), atol=1e-6)
+        # These returns match perfectly but all lie on the other robot.
+        source = np.array([1., 0.]) + offsets
+        target = np.column_stack((-source[:, 1], source[:, 0])) + pose[:2]
+        self.assertIsNone(_nearby_landmark_support(source, target, centers, pose))
 
     def test_distinct_robots_can_be_located_from_shared_surfaces(self):
         rng = np.random.default_rng(30)

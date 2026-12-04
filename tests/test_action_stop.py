@@ -84,6 +84,29 @@ class ActionStopTests(unittest.TestCase):
             callbacks[0]()
             send.assert_not_called()
             callbacks[1]()
-            send.assert_called_once_with([self.robot.id], SPORT_CMD["Dance1"], None)
+            send.assert_called_once_with([self.robot.id], SPORT_CMD["Dance1"], None,
+                                         context=player._playback_lease)
             player.close()
             self.assertEqual(stop.call_count, 2)
+
+    def test_manual_takeover_stops_player_and_invalidates_queued_sport_step(self):
+        dance = ChoreoStep("sport", SPORT_CMD["Dance1"], "Dance", 20000)
+        script = ChoreoScript("leased")
+        script.tracks.append(ChoreoTrack("#1 Go2", ROBOT_TYPE_GO2, [dance]))
+        player = ChoreoPlayerDialog(script, self.manager, [self.robot])
+        self.addCleanup(player.close)
+        callbacks = []
+        with (patch.object(self.manager, "send_sport_cmd_fire_and_forget") as send,
+              patch.object(choreography.QTimer, "singleShot", side_effect=lambda _, fn: callbacks.append(fn))):
+            player._play_btn.click()
+            self.assertTrue(player._playing)
+            lease = player._playback_lease
+            player._schedule_sport_cmd(self.robot.id, dance, 300)
+            self.assertEqual(self.manager.begin_manual_gesture([self.robot.id]), {})
+            self.assertFalse(self.manager.motion_context_current(lease))
+            self.assertFalse(player._playing)
+            self.assertFalse(player._timer.isActive())
+            send.reset_mock()
+            callbacks.pop()()
+            player._tick()
+            send.assert_not_called()

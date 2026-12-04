@@ -43,6 +43,7 @@ from backend import (
 from joystick import MovementButtonPanel, KeyboardMoveFilter
 from i18n import tr, get_language, set_language
 from precision_controls import PrecisionMoveInputs
+from go2_safety_panel import Go2SafetyPanel
 from dialogs import AddByIPDialog, AutoAddDialog, ConfirmDeleteDialog, EditRobotDialog
 from mapping_dialog import MappingDialog
 from live_preview_panel import LivePreviewPanel
@@ -1796,6 +1797,7 @@ class ControlPanel(QWidget):
         self._precision_stopping = False
         self._mapping_dialog: Optional[MappingDialog] = None
         self._manual_hold_future: Optional[Future] = None
+        self._input_context = None
 
         # 100ms 定时器持续推送摇杆
         self._joystick_timer = QTimer(self)
@@ -1835,6 +1837,8 @@ class ControlPanel(QWidget):
         h_row.addWidget(self._reconnect_btn)
         root.addWidget(self._header)
 
+        self._safety_panel = Go2SafetyPanel(self._mgr, self)
+        root.addWidget(self._safety_panel)
         self._live_preview = LivePreviewPanel(self._mgr)
         root.addWidget(self._live_preview)
 
@@ -1897,6 +1901,7 @@ class ControlPanel(QWidget):
 
     def _make_movement_panel(self, tag: str) -> MovementButtonPanel:
         panel = MovementButtonPanel()
+        panel.gestureStarted.connect(self._begin_manual_gesture)
         panel.joystickChanged.connect(self._on_joystick_changed)
         panel.emergencyStop.connect(self._on_emergency_stop)  # ← 直接调后端
         setattr(self, f"_mvpanel_{tag}", panel)
@@ -2089,6 +2094,8 @@ class ControlPanel(QWidget):
         self._update_manual_hold_controls()
 
     def _stop_manual_hold_movement(self, *, stop_joystick=False):
+        if self._discard_stale_gesture():
+            return
         pending_joystick_stop = (any((self._lx, self._ly, self._rx, self._ry))
                                  or getattr(self, "_zero_send_count", None) == 0)
         panel = self.get_active_panel()
@@ -2096,8 +2103,9 @@ class ControlPanel(QWidget):
             panel.release_all()
         if any((self._lx, self._ly, self._rx, self._ry)):
             self._on_joystick_changed(0.0, 0.0, 0.0, 0.0)
-        if stop_joystick and pending_joystick_stop and self._robot_ids:
-            self._mgr.send_joystick(self._robot_ids, 0.0, 0.0, 0.0, 0.0)
+        if stop_joystick and pending_joystick_stop and self._input_context:
+            self._mgr.send_joystick(list(self._input_context), 0.0, 0.0, 0.0, 0.0,
+                                    context=self._input_context)
 
     def _on_manual_calibration_changed(self):
         self._manual_hold_check.setChecked(False)
@@ -2119,7 +2127,9 @@ class ControlPanel(QWidget):
         self._stop_manual_hold_movement(stop_joystick=selection_changed)
         if selection_changed:
             self._manual_hold_check.setChecked(False)
+            self._input_context = None
         self._robot_ids = robot_ids
+        self._safety_panel.set_selection(robot_ids)
         self._update_manual_hold_controls()
         self._update_live_preview()
         if self._precision_robot_id is not None and robot_ids != [self._precision_robot_id]:
@@ -2182,18 +2192,47 @@ class ControlPanel(QWidget):
     # ── 摇杆 ──
 
     def _on_joystick_changed(self, lx: float, ly: float, rx: float, ry: float):
+        if self._discard_stale_gesture():
+            return
+        if self._input_context is None and any((lx, ly, rx, ry)):
+            self._begin_manual_gesture()
         self._lx, self._ly, self._rx, self._ry = lx, ly, rx, ry
         if (self._manual_hold_check.isChecked() and self._manual_hold_future is None
                 and not any((lx, ly, rx))):
-            self._mgr.update_manual_relative_position_input(self._robot_ids, 0.0, 0.0, 0.0)
+            self._mgr.update_manual_relative_position_input(self._robot_ids, 0.0, 0.0, 0.0,
+                                                            context=self._input_context)
         if lx != 0.0 or ly != 0.0 or rx != 0.0 or ry != 0.0:
             self._zero_send_count = 0
             if self._precision_robot_id in self._robot_ids:
                 self._cancel_precision_move()
 
+    def _begin_manual_gesture(self):
+        ids = [rid for rid in self._robot_ids if (robot := self._mgr.get_robot(rid))
+               and robot.status == STATUS_CONNECTED]
+        self._input_context = self._mgr.begin_manual_gesture(ids)
+
+    def _discard_stale_gesture(self):
+        ctx = self._input_context
+        if ctx is None or self._mgr.motion_context_current(ctx):
+            return False
+        self._input_context = None
+        self._lx = self._ly = self._rx = self._ry = 0.
+        self._zero_send_count = 4
+        panel = self.get_active_panel()
+        if panel:
+            with QSignalBlocker(panel):
+                panel.release_all()
+        # Stop only still-owned members, never the new owner of a reused ID.
+        remaining = {rid: t for rid, t in ctx.items() if self._mgr.motion_context_current({rid: t})}
+        if remaining:
+            self._mgr.send_joystick(list(remaining), 0., 0., 0., 0., context=remaining)
+        return True
+
     def _tick_joystick(self):
         if self._precision_future is not None and self._precision_future.done():
             self._finish_precision_move()
+        if self._discard_stale_gesture():
+            return
 
         if self._manual_hold_check.isChecked():
             if self._manual_hold_future is not None:
@@ -2210,8 +2249,9 @@ class ControlPanel(QWidget):
                 self._manual_hold_future = None
                 # Require a fresh press after the initial telemetry handshake.
                 self._stop_manual_hold_movement()
-            self._mgr.update_manual_relative_position_input(
-                self._robot_ids, self._lx, self._ly, self._rx)
+            if self._input_context is not None:
+                self._mgr.update_manual_relative_position_input(
+                    self._robot_ids, self._lx, self._ly, self._rx, context=self._input_context)
             return
 
         if not self._robot_ids:
@@ -2227,9 +2267,11 @@ class ControlPanel(QWidget):
         connected = [rid for rid in self._robot_ids
                      if rid != self._precision_robot_id and self._mgr.get_robot(rid) and
                      self._mgr.get_robot(rid).status == STATUS_CONNECTED]
-        if connected:
-            self._mgr.send_joystick(connected,
-                                    self._lx, self._ly, self._rx, self._ry)
+        if connected and self._input_context:
+            ids = [rid for rid in connected if rid in self._input_context]
+            if ids:
+                self._mgr.send_joystick(ids, self._lx, self._ly, self._rx, self._ry,
+                                        context=self._input_context)
 
     def _on_emergency_stop(self):
         """摇杆面板的紧急停止按钮按下 → 立即调后端。
@@ -2426,5 +2468,6 @@ class MainWindow(QMainWindow):
         mapping_dialog = getattr(self._control_panel, "_mapping_dialog", None)
         if mapping_dialog:
             mapping_dialog.close()
+        self._control_panel._joystick_timer.stop()
         self._manager.shutdown()
         event.accept()

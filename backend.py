@@ -23,6 +23,8 @@ import wave
 from concurrent.futures import Future
 from dataclasses import replace
 from io import BytesIO
+from functools import partial
+from types import coroutine
 from itertools import count
 from typing import Dict, Iterable, List, Optional
 
@@ -38,12 +40,15 @@ if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
 from unitree_webrtc_connect import UnitreeWebRTCConnection, WebRTCConnectionMethod
+from unitree_webrtc_connect import constants as sdk_constants
 from unitree_webrtc_connect.constants import RTC_TOPIC, SPORT_CMD, VUI_COLOR, AUDIO_API, DATA_CHANNEL_TYPE
 from unitree_webrtc_connect.util import get_nested_field
 
 from i18n import tr as _t
+from go2_avoidance import AvoidanceSession, AvoidanceState
 from lidar_frames import LidarSourceClock
 from log_archive import LOG_DIR
+from motion_authority import MotionAuthority, MotionStatus
 from precision_motion import (
     PRECISION_MAX_ANGLE_DEG, PRECISION_MAX_DISTANCE_M, PRECISION_MAX_SPEED_MPS,
     PRECISION_MIN_SPEED_MPS, PrecisionMotion, read_pose,
@@ -59,6 +64,60 @@ _FORMATION_PAUSE_ERROR_M = 0.30
 _FORMATION_CRUISE_SPEED_MPS = 0.60
 _FORMATION_MAX_SPEED_MPS = 0.75
 _precision_request_ids = count(1)
+
+_SPORT_SUPERSEDED = object()
+
+
+@coroutine
+def _guarded_sport_request(make_request, dispatch):
+    """Drive the SDK coroutine only while authorized; never lock across an await.
+
+    publish_request_new sends to its channel in its initial synchronous step
+    and then awaits its reply. Guarding just coroutine *creation* races with
+    stop/takeover. Forward each coroutine step, including any later send, via
+    the authority's synchronous dispatch. Compatible with Python 3.10+.
+    """
+    iterator = None
+
+    def start():
+        nonlocal iterator
+        iterator = make_request().__await__()
+        return next(iterator)
+
+    resume = start
+    try:
+        while True:
+            suspended = []
+            try:
+                if not dispatch(lambda: suspended.append(resume())):
+                    return _SPORT_SUPERSEDED
+            except StopIteration as finished:
+                return finished.value
+            try:
+                value = yield suspended[0]
+            except (GeneratorExit, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                resume = partial(iterator.throw, exc)
+            else:
+                resume = partial(iterator.send, value)
+    finally:
+        if iterator is not None:
+            iterator.close()
+
+
+def _sport_ack_code(reply):
+    # The response is an SDK service envelope, not proof of physical posture.
+    if not isinstance(reply, dict):
+        return None
+    envelope = reply.get("data", reply)
+    if not isinstance(envelope, dict):
+        return None
+    header = envelope.get("header")
+    status = header.get("status") if isinstance(header, dict) else None
+    code = status.get("code") if isinstance(status, dict) else None
+    return code if type(code) is int else None
+
 
 # 新版库的结构化异常（旧版没有，导入失败说明库还是旧的）
 try:
@@ -513,6 +572,9 @@ class RobotInfo:
         self.battery: Optional[int] = None
         self.error_msg  = ""
         self.conn: Optional[UnitreeWebRTCConnection] = None
+        self._avoidance_session: AvoidanceSession | None = None
+        self._avoidance_conn = None
+        self._avoidance_epoch = 0
         # 对应的 ConfigManager cfg_id（可选，已保存的机器人才有）
         self.cfg_id: Optional[str] = None
         # Go2 姿态标记：趴下/坐下/站立等姿态指令后置 True，
@@ -564,9 +626,11 @@ class RobotManager(QObject):
     live_preview_status   = pyqtSignal(str, str, str)  # robot_id, channel, status
     mapping_preview_cloud = pyqtSignal(str, object, object)  # robot_id, Nx3 ndarray, LidarFrameMetadata
     mapping_preview_status = pyqtSignal(str, str)  # robot_id, status
+    choreography_interrupted = pyqtSignal(object, str)  # exact playback lease, local reason
     relative_position_status = pyqtSignal(str, str)  # hold_id, message
     relative_position_failed = pyqtSignal(str, str)  # hold_id, error
     ground_alignment_changed = pyqtSignal()
+    avoidance_changed = pyqtSignal(str)  # re-read this device's connection-bound state
 
     # 执行后会脱离行走模式的 sport 指令 api_id 集合。
     # 发送这些指令后，需要在下次摇杆移动前先发 RecoveryStand 恢复行走。
@@ -600,6 +664,10 @@ class RobotManager(QObject):
         SPORT_CMD["Handstand"],
         SPORT_CMD["StandOut"],
     }
+    # Coalesce competing *posture* selections. Keep explicit performance
+    # actions and brakes (Damp/StopMove) deliverable under their motion lease.
+    _ORDERED_MANUAL_POSTURES = frozenset(SPORT_CMD[name] for name in (
+        "StandUp", "StandDown", "BalanceStand", "RecoveryStand", "Sit", "RiseSit"))
 
     def __init__(self, parent: Optional[QObject] = None,
                  config: Optional["ConfigManager"] = None):
@@ -612,7 +680,17 @@ class RobotManager(QObject):
         # 看门狗代际编号：每次新建看门狗时递增，旧看门狗检测到不匹配后自动退出
         self._watchdog_gen: Dict[str, int] = {}
         self._connection_gen: Dict[str, int] = {}
+        self._avoidance_tasks: set[asyncio.Task] = set()
         self._audio_playback_tasks: Dict[str, asyncio.Task] = {}
+        self._motion = MotionAuthority()
+        self._playback_lock = threading.RLock()
+        self._playback_lease = None
+        self._precision_connections = {}
+        self._precision_intents = {}
+        self._hold_intents = {}
+        # Event-loop only: later joystick ticks must observe the same standing dwell.
+        self._joystick_ready_at = {}
+        self._hold_connections = {}
         self._precision_move_tasks: Dict[str, asyncio.Task] = {}
         # A hold occupies its robots while the initial telemetry handshake is pending.
         # Keeping the preparation task separate lets stop/disconnect cancel that wait.
@@ -642,6 +720,8 @@ class RobotManager(QObject):
         self._rec_hook = None
 
         self._loop   = asyncio.new_event_loop()
+        self._submission_lock = threading.Lock()
+        self._accept_submissions = True
         self._thread = threading.Thread(target=self._run_loop, daemon=True,
                                         name="UnitreeAsyncLoop")
         self._thread.start()
@@ -666,18 +746,54 @@ class RobotManager(QObject):
             self._loop.close()
 
     def _submit(self, coro):
-        return asyncio.run_coroutine_threadsafe(coro, self._loop)
+        # A Qt timer/signal can still fire during destruction. Close an
+        # unsubmitted coroutine; do not let RuntimeError escape the event handler.
+        with self._submission_lock:
+            if self._accept_submissions and not self._loop.is_closed():
+                try:
+                    return asyncio.run_coroutine_threadsafe(coro, self._loop)
+                except RuntimeError:
+                    if not self._loop.is_closed():
+                        coro.close()
+                        raise
+            coro.close()
+            cancelled = Future()
+            cancelled.cancel()
+            return cancelled
 
     def shutdown(self):
-        logger.info("RobotManager 关闭，断开所有连接…")
-        future = self._submit(self._disconnect_all())
+        with self._submission_lock:
+            if not self._accept_submissions:
+                return
+            self._accept_submissions = False
+            for rid in tuple(self._robots):
+                self._motion.transition(rid, self._motion_conn(rid), "stopping", _t("控制器正在关闭"))
+            if self._loop.is_closed():
+                return
+            logger.info("RobotManager 关闭，断开所有连接…")
+            coro = self._disconnect_all()
+            try:
+                future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+            except RuntimeError:
+                coro.close()
+                if self._loop.is_closed():
+                    return
+                raise
+        if threading.current_thread() is self._thread:
+            future.add_done_callback(lambda _f: self._loop.stop())
+            return
         try:
             future.result(timeout=3.0)   # 最多等 3 秒让断开完成
         except Exception:
             pass
-        self._loop.call_soon_threadsafe(self._loop.stop)
+        if not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._loop.stop)
 
     async def _disconnect_all(self):
+        for robot in tuple(self._robots.values()):
+            self._drop_avoidance_session(robot)
+        for task in tuple(self._avoidance_tasks):
+            task.cancel()
         await asyncio.gather(*(self._cancel_lidar_capture_request(rid)
                                for rid in tuple(self._lidar_capture_requests)))
         await self._set_mapping_preview_async(())
@@ -723,6 +839,76 @@ class RobotManager(QObject):
 
     def get_robot(self, robot_id: str) -> Optional[RobotInfo]:
         return self._robots.get(robot_id)
+
+    def avoidance_state(self, robot_id: str) -> AvoidanceState:
+        """Last SDK read-back for this connection only; never infer it from intent."""
+        robot = self._robots.get(robot_id)
+        if robot is None:
+            return AvoidanceState()
+        if not robot.is_go2:
+            return AvoidanceState(status="unsupported", detail="Go2 only")
+        if robot.status != STATUS_CONNECTED or robot.conn is None:
+            return AvoidanceState()
+        session = robot._avoidance_session
+        if session is None or robot._avoidance_conn is not robot.conn:
+            return AvoidanceState(status="error", detail="No read-back for this connection")
+        return session.state
+
+    def set_avoidance(self, robot_id: str, enabled: bool) -> Future:
+        """Set and verify one Go2's switch; queued work cannot follow a reconnect."""
+        if type(enabled) is not bool:
+            raise TypeError("avoidance enable must be a boolean")
+        return self._avoidance_request(robot_id, enabled)
+
+    def refresh_avoidance(self, robot_id: str) -> Future:
+        """Read the current switch without issuing a physical write."""
+        return self._avoidance_request(robot_id, None)
+
+    def _avoidance_request(self, robot_id, enabled):
+        robot = self._robots.get(robot_id)
+        session = robot._avoidance_session if robot else None
+        if (robot is None or not robot.is_go2 or robot.status != STATUS_CONNECTED
+                or robot.conn is None or robot._avoidance_conn is not robot.conn
+                or session is None):
+            future = Future()
+            future.set_result(self.avoidance_state(robot_id))
+            return future
+        return self._submit(session.refresh() if enabled is None else session.configure(enabled))
+
+    def _drop_avoidance_session(self, robot: RobotInfo):
+        session = robot._avoidance_session
+        if session is not None:
+            robot._avoidance_session = None
+            robot._avoidance_conn = None
+            session.close()
+            self.avoidance_changed.emit(robot.id)
+
+    def _start_avoidance_session(self, robot: RobotInfo):
+        """Run only after connecting/reconnecting; do not delay monitoring or watchdog."""
+        self._drop_avoidance_session(robot)
+        if (self._robots.get(robot.id) is not robot or not robot.is_go2
+                or robot.conn is None or robot.status != STATUS_CONNECTED):
+            return
+        conn = robot.conn
+        robot._avoidance_epoch += 1
+        pub = getattr(getattr(conn, "datachannel", None), "pub_sub", None)
+        api = getattr(sdk_constants, "OBSTACLES_AVOID_API", {})
+
+        def changed(state):
+            if (self._robots.get(robot.id) is robot and robot.conn is conn
+                    and robot._avoidance_session is session and robot.status == STATUS_CONNECTED):
+                self.avoidance_changed.emit(robot.id)
+                logger.info("Go2 avoidance [%s]: requested=%s actual=%s status=%s %s",
+                            robot.id, state.requested, state.actual, state.status, state.detail)
+
+        session = AvoidanceSession(getattr(pub, "publish_request_new", None),
+                                   topic=RTC_TOPIC.get("OBSTACLES_AVOID"),
+                                   set_id=api.get("SWITCH_SET"), get_id=api.get("SWITCH_GET"),
+                                   changed=changed, connection_epoch=robot._avoidance_epoch)
+        robot._avoidance_session, robot._avoidance_conn = session, conn
+        task = asyncio.create_task(session.configure(True))
+        self._avoidance_tasks.add(task)
+        task.add_done_callback(self._avoidance_tasks.discard)
 
     @property
     def ground_alignment(self):
@@ -822,6 +1008,7 @@ class RobotManager(QObject):
         if aes_128_key is not None:
             robot.aes_128_key = aes_128_key
         if address_changed:
+            self._drop_avoidance_session(robot)
             robot.ip = ip
             self._connection_gen[robot_id] = self._connection_gen.get(robot_id, 0) + 1
             self._watchdog_gen[robot_id] = self._watchdog_gen.get(robot_id, 0) + 1
@@ -848,6 +1035,7 @@ class RobotManager(QObject):
             robot = self._robots.pop(robot_id, None)
         if robot:
             logger.info("删除机器人：%s (robot_id=%s)", robot.name, robot_id)
+            self._drop_avoidance_session(robot)
             # 使旧看门狗失效
             self._watchdog_gen.pop(robot_id, None)
             self._connection_gen.pop(robot_id, None)
@@ -865,8 +1053,8 @@ class RobotManager(QObject):
         """等待旧连接完全断开后，从 pending_cleanup 中移除。"""
         try:
             await self._stop_robot_sensor_sessions_async(robot_id)
-            await self._stop_relative_position_holds_for_robot(robot_id)
-            await self._cancel_precision_move_async(robot_id)
+            await self._stop_relative_position_holds_for_robot(robot_id, connection=conn)
+            await self._cancel_precision_move_async(robot_id, connection=conn)
             await conn.disconnect()
             logger.info("旧连接已释放 [key=%s]", cleanup_key)
         except Exception as e:
@@ -875,6 +1063,9 @@ class RobotManager(QObject):
             self._pending_cleanup.pop(cleanup_key, None)
             if self._lidar_clocks.get(robot_id, (None,))[0] is conn:
                 self._lidar_clocks.pop(robot_id, None)
+            dwell = self._joystick_ready_at.get(robot_id)
+            if dwell and dwell[1] is conn:
+                self._joystick_ready_at.pop(robot_id, None)
 
     async def _stop_robot_sensor_sessions_async(self, robot_id: str):
         async with self._live_preview_lock:
@@ -887,9 +1078,12 @@ class RobotManager(QObject):
         robot = self._robots.get(robot_id)
         if robot:
             logger.info("手动重连：%s", robot.name)
+            connection_gen = self._connection_gen.get(robot_id, 0) + 1
+            self._connection_gen[robot_id] = connection_gen
             robot.status = STATUS_RECONNECTING
+            self._drop_avoidance_session(robot)
             self.robot_status_changed.emit(robot_id, STATUS_RECONNECTING, "")
-            self._submit(self._attempt_reconnect(robot_id, max_attempts=5))
+            self._submit(self._attempt_reconnect(robot_id, max_attempts=5, connection_gen=connection_gen))
 
     def set_recording_hook(self, hook):
         """注册录制钩子。hook(event, robot_ids, **kw) 将在每次发送指令时被调用。"""
@@ -898,53 +1092,223 @@ class RobotManager(QObject):
     def clear_recording_hook(self):
         self._rec_hook = None
 
+    def motion_status(self, robot_id: str) -> MotionStatus:
+        """Local controller state only; never proof that the physical robot has stopped."""
+        return self._motion.status_for(robot_id, self._motion_conn(robot_id))
+
+    def _motion_conn(self, rid):
+        robot = self._robots.get(rid)
+        return robot.conn if robot is not None and robot.status == STATUS_CONNECTED else None
+
+    def capture_motion_context(self, robot_ids):
+        """Capture at scheduling time; delayed work must NEVER mint a fresh context on delivery."""
+        return {rid: self._motion.capture(rid, self._motion_conn(rid)) for rid in robot_ids}
+
+    def begin_choreography_control(self, robot_ids):
+        """Claim the player's complete motion group before preflight/timers are scheduled."""
+        ids = tuple(dict.fromkeys(robot_ids))
+        with self._playback_lock:
+            if (self._playback_lease is not None or not self._accept_submissions or
+                    any(self.motion_status(rid).owner != "idle" for rid in ids)):
+                raise RuntimeError(_t("其他控制任务正在执行，请先停止"))
+            tickets = self.capture_motion_context(ids)
+            lease = self._motion.claim(tickets, self._motion_conn, "choreography", allowed_owners={"idle"})
+            if not lease:
+                raise RuntimeError(_t("控制任务已取消或连接已变化"))
+            self._playback_lease = lease
+            return lease
+
+    def _command_context(self, ids, context=None):
+        # An ordinary tick cannot mint a new ticket for a robot reserved by a
+        # player; a player must keep passing the SAME start-time lease.
+        with self._playback_lock:
+            group = self._playback_lease
+            if context is not None:
+                if group and set(ids).intersection(group) and group is not context:
+                    return {}
+                return {rid: context[rid] for rid in ids if rid in context}
+            return self.capture_motion_context(rid for rid in ids if not group or rid not in group)
+
+    def _dispatch_set(self, ticket):
+        # A previously queued command for B must not slip out while A in the
+        # same playback has been revoked but the player's Qt timer hasn't run.
+        group = self._playback_lease
+        owner = group.get(ticket.robot_id) if group else None
+        if owner and owner.generation == ticket.generation and owner.connection is ticket.connection:
+            return (*group.values(), ticket)
+        return (ticket,)
+
+    def _group_dispatch_set(self, tickets):
+        first = next(iter(tickets.values()))
+        guard = self._dispatch_set(first)
+        return guard if len(guard) > 1 else tickets.values()
+
+    def _ticket_current(self, ticket, *, stopping=False):
+        return all(self._motion.matches(t, self._motion_conn(t.robot_id), allow_stopping=stopping)
+                   for t in self._dispatch_set(ticket))
+
+    def _inside_playback(self, tickets):
+        with self._playback_lock:
+            group = self._playback_lease
+            return bool(tickets and group) and all(group.get(rid) is t for rid, t in tickets.items())
+
+    def end_choreography_control(self, lease):
+        """Release only this session (even when a late Qt completion arrives)."""
+        with self._playback_lock:
+            if lease is None or self._playback_lease is not lease:
+                return
+            # The player's final queued G1 joystick sample becomes obsolete
+            # when we release this lease. Guarantee a terminal neutral sample on
+            # the same connection; this is NOT the confirmed G1 damping action.
+            g1 = [rid for rid in self._motion_targets(lease) if self._robots[rid].is_g1]
+            if g1:
+                self._submit_motion_stop(g1, self._neutral_g1_async, _t("编排控制已结束"), go2=False)
+            for ticket in lease.values():
+                self._finish_motion_ticket(ticket, _t("编排控制已结束"))
+            self._playback_lease = None
+
+    async def _neutral_g1_async(self, ids, *, stop_context):
+        # Normal takeover releases the G1 joystick; it must never engage Damp.
+        await self._send_joystick_async(ids, 0., 0., 0., 0., tickets=stop_context, stopping=True)
+
+    def revoke_choreography_control(self, lease, reason):
+        with self._playback_lock:
+            if lease is None or self._playback_lease is not lease:
+                return
+            # Stop each still-owned member, even if another member's transport has gone.
+            valid = [rid for rid, t in lease.items() if self._motion.matches(t, self._motion_conn(rid))]
+            if any(self._robots[rid].is_go2 for rid in valid):
+                self._submit_motion_stop(valid, self._stop_choreography_async, reason)
+            if any(self._robots[rid].is_g1 for rid in valid):
+                self._submit_motion_stop(valid, self._neutral_g1_async, reason, go2=False)
+            # Keep the group fence visible until old tokens can no longer
+            # dispatch (including a disconnected/skipped role).
+            for ticket in lease.values():
+                self._finish_motion_ticket(ticket, reason)
+            self._playback_lease = None
+        self.choreography_interrupted.emit(lease, reason)
+
+    def begin_manual_gesture(self, robot_ids):
+        ids = tuple(dict.fromkeys(robot_ids))
+        with self._playback_lock:
+            lease = self._playback_lease
+            if lease and set(lease).intersection(ids):
+                self.revoke_choreography_control(lease, _t("手动接管，已请求停止编排"))
+                return {}   # This press only stops. A later press must obtain permission again.
+            if any(self.motion_status(rid).owner == "stopping" for rid in ids):
+                return {}
+            return self.capture_motion_context(ids)
+
+    def motion_context_current(self, tickets):
+        return bool(tickets) and all(self._ticket_current(t) for t in tickets.values())
+
+    def _motion_targets(self, tickets, *, stopping=False):
+        return [rid for rid, t in tickets.items() if self._ticket_current(t, stopping=stopping)]
+
+    def _finish_motion_ticket(self, ticket, reason):
+        # Reset local state when the captured transport disappeared; identity by
+        # generation still prevents an old task from releasing a newer owner.
+        self._motion.finish(ticket, ticket.connection, reason)
+
+    def _may_cleanup_motion(self, ticket):
+        conn = self._motion_conn(ticket.robot_id)
+        return ticket.connection is conn and (
+            self._motion.matches(ticket, conn) or self.motion_status(ticket.robot_id).owner == "stopping")
+
+    def _start_in_context(self, key, ids, operation, *, context=None):
+        tickets = self._command_context(ids, context)
+        version = self._motion.intent(key)
+
+        async def enter():
+            if (set(tickets) != set(ids) or self._motion.intent(key) != version
+                    or not self.motion_context_current(tickets)):
+                raise RuntimeError(_t("控制任务已取消或连接已变化"))
+            return await operation(tickets, version)
+        return self._submit(enter())
+
+    def _submit_motion_stop(self, ids, operation, reason, *, go2=True):
+        # Invalidate queued drives on the GUI thread, not when the backend eventually
+        # gets CPU. No other drive can enter during the asynchronous stop sequence.
+        tickets = {}
+        for rid in dict.fromkeys(ids):
+            robot = self._robots.get(rid)
+            if robot and robot.status == STATUS_CONNECTED and robot.conn and (
+                    robot.is_go2 if go2 else robot.is_g1):
+                tickets[rid] = self._motion.transition(rid, robot.conn, "stopping", reason)
+
+        async def stop():
+            try:
+                valid = self._motion_targets(tickets, stopping=True)
+                if valid:
+                    await operation(valid, stop_context=tickets)
+            finally:
+                for rid, ticket in tickets.items():
+                    self._finish_motion_ticket(ticket, reason + " · " + _t("停止流程已结束，未验证物理停稳"))
+        return self._submit(stop())
+
     def send_sport_cmd(self, robot_ids: List[str], api_id: int,
                        parameter: Optional[dict] = None):
         """向指定 Go2 机器人发送运动指令（每个 robot 独立 options 对象）。"""
         if self._rec_hook:
             self._rec_hook("sport", list(robot_ids), api_id=api_id)
+        ids = list(dict.fromkeys(robot_ids))
+        tickets = self._command_context(ids)
+        # Capture order at the operator event, never at arrival on the async loop.
+        # An explicit dance/action also supersedes an earlier automatic recovery.
+        orders = {rid: self._motion.intent(("manual_sport", rid), revoke=True) for rid in tickets}
         self._submit(self._send_sport_cmd_async(
-            list(robot_ids), api_id,
-            dict(parameter) if parameter else None))
+            ids, api_id, dict(parameter) if parameter else None, tickets=tickets, orders=orders))
 
     def send_sport_cmd_fire_and_forget(self, robot_ids: List[str], api_id: int,
-                                       parameter: Optional[dict] = None):
+                                       parameter: Optional[dict] = None, *, context=None):
         """
         发射后不管版 sport 指令，不等待机器人回复。
         专为编排播放设计：避免 publish_request_new 阻塞 18 秒等待舞蹈响应。
         """
+        ids = list(robot_ids)
         self._submit(self._send_sport_cmd_ff_async(
-            list(robot_ids), api_id,
-            dict(parameter) if parameter else None))
+            ids, api_id, dict(parameter) if parameter else None, tickets=self._command_context(ids, context)))
 
     def send_joystick(self, robot_ids: List[str],
-                      lx: float, ly: float, rx: float, ry: float = 0.0):
+                      lx: float, ly: float, rx: float, ry: float = 0.0, *, context=None):
         if self._rec_hook:
             self._rec_hook("joystick", list(robot_ids), lx=lx, ly=ly, rx=rx, ry=ry)
-        self._submit(self._send_joystick_async(list(robot_ids), lx, ly, rx, ry))
+        ids = list(dict.fromkeys(robot_ids))
+        origin = self._command_context(ids, context)
+        tickets = {rid: t for rid in ids
+                   if (t := self._motion.sample(rid, self._motion_conn(rid), origin)) is not None}
+        self._submit(self._send_joystick_async(ids, lx, ly, rx, ry, tickets=tickets))
 
     def start_precision_move(self, robot_id: str, distance_m: float, angle_deg: float,
-                             lateral_m: float = 0, speed_mps: Optional[float] = None) -> Future:
+                             lateral_m: float = 0, speed_mps: Optional[float] = None, *, context=None) -> Future:
         """Rotate relative to the starting heading, then move the requested distance."""
-        return self._submit(self._run_precision_move(robot_id, distance_m, angle_deg, lateral_m, speed_mps))
+        return self._start_in_context(("precision", robot_id), [robot_id],
+            lambda tickets, version: self._run_precision_move(robot_id, distance_m, angle_deg, lateral_m,
+                                                              speed_mps, expected=tickets, intent=version), context=context)
 
     def cancel_precision_move(self, robot_id: str) -> Future:
-        return self._submit(self._cancel_precision_move_async(robot_id))
+        cutoff = self._motion.intent(("precision", robot_id), revoke=True) - 1
+        return self._submit(self._cancel_precision_move_async(robot_id, through=cutoff))
 
     def start_relative_position_hold(self, robot_ids: List[str], ground_markers: dict,
-                                     reference_id: str, hold_id: str = "choreography") -> Future:
+                                     reference_id: str, hold_id: str = "choreography", *, context=None) -> Future:
         """Hold Go2 robots at coarse ground-marked offsets while the reference moves."""
-        return self._submit(self._prepare_relative_position_hold(
-            list(robot_ids), dict(ground_markers), reference_id, hold_id))
+        ids, markers = tuple(robot_ids), dict(ground_markers)
+        return self._start_in_context(("hold", hold_id), ids,
+            lambda tickets, version: self._prepare_relative_position_hold(ids, markers, reference_id, hold_id,
+                                                                          expected=tickets, intent=version), context=context)
 
     def cancel_relative_position_hold(self, hold_id: str = "choreography") -> Future:
-        return self._submit(self._stop_relative_position_hold_async(hold_id))
+        cutoff = self._motion.intent(("hold", hold_id), revoke=True) - 1
+        return self._submit(self._stop_relative_position_hold_async(hold_id, through=cutoff))
 
     def start_manual_relative_position_hold(self, robot_ids, reference_id=None):
-        return self._submit(self._start_manual_relative_position_hold_async(
-            list(dict.fromkeys(robot_ids)), reference_id))
+        ids = tuple(dict.fromkeys(robot_ids))
+        return self._start_in_context(("hold", "manual"), ids,
+            lambda tickets, version: self._start_manual_relative_position_hold_async(
+                list(ids), reference_id, expected=tickets, intent=version))
 
-    async def _start_manual_relative_position_hold_async(self, robot_ids, reference_id):
+    async def _start_manual_relative_position_hold_async(self, robot_ids, reference_id, *, expected=None, intent=None):
         calibration = self._manual_hold_calibration(robot_ids)
         if calibration is None:
             raise RuntimeError(_t("请先校准当前选中的所有 Go2"))
@@ -952,17 +1316,23 @@ class RobotManager(QObject):
         if reference_id is None:
             reference_id = calibrated_reference if calibrated_reference in robot_ids else robot_ids[0]
         return await self._prepare_relative_position_hold(
-            robot_ids, transforms, reference_id, "manual", calibration=calibration)
+            robot_ids, transforms, reference_id, "manual", calibration=calibration, expected=expected, intent=intent)
 
-    def update_manual_relative_position_input(self, robot_ids, lx, ly, rx):
+    def update_manual_relative_position_input(self, robot_ids, lx, ly, rx, *, context=None):
         if self._rec_hook:
             self._rec_hook("joystick", list(robot_ids), lx=lx, ly=ly, rx=rx, ry=0.0)
         return self._submit(self._update_manual_hold_input(
-            tuple(robot_ids), (lx, ly, rx), time.monotonic()))
+            tuple(robot_ids), (lx, ly, rx), time.monotonic(), self._manual_hold_state, context))
 
-    async def _update_manual_hold_input(self, robot_ids, axes, received):
+    async def _update_manual_hold_input(self, robot_ids, axes, received, expected, context):
+        if context is not None and (set(context) != set(robot_ids) or not self.motion_context_current(context)):
+            return
         state = self._manual_hold_state
-        if state is None or tuple(state["robot_ids"]) != robot_ids:
+        if (state is None or state is not expected or tuple(state["robot_ids"]) != robot_ids
+                or (state.get("last_input_at") is not None and received <= state["last_input_at"])):
+            return
+        state["last_input_at"] = received
+        if "motion_tickets" in state and not self.motion_context_current(state["motion_tickets"]):
             return
         if any(axes) and all(math.isfinite(value) and abs(value) <= 1.0 for value in axes):
             state["input"] = (received, *axes)
@@ -972,12 +1342,14 @@ class RobotManager(QObject):
 
     def set_relative_position_hold_paused(self, hold_id: str, robot_id: str,
                                           paused: bool):
+        session = self._hold_connections.get(hold_id)
         return self._submit(self._set_relative_position_hold_paused_async(
-            hold_id, robot_id, paused))
+            hold_id, robot_id, paused, session))
 
     async def _set_relative_position_hold_paused_async(self, hold_id: str,
-                                                       robot_id: str,
-                                                       paused: bool):
+                                                       robot_id: str, paused: bool, session):
+        if session is None or self._hold_connections.get(hold_id) is not session:
+            return
         if (hold_id not in self._relative_position_hold_start_tasks
                 and hold_id not in self._relative_position_hold_tasks):
             return
@@ -1047,20 +1419,25 @@ class RobotManager(QObject):
                         logger.debug("取消位姿订阅失败 [%s]", topic, exc_info=True)
         self._managed_topic_subscriptions.pop(key, None)
 
-    async def _stop_relative_position_holds_for_robot(self, robot_id: str):
-        hold_ids = [hold_id for hold_id, robot_ids in self._relative_position_hold_robots.items()
-                    if robot_id in robot_ids]
-        await asyncio.gather(*(
-            self._stop_relative_position_hold_async(hold_id) for hold_id in hold_ids
-        ), return_exceptions=True)
+    async def _stop_relative_position_holds_for_robot(self, robot_id: str, *, connection=None):
+        stops = []
+        for hold_id, group in self._relative_position_hold_robots.items():
+            if robot_id in group and (connection is None or
+                    self._hold_connections.get(hold_id, {}).get(robot_id) is connection):
+                expected = (self._relative_position_hold_start_tasks.get(hold_id),
+                            self._relative_position_hold_tasks.get(hold_id))
+                stops.append(self._stop_relative_position_hold_async(hold_id, expected=expected))
+        await asyncio.gather(*stops, return_exceptions=True)
 
-    async def _stop_relative_position_hold_async(self, hold_id: str):
+    async def _stop_relative_position_hold_async(self, hold_id: str, *, expected=None, through=None):
+        if through is not None and self._hold_intents.get(hold_id, math.inf) > through:
+            return
         current_task = asyncio.current_task()
+        if expected is None:
+            expected = (self._relative_position_hold_start_tasks.get(hold_id),
+                        self._relative_position_hold_tasks.get(hold_id))
         tasks = [
-            task for task in (
-                self._relative_position_hold_start_tasks.get(hold_id),
-                self._relative_position_hold_tasks.get(hold_id),
-            )
+            task for task in expected
             if task and task is not current_task and not task.done()
         ]
         for task in tasks:
@@ -1069,7 +1446,7 @@ class RobotManager(QObject):
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _prepare_relative_position_hold(self, robot_ids: List[str], ground_markers: dict,
-                                              reference_id: str, hold_id: str, *, calibration=None):
+                                              reference_id: str, hold_id: str, *, calibration=None, expected=None, intent=None):
         if (hold_id in self._relative_position_hold_start_tasks
                 or hold_id in self._relative_position_hold_tasks):
             raise RuntimeError(_t("相对位置保持已在执行"))
@@ -1115,6 +1492,12 @@ class RobotManager(QObject):
 
         # Reserve the hold before the first await.  This closes the race where a
         # second start or a disconnect arrives while waiting for telemetry.
+        if intent is None:
+            intent = self._motion.intent(("hold", hold_id))
+        self._hold_intents[hold_id] = intent
+        motion_tickets = {}
+        inherited = calibration is None and self._inside_playback(expected)
+        self._hold_connections[hold_id] = {r.id: r.conn for r in robots}
         self._relative_position_hold_start_tasks[hold_id] = current_task
         self._relative_position_hold_robots[hold_id] = tuple(unique_ids)
         self._relative_position_hold_paused[hold_id] = set()
@@ -1173,6 +1556,14 @@ class RobotManager(QObject):
             for robot in robots:
                 if robot.id in self._precision_move_tasks:
                     raise RuntimeError(_t("设备正在执行精细移动"))
+            claimed = expected if inherited else self._motion.claim(
+                expected if expected is not None else self.capture_motion_context(unique_ids),
+                self._motion_conn, "formation" if calibration is not None else "choreography",
+                _t("正在等候位姿"))
+            if not claimed or not self.motion_context_current(claimed):
+                raise RuntimeError(_t("控制任务已取消或连接已变化"))
+            motion_tickets = claimed
+            for robot in robots:
                 pub = robot.conn.datachannel.pub_sub
                 pubs[robot.id] = pub
                 if pub.channel.readyState != "open":
@@ -1204,6 +1595,9 @@ class RobotManager(QObject):
             # fixing the odometry source for this session.
             await asyncio.sleep(0.15)
             now = loop.time()
+            if (self._motion.intent(("hold", hold_id)) != intent or
+                    not self.motion_context_current(motion_tickets)):
+                raise RuntimeError(_t("控制任务已取消或连接已变化"))
             if calibration is not None and self._manual_hold_calibration(unique_ids) is not calibration:
                 raise RuntimeError(_t("请先校准当前选中的所有 Go2"))
             for robot_id, fallback_pose in zip(unique_ids, first_poses):
@@ -1241,12 +1635,19 @@ class RobotManager(QObject):
                 "pubs": pubs,
                 "paused": self._relative_position_hold_paused[hold_id],
                 "calibration": calibration,
+                "motion_tickets": motion_tickets,
+                "inherited_playback": inherited,
+                "intent": intent,
+                "hold_id": hold_id,
             }
             if calibration is not None:
                 state.update(input=None, moving=False)
                 self._manual_hold_state = state
             task = asyncio.create_task(self._run_relative_position_hold(hold_id, state))
             self._relative_position_hold_tasks[hold_id] = task
+            for rid, ticket in motion_tickets.items():
+                self._motion.note(ticket, self._motion_conn(rid),
+                                  "formation" if calibration is not None else "choreography", "")
             self._relative_position_hold_start_tasks.pop(hold_id, None)
             localized_ids = [
                 robot_id for robot_id, topic in selected_topics.items()
@@ -1269,15 +1670,22 @@ class RobotManager(QObject):
                     continue
                 for topic, callback in callbacks.get(robot.id, {}).items():
                     self._remove_shared_topic_callback(pub, topic, callback)
-            self._relative_position_hold_start_tasks.pop(hold_id, None)
-            self._relative_position_hold_robots.pop(hold_id, None)
-            self._relative_position_hold_paused.pop(hold_id, None)
+            if not inherited:
+                for ticket in motion_tickets.values():
+                    self._finish_motion_ticket(ticket, _t("启动未完成"))
+            if self._relative_position_hold_start_tasks.get(hold_id) is current_task:
+                self._relative_position_hold_start_tasks.pop(hold_id, None)
+                self._relative_position_hold_robots.pop(hold_id, None)
+                self._relative_position_hold_paused.pop(hold_id, None)
+                self._hold_connections.pop(hold_id, None)
+                self._hold_intents.pop(hold_id, None)
             raise
 
     async def _run_relative_position_hold(self, hold_id: str, state: dict):
         from relative_position import estimate_ground_pose, formation_target_pose, formation_velocity
 
         correcting = set()
+        end_reason = _t("保持任务已结束")
         try:
             if state["calibration"] is not None:
                 await self._run_manual_relative_position_hold(state)
@@ -1285,6 +1693,9 @@ class RobotManager(QObject):
             while True:
                 await asyncio.sleep(0.08)
                 now = asyncio.get_running_loop().time()
+                if (self._motion.intent(("hold", hold_id)) != state["intent"] or
+                        not self.motion_context_current(state["motion_tickets"])):
+                    raise RuntimeError(_t("控制任务已取消或连接已变化"))
                 if any(now - state["pose_times"][robot_id] > _PRECISION_TELEMETRY_TIMEOUT
                        for robot_id in state["robot_ids"]):
                     raise RuntimeError(_t("相对位置保持缺少位姿反馈"))
@@ -1322,44 +1733,55 @@ class RobotManager(QObject):
                             self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
                             correcting.discard(robot.id)
                     else:
-                        self._send_precision_command(
-                            pub, SPORT_CMD["Move"],
-                            {"x": command[0], "y": command[1], "z": command[2]},
-                        )
+                        if not self._motion.dispatch(self._group_dispatch_set(state["motion_tickets"]), self._motion_conn, lambda:
+                                self._send_precision_command(pub, SPORT_CMD["Move"],
+                                                             dict(zip(("x", "y", "z"), command))),
+                                intent=(("hold", hold_id), state["intent"])):
+                            raise RuntimeError(_t("控制任务已取消或连接已变化"))
                         correcting.add(robot.id)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            end_reason = str(exc)
             logger.warning("相对位置保持停止 [%s]: %s", hold_id, exc)
             self.relative_position_failed.emit(hold_id, str(exc))
             self.relative_position_status.emit(
                 hold_id, _t("相对位置保持已停止：{error}", error=str(exc)))
         finally:
-            if state["calibration"] is not None:
+            owned = self._relative_position_hold_tasks.get(hold_id) is asyncio.current_task()
+            if self._manual_hold_state is state:
                 self._stop_manual_hold_group(state)
                 self._manual_hold_state = None
-            self._relative_position_hold_tasks.pop(hold_id, None)
-            self._relative_position_hold_robots.pop(hold_id, None)
-            self._relative_position_hold_paused.pop(hold_id, None)
+            if owned:
+                self._relative_position_hold_tasks.pop(hold_id, None)
+                self._relative_position_hold_robots.pop(hold_id, None)
+                self._relative_position_hold_paused.pop(hold_id, None)
+                self._hold_connections.pop(hold_id, None)
+                self._hold_intents.pop(hold_id, None)
             for robot in state["robots"]:
                 pub = state["pubs"].get(robot.id)
                 if pub is None:
                     continue
                 for topic, callback in state["callbacks"].get(robot.id, {}).items():
                     self._remove_shared_topic_callback(pub, topic, callback)
-                if robot.id in correcting and pub.channel.readyState == "open":
+                if (owned and robot.id in correcting and pub.channel.readyState == "open"
+                        and self._may_cleanup_motion(state["motion_tickets"][robot.id])):
                     try:
                         self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
                     except Exception:
                         pass
-            self.relative_position_status.emit(hold_id, _t("相对位置保持已停止"))
+            if owned:
+                if not state["inherited_playback"]:
+                    for ticket in state["motion_tickets"].values():
+                        self._finish_motion_ticket(ticket, end_reason)
+                self.relative_position_status.emit(hold_id, _t("相对位置保持已停止"))
 
     def _stop_manual_hold_group(self, state):
         if not state["moving"]:
             return
         state["moving"] = False
-        for pub in state["pubs"].values():
-            if pub.channel.readyState == "open":
+        for rid, pub in state["pubs"].items():
+            if pub.channel.readyState == "open" and self._may_cleanup_motion(state["motion_tickets"][rid]):
                 try:
                     self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
                 except Exception:
@@ -1392,7 +1814,9 @@ class RobotManager(QObject):
         while True:
             await asyncio.sleep(0.08)
             now = loop.time()
-            if (self._manual_hold_calibration(ids) is not calibration
+            if (not self.motion_context_current(state["motion_tickets"])
+                    or self._motion.intent(("hold", state["hold_id"])) != state["intent"]
+                    or self._manual_hold_calibration(ids) is not calibration
                     or any(pub.channel.readyState != "open" for pub in pubs.values())):
                 raise RuntimeError(_t("相对位置保持设备连接已变化"))
             if any(now - state["pose_times"][rid] > _PRECISION_TELEMETRY_TIMEOUT for rid in ids):
@@ -1437,8 +1861,11 @@ class RobotManager(QObject):
                 if rid != leader:
                     command = formation_drive_velocity(
                         poses[rid], targets[rid], poses[leader], drive, _FORMATION_MAX_SPEED_MPS)
-                self._send_precision_command(pubs[rid], SPORT_CMD["Move"],
-                                             dict(zip(("x", "y", "z"), command)))
+                if not self._motion.dispatch(self._group_dispatch_set(state["motion_tickets"]), self._motion_conn, lambda:
+                        self._send_precision_command(pubs[rid], SPORT_CMD["Move"],
+                                                     dict(zip(("x", "y", "z"), command))),
+                        intent=(("hold", state["hold_id"]), state["intent"])):
+                    raise RuntimeError(_t("控制任务已取消或连接已变化"))
 
     def start_lidar_capture(self, robot_id: str, map_obj=None,
                             map_pose=None) -> Future:
@@ -2030,13 +2457,13 @@ class RobotManager(QObject):
     def emergency_stop_go2(self, robot_ids: List[str]):
         """Go2 急停（发零值摇杆 + StopMove+Damp），安全，无需二次确认，优先级最高。"""
         logger.info("🚨 Go2 紧急停止 → %s", robot_ids)
-        self._submit(self._emergency_stop_go2_async(list(robot_ids)))
+        self._submit_motion_stop(robot_ids, self._emergency_stop_go2_async, _t("已请求急停"))
 
     def emergency_stop_g1(self, robot_ids: List[str]):
         """G1 急停（切阻尼）——**调用前必须已经过用户二次确认**，见 _emergency_stop_g1_async
         的风险说明（走跑中被切阻尼会直接摔倒，和 Go2 不是一个风险量级）。"""
         logger.info("🚨 G1 紧急停止（切阻尼，未验证安全性）→ %s", robot_ids)
-        self._submit(self._emergency_stop_g1_async(list(robot_ids)))
+        self._submit_motion_stop(robot_ids, self._emergency_stop_g1_async, _t("已确认 G1 急停请求"), go2=False)
 
     def emergency_stop_robots(self, robot_ids: List[str]):
         """兼容旧调用方保留的名字，现在只做 Go2 部分（安全）。G1 请显式调用
@@ -2051,7 +2478,7 @@ class RobotManager(QObject):
         ]
         if all_ids:
             logger.info("🚨 全体 Go2 紧急停止 → %d 台", len(all_ids))
-            self._submit(self._emergency_stop_go2_async(all_ids))
+            self._submit_motion_stop(all_ids, self._emergency_stop_go2_async, _t("已请求急停"))
         else:
             logger.info("🚨 全体 Go2 紧急停止：当前无已连接 Go2")
 
@@ -2064,32 +2491,34 @@ class RobotManager(QObject):
         ]
         if all_ids:
             logger.info("🚨 全体 G1 紧急停止（切阻尼，未验证安全性）→ %d 台", len(all_ids))
-            self._submit(self._emergency_stop_g1_async(all_ids))
+            self._submit_motion_stop(all_ids, self._emergency_stop_g1_async, _t("已确认 G1 急停请求"), go2=False)
         else:
             logger.info("🚨 全体 G1 紧急停止：当前无已连接 G1")
 
     def stop_choreography(self, robot_ids: List[str]):
-        self._submit(self._stop_choreography_async(list(robot_ids)))
+        self._submit_motion_stop(robot_ids, self._stop_choreography_async, _t("已请求停止"))
 
-    async def _stop_choreography_async(self, robot_ids: List[str]):
+    async def _stop_choreography_async(self, robot_ids: List[str], *, stop_context=None):
         # Cancel the formation loop before the normal StopMove/mode reset so
         # its periodic Move command cannot race with choreography cleanup.
-        await self._stop_relative_position_hold_async("choreography")
-        await self._stop_go2_actions_async(robot_ids)
+        await asyncio.gather(*(self._stop_relative_position_holds_for_robot(rid) for rid in robot_ids))
+        await self._stop_go2_actions_async(robot_ids, stop_context=stop_context)
 
     def stop_go2_actions(self, robot_ids: List[str]):
         """停止 Go2 当前动作并恢复可控站立。"""
-        self._submit(self._stop_go2_actions_async(list(robot_ids)))
+        self._submit_motion_stop(robot_ids, self._stop_go2_actions_async, _t("已请求停止"))
 
-    def send_g1_arm_action(self, robot_ids: List[str], action_data: int):
+    def send_g1_arm_action(self, robot_ids: List[str], action_data: int, *, context=None):
         if self._rec_hook:
             self._rec_hook("arm", list(robot_ids), action_data=action_data)
-        self._submit(self._send_g1_arm_action_async(list(robot_ids), action_data))
+        ids = list(robot_ids)
+        self._submit(self._send_g1_arm_action_async(ids, action_data, tickets=self._command_context(ids, context)))
 
-    def send_g1_switch_mode(self, robot_ids: List[str], mode_data: int):
+    def send_g1_switch_mode(self, robot_ids: List[str], mode_data: int, *, context=None):
         if self._rec_hook:
             self._rec_hook("g1_mode", list(robot_ids), mode_data=mode_data)
-        self._submit(self._send_g1_switch_mode_async(list(robot_ids), mode_data))
+        ids = list(robot_ids)
+        self._submit(self._send_g1_switch_mode_async(ids, mode_data, tickets=self._command_context(ids, context)))
 
     def send_vui_color(self, robot_ids: List[str], color: str, duration: int = 5):
         self._submit(self._send_go2_vui_async(
@@ -2100,7 +2529,8 @@ class RobotManager(QObject):
             list(robot_ids), 1005, {"brightness": level}))
 
     def send_motion_mode(self, robot_ids: List[str], mode: str):
-        self._submit(self._send_go2_motion_mode_async(list(robot_ids), mode))
+        ids = list(robot_ids)
+        self._submit(self._send_go2_motion_mode_async(ids, mode, tickets=self._command_context(ids)))
 
     # ── 音频控制（AudioHub）──
 
@@ -2217,6 +2647,7 @@ class RobotManager(QObject):
                 return
             robot.status    = STATUS_CONNECTED
             robot.error_msg = ""
+            self._start_avoidance_session(robot)
             self._log(f"✅ [{robot.name}] 连接成功！"
                       f"  IP={addr}  type={robot.robot_type}")
             self.robot_status_changed.emit(robot_id, STATUS_CONNECTED, "")
@@ -2275,6 +2706,7 @@ class RobotManager(QObject):
         if robot:
             robot.status    = STATUS_ERROR
             robot.error_msg = msg
+            self._drop_avoidance_session(robot)
         self.robot_status_changed.emit(robot_id, STATUS_ERROR, msg)
         if (robot_id in self._lidar_sessions or robot_id in self._lidar_starting
                 or robot_id in self._lidar_stopping):
@@ -2365,6 +2797,7 @@ class RobotManager(QObject):
                         self._log(f"⚠️ [{robot.name}] {msg}，启动自动重连…", "warning")
                         robot.status    = STATUS_RECONNECTING
                         robot.error_msg = msg
+                        self._drop_avoidance_session(robot)
                         self.robot_status_changed.emit(
                             robot_id, STATUS_RECONNECTING, msg)
                         await self._attempt_reconnect(robot_id)
@@ -2374,15 +2807,25 @@ class RobotManager(QObject):
 
             await asyncio.sleep(5)
 
-    async def _attempt_reconnect(self, robot_id: str, max_attempts: int = 3):
+    async def _attempt_reconnect(self, robot_id: str, max_attempts: int = 3, connection_gen=None):
         robot = self._robots.get(robot_id)
         if not robot:
             return
+        if connection_gen is None:
+            connection_gen = self._connection_gen.get(robot_id, 0)
+
+        def current():
+            return (self._robots.get(robot_id) is robot
+                    and self._connection_gen.get(robot_id, 0) == connection_gen)
+
+        if not current():
+            return
+        self._drop_avoidance_session(robot)
         await self._stop_robot_sensor_sessions_async(robot_id)
         await self._cancel_precision_move_async(robot_id)
 
         for attempt in range(1, max_attempts + 1):
-            if robot_id not in self._robots:
+            if not current():
                 return
 
             msg = f"重连中 ({attempt}/{max_attempts})…"
@@ -2395,6 +2838,8 @@ class RobotManager(QObject):
                 if not robot.ip and robot.sn:
                     scanned = await asyncio.get_event_loop().run_in_executor(
                         None, lambda: _do_multicast_scan(2.0))
+                    if not current():
+                        return
                     if robot.sn in scanned:
                         new_ip = scanned[robot.sn]
                         logger.info("[%s] 重扫到新 IP=%s", robot.name, new_ip)
@@ -2423,6 +2868,8 @@ class RobotManager(QObject):
                             await robot.conn.disconnect()
                         except Exception:
                             pass
+                        if not current():
+                            return
                         robot.conn = None
                         await self._connect_robot(robot_id)
                         # _connect_robot 内部处理了异常，检查结果决定是否重试
@@ -2430,7 +2877,13 @@ class RobotManager(QObject):
                             return
                         raise ConnectionError("新建连接失败")
                     # Bug4 修复：不用 wait_for，直接 await 避免 Future cancelled 问题
-                    await robot.conn.reconnect()
+                    conn = robot.conn
+                    await conn.reconnect()
+                    if not current() or robot.conn is not conn:
+                        return
+                    # The SDK has a new session behind the very same Python
+                    # object. Revoke old inputs BEFORE advertising it online.
+                    self._motion.transition(robot_id, conn, "idle", _t("连接已变化"))
                 else:
                     await self._connect_robot(robot_id)
                     if robot.status == STATUS_CONNECTED:
@@ -2439,6 +2892,7 @@ class RobotManager(QObject):
 
                 robot.status    = STATUS_CONNECTED
                 robot.error_msg = ""
+                self._start_avoidance_session(robot)
                 self._log(f"✅ [{robot.name}] 重连成功")
                 self.robot_status_changed.emit(robot_id, STATUS_CONNECTED, "")
 
@@ -2457,93 +2911,83 @@ class RobotManager(QObject):
 
         msg = f"重连 {max_attempts} 次均失败，请检查设备是否在线"
         self._log(f"❌ [{robot.name}] {msg}", "error")
-        self._set_error(robot_id, msg)
+        self._set_error(robot_id, msg, connection_gen)
 
     # ─────────────── 指令实现 ───────────────
     # ⚠️ 核心规则：
     #   - 每个机器人独立构建 options dict（不共享对象）。
     #   - 使用 asyncio.gather(return_exceptions=True) 并发发送。
 
-    async def _send_sport_cmd_async(self, robot_ids: List[str], api_id: int,
-                                    parameter: Optional[dict]):
-        cmd_name = next((k for k, v in SPORT_CMD.items() if v == api_id),
-                        str(api_id))
-        valid_ids   = []
-        valid_names = []
-        tasks       = []
+    async def _send_sport_cmd_async(self, robot_ids, api_id, parameter, *, tickets, orders):
+        """Ordinary manual sport requests, with per-device submit/ack/follow-up ordering."""
+        cmd_name = next((k for k, v in SPORT_CMD.items() if v == api_id), str(api_id))
 
-        for robot_id in robot_ids:
-            robot = self._robots.get(robot_id)
-            if not robot:
-                logger.warning("send_sport_cmd: robot_id=%s 不存在", robot_id)
-                continue
-            if not robot.is_go2:
-                logger.debug("[%s] 非 Go2，跳过 sport cmd", robot.name)
-                continue
-            if robot.status != STATUS_CONNECTED:
-                self._log(f"⚠️ [{robot.name}] 未连接（状态={robot.status}），"
-                          f"跳过指令 [{cmd_name}]", "warning")
-                self.command_result.emit(robot_id, False,
-                                         f"未连接（{robot.status}）")
-                continue
-            if not robot.conn:
-                logger.warning("[%s] conn 为 None，跳过", robot.name)
-                continue
-            if robot_id in self._precision_move_tasks:
-                self.command_result.emit(robot_id, False, _t("该机器人已有精细移动在执行"))
-                continue
+        async def send(rid):
+            ticket = tickets.get(rid)
+            robot = self._robots.get(rid)
+            if (ticket is None or not self._ticket_current(ticket) or robot is None or not robot.is_go2
+                    or robot.status != STATUS_CONNECTED or robot.conn is not ticket.connection):
+                return
+            intent = (("manual_sport", rid), orders[rid])
+            def guarded(emit, *, ordered=True):
+                return self._motion.dispatch(self._dispatch_set(ticket), self._motion_conn, emit,
+                                             intent=intent if ordered else None)
 
-            # 每个机器人独立构建 options dict（避免 dict 被共享/修改）
-            opts: dict = {"api_id": api_id}
+            if rid in self._relative_position_hold_robots.get("manual", ()) or rid in self._precision_move_tasks:
+                guarded(lambda: self.command_result.emit(rid, False, _t("其他控制任务正在执行，请先停止")))
+                return
+
+            pub = ticket.connection.datachannel.pub_sub
+            options = {"api_id": api_id}
             if parameter:
-                opts["parameter"] = dict(parameter)
+                options["parameter"] = dict(parameter)
+            try:
+                # Preserve *explicit* dance/event requests. Only competing
+                # manual postures coalesce before send; old replies never arm recovery.
+                response = await _guarded_sport_request(
+                    lambda: pub.publish_request_new(topic=RTC_TOPIC["SPORT_MOD"], options=options),
+                    lambda emit: guarded(emit, ordered=api_id in self._ORDERED_MANUAL_POSTURES))
+                if response is _SPORT_SUPERSEDED:
+                    return
+                code = _sport_ack_code(response)
+                if code is None:
+                    raise ValueError(_t("无有效 SDK 状态码"))
+                if code != 0:
+                    raise RuntimeError(_t("机器人返回错误码 {code}", code=code))
+            except Exception as exc:
+                if guarded(lambda: self.command_result.emit(rid, False, str(exc))):
+                    self._log(f"❌ [{robot.name}] 指令 [{cmd_name}] 失败：{exc}", "error")
+                return
 
-            tasks.append(robot.conn.datachannel.pub_sub.publish_request_new(
-                topic=RTC_TOPIC["SPORT_MOD"], options=opts))
-            valid_ids.append(robot_id)
-            valid_names.append(robot.name)
+            def accepted():
+                if api_id in self._POSTURE_BREAK_CMDS:
+                    robot.needs_recovery = True
+                elif api_id == SPORT_CMD["RecoveryStand"]:
+                    robot.needs_recovery = False
+                self.command_result.emit(rid, True, "")
 
-        if not tasks:
-            logger.warning("send_sport_cmd [%s]: 没有可发送的目标", cmd_name)
-            return
+            if not guarded(accepted):
+                return
+            if api_id in (SPORT_CMD["StandUp"], SPORT_CMD["BalanceStand"]):
+                async def recover():
+                    await asyncio.sleep(1.5)
+                    await self._send_sport_cmd_async([rid], SPORT_CMD["RecoveryStand"], None,
+                                                     tickets={rid:ticket}, orders={rid:orders[rid]})
+                self._submit(recover())  # this robot need not wait for a peer's acknowledgement
 
-        self._log(f"▶ 发送 [{cmd_name}(api_id={api_id})] → "
-                  f"{', '.join(valid_names)}")
-
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        for robot_id, name, result in zip(valid_ids, valid_names, results):
-            if isinstance(result, Exception):
-                self._log(f"❌ [{name}] 指令 [{cmd_name}] 失败："
-                          f"{type(result).__name__}: {result}", "error")
-                self.command_result.emit(robot_id, False, str(result))
-            else:
-                logger.info("[%s] 指令 [%s] 成功，响应：%s",
-                            name, cmd_name, result)
-                self.command_result.emit(robot_id, True, "")
-                # 标记姿态变化：下次摇杆移动前需先 RecoveryStand
-                robot = self._robots.get(robot_id)
-                if robot and robot.is_go2:
-                    if api_id in self._POSTURE_BREAK_CMDS:
-                        robot.needs_recovery = True
-                    elif api_id == SPORT_CMD["RecoveryStand"]:
-                        robot.needs_recovery = False
-
-        # 修复“普通站立后无法移动”的Bug
-        # 如果下发的是普通站立 (StandUp) 或者 平衡站，这两个指令会让狗进入静态模式
-        # 我们需要在动作完成后，自动帮你补一个 RecoveryStand 把它切回可行走状态。
-        if api_id in (SPORT_CMD["StandUp"], SPORT_CMD["BalanceStand"]):
-            async def _auto_recover():
-                await asyncio.sleep(1.5)  # 等待前置姿态站稳
-                # 直接沿用可靠的 UI 按键相同底层的发送逻辑，附带正常接收回执，确保不会被固件降级过滤
-                logger.info("后台接力: 准备为 StandUp 发送 RecoveryStand...")
-                await self._send_sport_cmd_async(valid_ids, SPORT_CMD["RecoveryStand"], None)
-            self._submit(_auto_recover())
+        await asyncio.gather(*(send(rid) for rid in robot_ids))
 
     async def _send_sport_cmd_ff_async(self, robot_ids: List[str], api_id: int,
-                                       parameter: Optional[dict]):
-        """Fire-and-forget: 用 publish_without_callback 发送，不等待回复。"""
+                                       parameter: Optional[dict], *, tickets=None, stopping=False,
+                                       require_open=False):
+        """Return locally submitted IDs, not device ACKs. Recovery requires a known-open channel to enable drive."""
+        if tickets is None:
+            tickets = self.capture_motion_context(robot_ids)
+        allowed = set(self._motion_targets(tickets, stopping=stopping))
+        robot_ids = [rid for rid in robot_ids if rid in allowed]
         cmd_name = next((k for k, v in SPORT_CMD.items() if v == api_id),
                         str(api_id))
+        submitted = set()
         sent_names = []
         for robot_id in robot_ids:
             robot = self._robots.get(robot_id)
@@ -2551,7 +2995,8 @@ class RobotManager(QObject):
                 continue
             if robot.status != STATUS_CONNECTED or not robot.conn:
                 continue
-            if robot_id in self._precision_move_tasks:
+            if (robot_id in self._precision_move_tasks or
+                    (not stopping and robot_id in self._relative_position_hold_robots.get("manual", ()))):
                 continue
             # 构建与 publish_request_new 相同格式的 payload
             import random as _rnd
@@ -2562,16 +3007,30 @@ class RobotManager(QObject):
             }
             if parameter:
                 request_payload["parameter"] = json.dumps(parameter) if not isinstance(parameter, str) else parameter
-            try:
-                robot.conn.datachannel.pub_sub.publish_without_callback(
-                    RTC_TOPIC["SPORT_MOD"], request_payload,
-                    DATA_CHANNEL_TYPE["REQUEST"])
+            ticket = tickets[robot_id]
+
+            def publish():
+                pub = ticket.connection.datachannel.pub_sub
+                # The bundled SDK returns None even when a closed channel silently
+                # drops the packet. Unknown/closed cannot satisfy a drive prerequisite.
+                channel = getattr(pub, "channel", None)
+                check_open = require_open or (api_id == SPORT_CMD["RecoveryStand"] and channel is not None)
+                if check_open and getattr(channel, "readyState", None) != "open":
+                    raise RuntimeError("recovery channel is not open")
+                receipt = pub.publish_without_callback(
+                    RTC_TOPIC["SPORT_MOD"], request_payload, DATA_CHANNEL_TYPE["REQUEST"])
+                if receipt is False or (check_open and getattr(channel, "readyState", None) != "open"):
+                    raise RuntimeError("local motion submission not accepted")
+                if not self._ticket_current(ticket, stopping=stopping):
+                    return
+                submitted.add(robot_id)
                 sent_names.append(robot.name)
-                # 标记姿态变化
                 if api_id in self._POSTURE_BREAK_CMDS:
                     robot.needs_recovery = True
-                elif api_id == SPORT_CMD["RecoveryStand"]:
-                    robot.needs_recovery = False
+                elif api_id == SPORT_CMD["RecoveryStand"] and check_open:
+                    robot.needs_recovery = False  # local request sent, NOT observed standing
+            try:
+                self._motion.dispatch(self._dispatch_set(ticket), self._motion_conn, publish, stopping=stopping)
             except Exception as e:
                 logger.warning("[%s] fire-and-forget 发送失败: %s", robot.name, e)
 
@@ -2579,13 +3038,14 @@ class RobotManager(QObject):
             async def _auto_recover_ff():
                 await asyncio.sleep(1.5)
                 logger.info("后台接力(ff): 准备为 StandUp 发送 RecoveryStand...")
-                await self._send_sport_cmd_ff_async(robot_ids, SPORT_CMD["RecoveryStand"], None)
+                await self._send_sport_cmd_ff_async(submitted, SPORT_CMD["RecoveryStand"], None, tickets=tickets)
             self._submit(_auto_recover_ff())
         if sent_names:
             self._log(f"▶ 发送(ff) [{cmd_name}(api_id={api_id})] → "
                       f"{', '.join(sent_names)}")
+        return frozenset(submitted)
 
-    async def _emergency_stop_go2_async(self, robot_ids: List[str]):
+    async def _emergency_stop_go2_async(self, robot_ids: List[str], *, stop_context=None):
     #Go2 急停：零摇杆 + StopMove + Damp（req，priority=1 插队）。安全，无需二次确认。
  
         payload = {"lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "keys": 0}
@@ -2597,6 +3057,8 @@ class RobotManager(QObject):
               for rid in robot_ids),
             *(self._cancel_precision_move_async(rid) for rid in robot_ids),
         )
+        if stop_context is not None:
+            robot_ids = self._motion_targets(stop_context, stopping=True)
         for robot_id in robot_ids:
             robot = self._robots.get(robot_id)
             if not robot or not robot.is_go2 or robot.status != STATUS_CONNECTED or not robot.conn:
@@ -2632,7 +3094,7 @@ class RobotManager(QObject):
                 if isinstance(result, Exception):
                     logger.warning("Go2 紧急停止指令下发失败: %s", result)
 
-    async def _emergency_stop_g1_async(self, robot_ids: List[str]):
+    async def _emergency_stop_g1_async(self, robot_ids: List[str], *, stop_context=None):
         """G1 急停：切阻尼（api_id=7101, data=1）——目前唯一抓包验证过的"降低电机出力"手段。
 
         ⚠️ **高风险，调用前上层（UI）必须让用户二次确认**：G1 是双足人形，阻尼会让腿部
@@ -2646,6 +3108,8 @@ class RobotManager(QObject):
         names = []
         tasks = []
 
+        if stop_context is not None:
+            robot_ids = self._motion_targets(stop_context, stopping=True)
         for robot_id in robot_ids:
             robot = self._robots.get(robot_id)
             if not robot or not robot.is_g1 or robot.status != STATUS_CONNECTED or not robot.conn:
@@ -2671,7 +3135,7 @@ class RobotManager(QObject):
                 if isinstance(result, Exception):
                     logger.warning("G1 紧急停止指令下发失败: %s", result)
 
-    async def _stop_go2_actions_async(self, robot_ids: List[str]):
+    async def _stop_go2_actions_async(self, robot_ids: List[str], *, stop_context=None):
         """用正常模式切换打断舞蹈，再恢复站立。"""
         go2_robots = []
         for rid in robot_ids:
@@ -2685,12 +3149,15 @@ class RobotManager(QObject):
             await self._stop_relative_position_hold_async("manual")
             self.relative_position_failed.emit("manual", _t("已停止移动"))
 
+        if stop_context is not None:
+            go2_robots = [r for r in go2_robots if r.id in self._motion_targets(stop_context, stopping=True)]
         names = [r.name for r in go2_robots]
         self._log(f"停止动作 → {', '.join(names)}")
 
         await asyncio.gather(*(self._cancel_precision_move_async(r.id) for r in go2_robots))
         go2_robots = [r for r in go2_robots
-                      if self._robots.get(r.id) is r and r.conn and r.status == STATUS_CONNECTED]
+                      if self._robots.get(r.id) is r and r.conn and r.status == STATUS_CONNECTED
+                      and (stop_context is None or r.id in self._motion_targets(stop_context, stopping=True))]
 
         zero = {"lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "keys": 0}
         for r in go2_robots:
@@ -2701,25 +3168,25 @@ class RobotManager(QObject):
                 logger.debug("[%s] 停止动作时摇杆归零失败: %s", r.name, e)
 
         go2_ids = [r.id for r in go2_robots]
-        await self._send_sport_cmd_ff_async(go2_ids, SPORT_CMD["StopMove"], None)
+        await self._send_sport_cmd_ff_async(go2_ids, SPORT_CMD["StopMove"], None,
+                                            tickets=stop_context, stopping=True)
 
-        # 切 normal 模式会中断舞蹈。
-        mode_tasks = [
-            self._await_robot(
-                r.conn.datachannel.pub_sub.publish_request_new(
-                    RTC_TOPIC["MOTION_SWITCHER"],
-                    {"api_id": 1002, "parameter": {"name": "normal"}}),
-                timeout=2.0,
-            )
-            for r in go2_robots
-        ]
+        # The mode reset also has to respect a newer emergency-stop or reconnect.
+        async def reset_mode(rid, pub):
+            if stop_context is not None and not self._motion.matches(
+                    stop_context[rid], self._motion_conn(rid), allow_stopping=True):
+                return
+            await self._await_robot(pub.publish_request_new(
+                RTC_TOPIC["MOTION_SWITCHER"], {"api_id": 1002, "parameter": {"name": "normal"}}), 2.0)
+        mode_tasks = [reset_mode(r.id, r.conn.datachannel.pub_sub) for r in go2_robots]
         results = await asyncio.gather(*mode_tasks, return_exceptions=True)
         for r, result in zip(go2_robots, results):
             if isinstance(result, Exception):
                 logger.warning("[%s] 停止动作时切 normal 失败: %s", r.name, result)
 
         await asyncio.sleep(0.3)
-        await self._send_sport_cmd_ff_async(go2_ids, SPORT_CMD["RecoveryStand"], None)
+        await self._send_sport_cmd_ff_async(go2_ids, SPORT_CMD["RecoveryStand"], None,
+                                            tickets=stop_context, stopping=True)
 
     @staticmethod
     def _send_precision_command(pub, api_id: int, parameter=None):
@@ -2735,7 +3202,7 @@ class RobotManager(QObject):
         )
 
     async def _run_precision_move(self, robot_id: str, distance_m: float, angle_deg: float,
-                                  lateral_m: float = 0, speed_mps: Optional[float] = None):
+                                  lateral_m: float = 0, speed_mps: Optional[float] = None, *, expected=None, intent=None):
         if (type(distance_m) not in (int, float) or not abs(distance_m) <= PRECISION_MAX_DISTANCE_M
                 or type(lateral_m) not in (int, float) or not abs(lateral_m) <= PRECISION_MAX_DISTANCE_M
                 or type(angle_deg) not in (int, float) or not -PRECISION_MAX_ANGLE_DEG <= angle_deg <= PRECISION_MAX_ANGLE_DEG
@@ -2773,10 +3240,27 @@ class RobotManager(QObject):
                 telemetry.get_nowait()
             telemetry.put_nowait((loop.time(), pose))
 
+        status = self.motion_status(robot_id)
+        if status.owner == "stopping":
+            raise RuntimeError(_t("控制任务正在停止"))
+        # Choreography deliberately pauses follower correction during a scripted
+        # precision step. Keep that parent's lease; do not evict the entire formation.
+        nested = self._inside_playback(expected) or (
+            status.owner == "choreography" and robot_id in self._relative_position_hold_robots.get("choreography", ()))
+        expected = expected if expected is not None else self.capture_motion_context([robot_id])
+        claimed = expected if nested else self._motion.claim(expected, self._motion_conn, "precision")
+        if not claimed or not self.motion_context_current(claimed):
+            raise RuntimeError(_t("控制任务已取消或连接已变化"))
+        ticket = claimed[robot_id]
+        if intent is None:
+            intent = self._motion.intent(("precision", robot_id))
+        self._precision_intents[robot_id] = intent
+        self._precision_connections[robot_id] = conn
         self._precision_move_tasks[robot_id] = asyncio.current_task()
         logger.info("[%s] 精细移动目标 前后=%.2f m 横向=%.2f m 转角=%.1f° 平移限速=%.2f m/s",
                     robot.name, distance_m, lateral_m, angle_deg, speed_mps)
         motion_started = False
+        end_reason = _t("精细移动已结束")
         try:
             self._add_shared_topic_callback(pub, topic, on_pose)
             controller = None
@@ -2792,7 +3276,9 @@ class RobotManager(QObject):
                     )
                 except asyncio.TimeoutError as error:
                     raise RuntimeError(_t("精细移动缺少有效的机器人位姿反馈")) from error
-                if (robot.conn is not conn or self._robots.get(robot_id) is not robot
+                if (not self._motion.matches(ticket, self._motion_conn(robot_id))
+                        or self._motion.intent(("precision", robot_id)) != intent
+                        or robot.conn is not conn or self._robots.get(robot_id) is not robot
                         or robot.status != STATUS_CONNECTED or pub.channel.readyState != "open"):
                     raise RuntimeError(_t("未连接"))
                 now = loop.time()
@@ -2806,6 +3292,8 @@ class RobotManager(QObject):
                     if robot.needs_recovery:
                         self._send_precision_command(pub, SPORT_CMD["RecoveryStand"], {})
                         await asyncio.sleep(0.6)
+                        if not self._motion.matches(ticket, self._motion_conn(robot_id)):
+                            raise RuntimeError(_t("控制任务已取消或连接已变化"))
                         robot.needs_recovery = False
                     previous_pose = pose
                     continue
@@ -2828,25 +3316,49 @@ class RobotManager(QObject):
                                    robot.name, phase, remaining, best_remaining, vx, vy, yaw_speed)
                     raise RuntimeError(_t("精细移动未检测到进展"))
                 if now - last_command >= 0.05:
-                    self._send_precision_command(pub, SPORT_CMD["Move"], {"x": vx, "y": vy, "z": yaw_speed})
+                    if not self._motion.dispatch(self._dispatch_set(ticket), self._motion_conn, lambda:
+                            self._send_precision_command(pub, SPORT_CMD["Move"], {"x": vx, "y": vy, "z": yaw_speed}),
+                            intent=(("precision", robot_id), intent)):
+                        raise RuntimeError(_t("控制任务已取消或连接已变化"))
                     last_command = now
             raise RuntimeError(_t("精细移动超时"))
+        except asyncio.CancelledError:
+            end_reason = _t("精细移动已取消")
+            raise
+        except Exception as exc:
+            end_reason = str(exc)
+            raise
         finally:
-            self._precision_move_tasks.pop(robot_id, None)
+            owned = self._precision_move_tasks.get(robot_id) is asyncio.current_task()
+            if owned:
+                self._precision_move_tasks.pop(robot_id, None)
+                self._precision_connections.pop(robot_id, None)
+                self._precision_intents.pop(robot_id, None)
             try:
-                if motion_started and pub.channel.readyState == "open":
+                if owned and motion_started and pub.channel.readyState == "open" and self._may_cleanup_motion(ticket):
                     self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
             finally:
                 self._remove_shared_topic_callback(pub, topic, on_pose)
+                if owned and not nested:
+                    self._finish_motion_ticket(ticket, end_reason)
 
-    async def _cancel_precision_move_async(self, robot_id: str):
-        task = self._precision_move_tasks.get(robot_id)
+    async def _cancel_precision_move_async(self, robot_id: str, *, connection=None, through=None):
+        if through is not None and self._precision_intents.get(robot_id, math.inf) > through:
+            return
+        if connection is None or self._precision_connections.get(robot_id) is connection:
+            await self._cancel_task(self._precision_move_tasks.get(robot_id))
+
+    @staticmethod
+    async def _cancel_task(task):
         if task and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
     async def _send_joystick_async(self, robot_ids: List[str],
-                                   lx: float, ly: float, rx: float, ry: float):
+                                   lx: float, ly: float, rx: float, ry: float, *, tickets=None, stopping=False):
+        if tickets is None:
+            tickets = self.capture_motion_context(robot_ids)
+        robot_ids = self._motion_targets(tickets, stopping=stopping)
         reserved = self._relative_position_hold_robots.get("manual", ())
         robot_ids = [rid for rid in robot_ids if rid not in self._precision_move_tasks and rid not in reserved]
         is_moving = (abs(lx) > 0.01 or abs(ly) > 0.01 or abs(rx) > 0.01)
@@ -2861,31 +3373,62 @@ class RobotManager(QObject):
             if recovery_targets:
                 names_to_recover = [r.name for r in recovery_targets]
                 ids_to_recover = [r.id for r in recovery_targets]
-                for robot in recovery_targets:
-                    robot.needs_recovery = False
                 logger.info("摇杆触发自动 RecoveryStand -> %s", ", ".join(names_to_recover))
                 # 使用标准的 ff_async 通道，确保发包格式和底层调用与 UI 一致
-                self._submit(self._send_sport_cmd_ff_async(ids_to_recover, SPORT_CMD["RecoveryStand"], None))
-                # 等待前置姿态站起（从趴下到站立大约需要一定时间，稍微阻塞摇杆一点，后面可连续控制）
-                await asyncio.sleep(0.3)
-                # 等待机器人完成姿态切换后再发摇杆（摇杆不宜卡太久）
-                await asyncio.sleep(0.3)
+                submitted = await self._send_sport_cmd_ff_async(
+                    ids_to_recover, SPORT_CMD["RecoveryStand"], None, tickets=tickets, require_open=True)
+                rejected = set(ids_to_recover) - submitted
+                # A later change to posture/connection is not a receipt for this
+                # sample. Keep peers independent, but never re-add a rejected ID.
+                robot_ids = [rid for rid in robot_ids if rid not in rejected]
+                for rid in rejected:
+                    self._motion.dispatch(self._dispatch_set(tickets[rid]), self._motion_conn,
+                        lambda rid=rid: self.command_result.emit(
+                            rid, False, _t("恢复站立未提交，已忽略本次摇杆输入")))
+                ready_at = time.monotonic() + 0.6
+                for rid in submitted:
+                    t = tickets[rid]
+                    self._joystick_ready_at[rid] = (t.generation, t.connection, ready_at)
+
+            # All newer non-zero samples in this episode share the same delay;
+            # a zero or a stop is immediate and makes pending drives obsolete.
+            deadline = time.monotonic()
+            for rid in robot_ids:
+                dwell = self._joystick_ready_at.get(rid)
+                if dwell and dwell[0] == tickets[rid].generation and dwell[1] is tickets[rid].connection:
+                    deadline = max(deadline, dwell[2])
+            delay = deadline - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
 
         payload = {"lx": lx, "ly": ly, "rx": rx, "ry": ry, "keys": 0}
         for robot_id in robot_ids:
+            if not self._ticket_current(tickets[robot_id], stopping=stopping):
+                continue
             if (robot_id in self._precision_move_tasks or
                     robot_id in self._relative_position_hold_robots.get("manual", ())):
                 continue
             robot = self._robots.get(robot_id)
             if not robot or robot.status != STATUS_CONNECTED or not robot.conn:
                 continue
+            # This includes a newly accepted posture during the dwell. A tiny
+            # or fourth-axis input is not an all-zero release packet.
+            if robot.is_go2 and robot.needs_recovery and any((lx, ly, rx, ry)):
+                continue
             try:
-                robot.conn.datachannel.pub_sub.publish_without_callback(
-                    RTC_TOPIC["WIRELESS_CONTROLLER"], payload)
+                if not self._motion.dispatch(self._dispatch_set(tickets[robot_id]), self._motion_conn, lambda:
+                        robot.conn.datachannel.pub_sub.publish_without_callback(RTC_TOPIC["WIRELESS_CONTROLLER"], payload),
+                        stopping=stopping):
+                    continue
+                if self.motion_status(robot_id).owner in ("idle", "manual"):
+                    self._motion.note(tickets[robot_id], robot.conn, "manual" if is_moving else "idle",
+                                      "" if is_moving else _t("摇杆已归零"))
             except Exception as e:
                 logger.debug("摇杆发送失败 [%s]: %s", robot.name, e)
 
-    async def _send_g1_arm_action_async(self, robot_ids: List[str], action_data: int):
+    async def _send_g1_arm_action_async(self, robot_ids: List[str], action_data: int, *, tickets=None):
+        tickets = tickets if tickets is not None else self.capture_motion_context(robot_ids)
+        robot_ids = self._motion_targets(tickets)
         action_label = next((l for d, l in G1_ARM_ACTIONS if d == action_data),
                             str(action_data))
         valid_ids = []
@@ -2900,9 +3443,13 @@ class RobotManager(QObject):
                 self._log(f"⚠️ [{robot.name}] 未连接，跳过 G1 手臂动作", "warning")
                 self.command_result.emit(robot_id, False, f"未连接（{robot.status}）")
                 continue
-            tasks.append(robot.conn.datachannel.pub_sub.publish_request_new(
+            async def send(rid=robot_id, pub=robot.conn.datachannel.pub_sub):
+                if not self._ticket_current(tickets[rid]):
+                    raise RuntimeError(_t("控制任务已取消或连接已变化"))
+                return await pub.publish_request_new(
                 "rt/api/arm/request",
-                {"api_id": 7106, "parameter": {"data": action_data}}))
+                {"api_id": 7106, "parameter": {"data": action_data}})
+            tasks.append(send())
             valid_ids.append(robot_id)
             valid_names.append(robot.name)
 
@@ -2913,6 +3460,8 @@ class RobotManager(QObject):
                   f"{', '.join(valid_names)}")
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for robot_id, name, result in zip(valid_ids, valid_names, results):
+            if not self._ticket_current(tickets[robot_id]):
+                continue
             if isinstance(result, Exception):
                 self._log(f"❌ [{name}] G1 动作失败：{result}", "error")
                 self.command_result.emit(robot_id, False, str(result))
@@ -2920,7 +3469,9 @@ class RobotManager(QObject):
                 logger.info("[%s] G1 动作 [%s] 成功", name, action_label)
                 self.command_result.emit(robot_id, True, "")
 
-    async def _send_g1_switch_mode_async(self, robot_ids: List[str], mode_data: int):
+    async def _send_g1_switch_mode_async(self, robot_ids: List[str], mode_data: int, *, tickets=None):
+        tickets = tickets if tickets is not None else self.capture_motion_context(robot_ids)
+        robot_ids = self._motion_targets(tickets)
         mode_label = next((l for c, l in G1_MOVE_MODES if c == mode_data),
                           str(mode_data))
         valid_ids = []
@@ -2933,9 +3484,13 @@ class RobotManager(QObject):
                 continue
             if robot.status != STATUS_CONNECTED or not robot.conn:
                 continue
-            tasks.append(robot.conn.datachannel.pub_sub.publish_request_new(
+            async def send(rid=robot_id, pub=robot.conn.datachannel.pub_sub):
+                if not self._ticket_current(tickets[rid]):
+                    raise RuntimeError(_t("控制任务已取消或连接已变化"))
+                return await pub.publish_request_new(
                 "rt/api/sport/request",
-                {"api_id": 7101, "parameter": {"data": mode_data}}))
+                {"api_id": 7101, "parameter": {"data": mode_data}})
+            tasks.append(send())
             valid_ids.append(robot_id)
             valid_names.append(robot.name)
 
@@ -2946,6 +3501,8 @@ class RobotManager(QObject):
                   f"{', '.join(valid_names)}")
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for robot_id, name, result in zip(valid_ids, valid_names, results):
+            if not self._ticket_current(tickets[robot_id]):
+                continue
             if isinstance(result, Exception):
                 self._log(f"❌ [{name}] 模式切换失败：{result}", "error")
                 self.command_result.emit(robot_id, False, str(result))
@@ -2984,20 +3541,24 @@ class RobotManager(QObject):
                 logger.info("[%s] VUI 成功", name)
                 self.command_result.emit(robot_id, True, "")
 
-    async def _send_go2_motion_mode_async(self, robot_ids: List[str], mode: str):
+    async def _send_go2_motion_mode_async(self, robot_ids: List[str], mode: str, *, tickets=None):
+        tickets = tickets if tickets is not None else self.capture_motion_context(robot_ids)
         valid_ids = []
         valid_names = []
         tasks = []
 
-        for robot_id in robot_ids:
+        for robot_id in self._motion_targets(tickets):
             robot = self._robots.get(robot_id)
             if not robot or not robot.is_go2:
                 continue
-            if robot.status != STATUS_CONNECTED or not robot.conn:
-                continue
-            tasks.append(robot.conn.datachannel.pub_sub.publish_request_new(
-                RTC_TOPIC["MOTION_SWITCHER"],
-                {"api_id": 1001, "parameter": {"name": mode}}))
+            async def switch(rid=robot_id, pub=robot.conn.datachannel.pub_sub):
+                if (not self._ticket_current(tickets[rid])
+                        or rid in self._precision_move_tasks
+                        or rid in self._relative_position_hold_robots.get("manual", ())):
+                    raise RuntimeError(_t("控制任务已取消或连接已变化"))
+                return await pub.publish_request_new(
+                    RTC_TOPIC["MOTION_SWITCHER"], {"api_id": 1001, "parameter": {"name": mode}})
+            tasks.append(switch())
             valid_ids.append(robot_id)
             valid_names.append(robot.name)
 
@@ -3007,6 +3568,8 @@ class RobotManager(QObject):
         self._log(f"▶ 切换运动模式 [{mode}] → {', '.join(valid_names)}")
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for robot_id, name, result in zip(valid_ids, valid_names, results):
+            if not self._ticket_current(tickets[robot_id]):
+                continue
             if isinstance(result, Exception):
                 self._log(f"❌ [{name}] 运动模式切换失败：{result}", "error")
                 self.command_result.emit(robot_id, False, str(result))
